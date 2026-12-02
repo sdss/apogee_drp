@@ -84,6 +84,14 @@ if fiberid gt 0 then begin
   file = apogee_filename('Fiber',chip=chip[ichip],num=fiberid)
   ref = mrdfits(file)
   fibers = ref[1000,*]
+  ;; The array index of the reference is used as the fiber row below,
+  ;; so the Fiber calibration must contain all 300 fibers in row order.
+  ;; A Fiber file built from a flat with dead fibers (e.g. 298 traces)
+  ;; silently shifts the fiber labels of every trace past the gap.
+  if n_elements(fibers) ne 300 then begin
+    print,'halted: Fiber calibration ',file,' has ',strtrim(n_elements(fibers),2),' traces, need 300'
+    stop
+  endif
 
 ;; Use default reference trace positions and yshift
 ;; Probably making fiber calibration file
@@ -239,6 +247,23 @@ MWRFITS,trace,file,head,/create
 ;; Do not continue with the empirical-PSF construction, which may require
 ;; the sparse calibration and introduce a circular dependency.
 if keyword_set(etraceonly) then begin
+  ;; The Fiber calibration is used as a reference whose array index is the
+  ;; fiber row (fiberid = 300-row).  Fibers with no light in this flat
+  ;; (dead/blocked) must still get a row, otherwise all later fibers shift.
+  ;; Fill missing rows by interpolating the measured traces in row index.
+  nref = n_elements(fibers)
+  if ntrace lt nref then begin
+    fulltrace = fltarr(2048,nref)
+    for i=0,2047 do fulltrace[i,*] = interpol(reform(trace[i,*]),float(fiber),findgen(nref))
+    fulltrace[*,fiber] = trace
+    missing = where(histogram(fiber,min=0,max=nref-1) eq 0,nmissing)
+    print,'Filling ',strtrim(nmissing,2),' missing fibers (rows): ',strjoin(strtrim(missing,2),',')
+    trace = fulltrace
+    sxaddpar,head,'NFOUND',ntrace
+    sxaddpar,head,'MISSROWS',strjoin(strtrim(missing,2),',')
+    sxaddpar,head,'NTRACE',nref
+    MWRFITS,trace,file,head,/create
+  endif
   ;; Move ETrace to Fiber calibration filename
   fiberfile = repstr(file,'ETrace','Fiber')
   print,'Moving to ',fiberfile 

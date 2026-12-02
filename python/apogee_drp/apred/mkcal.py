@@ -29,7 +29,8 @@ def loadcaltype(lines,caltype,dt):
       for i in range(ngd):
          dum = lines[gd[i]].split()
          for j,n in enumerate(cat.dtype.names):
-            cat[n][i] = dum[j+1]
+            if j+1 < len(dum):   # optional trailing columns (e.g. fiber yshift)
+               cat[n][i] = dum[j+1]
    return cat
 
 def getnums(numlist):
@@ -113,10 +114,10 @@ def readcal(calfile):
     dtdict['modelpsf'] = np.dtype([('mjd1',int),('mjd2',int),('name',np.str,50),('sparse',np.str,100),
                                    ('psf',np.str,100)])
     # -- Fiber --
-    #  mjd1, mjd2, name
-    #  fiber      55600 55761 01970078
-    #  fiber      55797 56860 02410024
-    dtdict['fiber'] = np.dtype([('mjd1',int),('mjd2',int),('name',np.str,50)])
+    #  mjd1, mjd2, name, yshift (optional; scalar or [a,b,c] per chip)
+    #  fiber      55600 55761 01970078 0.0
+    #  fiber      60900 99999 53920003 [1.6,2.4,2.4]
+    dtdict['fiber'] = np.dtype([('mjd1',int),('mjd2',int),('name',np.str,50),('yshift',np.str,50)])
 
     # -- Badfiber --
     #  mjd1, mjd2, frames

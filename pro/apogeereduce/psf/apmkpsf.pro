@@ -345,7 +345,7 @@ FOR i=0,nflatframe-1 do begin
     ;---------------------------
     if not keyword_set(no_epsf) then $
        APMKPSF_EPSF,str.(j),strmid(outdir,0,strlen(outdir)-4),flatid,j,sparseid=sparseid,$
-                    fiberid=fiberid,/scat,average=average,yshift=yshift[i],$
+                    fiberid=fiberid,/scat,average=average,yshift=yshift[j<(n_elements(yshift)-1)],$
                     etraceonly=etraceonly
 
     outfile = apogee_filename('PSF',chip=chiptag[j],num=flatframeid)

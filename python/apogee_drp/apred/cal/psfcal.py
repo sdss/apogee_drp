@@ -189,12 +189,48 @@ def _reference_positions(load, chip_index, *, fiberid=None, yshift=0.0):
     if fiberid is not None and int(fiberid) > 0:
         trace = fits.getdata(load.filename(
             "Fiber", num=fiberid, chip=CHIPS[chip_index]))
-        return np.asarray(trace)[:, np.asarray(trace).shape[1] // 2]
+        trace = np.asarray(trace)
+        # The index of the reference is used as the fiber row, so a Fiber
+        # calibration missing dead fibers would shift every later label.
+        if trace.shape[0] != 300:
+            raise ValueError(f"Fiber calibration {fiberid} has {trace.shape[0]} "
+                             "traces; 300 (one per fiber row) are required")
+        return trace[:, trace.shape[1] // 2]
     root = os.environ.get("APOGEE_DRP_DIR")
     if root is None:
         raise RuntimeError("APOGEE_DRP_DIR is required for reference fiber positions")
     filename = Path(root) / "data" / "cal" / f"{load.instrument}_fiber_positions.fits"
-    return np.asarray(fits.getdata(filename))[chip_index] + float(yshift)
+    positions = np.asarray(fits.getdata(filename), float)
+    # The file is (nfiber, nchip) in numpy order (IDL reads it as [chip, fiber]).
+    if positions.shape[0] != 300 and positions.shape[-1] == 300:
+        positions = positions.T
+    return positions[:, chip_index] + float(yshift)
+
+
+def _fill_missing_fibers(solution, nfibers=300):
+    """Return a solution with one trace per fiber row, in row order.
+
+    Fiber calibrations are used as references whose row index is the fiber
+    row (fiberid = 300 - row).  Fibers without light in the flat are filled
+    by interpolating the measured traces in row index.
+    """
+    fibers = np.asarray(solution.fibers, int)
+    if fibers.size == nfibers and np.array_equal(fibers, np.arange(nfibers)):
+        return solution
+    rows = np.arange(nfibers)
+    trace = np.empty((nfibers, solution.trace.shape[1]), float)
+    for column in range(trace.shape[1]):
+        trace[:, column] = np.interp(rows, fibers, solution.trace[:, column])
+    trace[fibers] = solution.trace
+    coefficients = np.empty((nfibers, 3), float)
+    for row in range(3):
+        coefficients[:, row] = np.interp(rows, fibers, solution.coefficients[:, row])
+    coefficients[fibers] = solution.coefficients
+    peaks = np.interp(rows, fibers, solution.peak_positions)
+    peaks[fibers] = solution.peak_positions
+    return TraceSolution(fibers=rows, trace=trace, coefficients=coefficients,
+                         peak_positions=peaks,
+                         mean_distance=solution.mean_distance)
 
 
 def _write_trace(filename, solution, header):
@@ -294,6 +330,7 @@ def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
                          is not None else _reference_positions(
                              load, index, yshift=shifts[index]))
             solution = find_traces(frame, reference, average=average)
+            solution = _fill_missing_fibers(solution, reference.size)
             _write_trace(outputs[index], solution, frame["header"])
 
 

@@ -387,8 +387,15 @@ def bpm(name: str, context: CalibrationContext) -> None:
 @calibration_builder("fiber")
 def fiber(name: str, context: CalibrationContext) -> None:
     calibrations = context.calibrations(context.mjd(name))
+    row = context.row("fiber", name, required=False)
+    yshift = None
+    text = (str(row["yshift"]).strip()
+            if row is not None and "yshift" in row.dtype.names else "")
+    if text and not text.startswith("#"):
+        yshift = [float(v) for v in text.strip("[] ").split(",")]
+        yshift = yshift[0] if len(yshift) == 1 else yshift
     build_fiber(
-        name, darkid=calibrations.get("darkid"),
+        name, darkid=calibrations.get("darkid"), yshift=yshift,
         flatid=calibrations.get("flatid"), bpmid=calibrations.get("bpmid"),
         apred=context.apred, telescope=context.telescope,
         clobber=context.clobber, unlock=context.unlock,
