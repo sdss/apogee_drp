@@ -459,12 +459,15 @@ def fpiwavesol(fpilinestr,fpilines,wcoef,verbose=True,doplot=False):
     norder = 4
     newwaves = np.zeros((3,300,2048),float)
     newwcoef = np.zeros((3,norder+1,300),float)
+    # Rows/chips with no FPI lines (e.g. dead or low-throughput fibers); filled in after the loop
+    nolines = np.zeros((3,300),bool)
 
     for row in np.arange(300):
         # set up independent variable array with pixel, chip, groupid, and dependent variable (wavelength)
         thisrow, = np.where(fpilines['row'] == row)
         if len(thisrow)==0:
             print('No lines for row ',row)
+            nolines[:,row] = True
             continue
 
         # Global 3-chip fitting
@@ -520,9 +523,7 @@ def fpiwavesol(fpilinestr,fpilines,wcoef,verbose=True,doplot=False):
             ind1, = np.where(fpilines['chip'][thisrow]==chip)
             if len(ind1)==0:
                 print('No lines detected for this row/chip')
-                chrms = 999999.
-                newwcoef[ichip,:,row] = 999999.
-                newwaves[ichip,row,:] = 999999.
+                nolines[ichip,row] = True
                 continue
             chind = thisrow[ind1]
             xx = fpilines['pars'][chind,1]
@@ -564,6 +565,84 @@ def fpiwavesol(fpilinestr,fpilines,wcoef,verbose=True,doplot=False):
             plt.title('Residual to global fit - fiber='+str(row)+' rms='+str(rms)+' npoly='+str(npoly))
             plt.savefig(figfile,bbox_inches='tight')
             print('Saving figure to ',figfile)
+
+    # Arclamp (daily) wavelength solution for each chip/row, used to check and fill in rows
+    pix = np.arange(2048).astype(float)
+    arcwaves = np.full((3,300,2048),np.nan)
+    for ichip,chip in enumerate(chips):
+        xx = np.zeros([3,2048])
+        xx[0,:] = pix
+        xx[1,:] = ichip+1
+        xx[2,:] = 0
+        for r in range(300):
+            if np.all(wcoef[:,r]==0): continue
+            w = wave.func_multi_poly(xx,*wcoef[:,r],npoly=npoly)
+            if np.all(np.isfinite(w)) and np.min(w)>1.4e4 and np.max(w)<1.8e4:
+                arcwaves[ichip,r,:] = w
+    arcok = np.all(np.isfinite(arcwaves),axis=2)
+    # The arclamp solution varies smoothly across fibers; don't trust one that is >5 A
+    #  from the median of its neighbouring fibers (e.g. a failed daily wave fit)
+    for ichip in range(3):
+        okr, = np.where(arcok[ichip,:])
+        bad = []
+        for r in okr:
+            nbr = okr[(np.abs(okr-r)<=3) & (okr!=r)]
+            if len(nbr)<2: continue
+            if np.max(np.abs(arcwaves[ichip,r,:]-np.median(arcwaves[ichip,nbr,:],axis=0)))>5.0:
+                bad.append(r)
+        if len(bad)>0:
+            print('Not using arclamp solution for chip '+chips[ichip]+' fibers '+','.join((300-np.array(bad)).astype(str))+' (>5 A from neighbours)')
+            arcok[ichip,bad] = False
+
+    # Flag gross fit failures. The (FPI - arclamp) difference is smooth across fibers
+    #  (typically <0.5 A from the chip median), so a row that deviates from the median
+    #  difference by >5 A anywhere on the chip is a failed fit, e.g. the per-chip
+    #  polynomial running away at the chip edges. Failures often come in contiguous
+    #  blocks of fibers, so compare to the median over all fibers, not to neighbours.
+    badfit = np.zeros((3,300),bool)
+    for ichip,chip in enumerate(chips):
+        okrows, = np.where(~nolines[ichip,:] & arcok[ichip,:])
+        if len(okrows)<10: continue
+        delta = newwaves[ichip,okrows,:]-arcwaves[ichip,okrows,:]
+        meddelta = np.nanmedian(delta,axis=0)
+        for k,row in enumerate(okrows):
+            dev = np.abs(delta[k,:]-meddelta)
+            if not np.all(np.isfinite(dev)) or np.max(dev)>5.0:
+                badfit[ichip,row] = True
+                print('Bad FPI solution for chip '+chip+' row '+str(row)+' (fiber '+str(300-row)+'): max deviation %.1f A' % np.nanmax(dev))
+        # rows with no usable arclamp solution: just check for out-of-range wavelengths
+        for row in np.where(~nolines[ichip,:] & ~arcok[ichip,:])[0]:
+            w = newwaves[ichip,row,:]
+            if not (np.all(np.isfinite(w)) and np.min(w)>1.4e4 and np.max(w)<1.8e4):
+                badfit[ichip,row] = True
+    badsol = nolines | badfit
+
+    # Fill in rows/chips with no FPI lines or a bad solution
+    #  Use the arclamp solution for that fiber, corrected by the median (FPI - arclamp)
+    #  difference of the nearest good fibers on the same chip. If the arclamp solution
+    #  for that fiber is not usable either, copy the nearest good fiber.
+    for ichip,chip in enumerate(chips):
+        badrows, = np.where(badsol[ichip,:])
+        if len(badrows)==0: continue
+        goodrows, = np.where(~badsol[ichip,:])
+        if len(goodrows)==0:
+            print('No good FPI rows for chip '+chip+'. Cannot fill in.')
+            continue
+        goodarc = goodrows[arcok[ichip,goodrows]]
+        for brow in badrows:
+            if arcok[ichip,brow] and len(goodarc)>0:
+                near = goodarc[np.argsort(np.abs(goodarc-brow))][:4]
+                deltas = newwaves[ichip,near,:]-arcwaves[ichip,near,:]
+                neww = arcwaves[ichip,brow,:] + np.median(deltas,axis=0)
+                newwcoef[ichip,:,brow] = robust.polyfit(pix,neww,norder)
+                newwaves[ichip,brow,:] = robust.npp_polyval(pix,np.flip(newwcoef[ichip,:,brow]))
+                method = 'arclamp + FPI offset of fibers '+','.join((300-near).astype(str))
+            else:
+                near = goodrows[np.argsort(np.abs(goodrows-brow))][:1]
+                newwcoef[ichip,:,brow] = newwcoef[ichip,:,near[0]]
+                newwaves[ichip,brow,:] = newwaves[ichip,near[0],:]
+                method = 'copied from fiber '+str(300-near[0])
+            print('Filled in chip '+chip+' row '+str(brow)+' (fiber '+str(300-brow)+'): '+method)
 
     #import pdb; pdb.set_trace()
 
@@ -756,9 +835,13 @@ def fpi1dwavecal(planfile=None,frameid=None,out=None,instrument=None,fpiid=None,
 
             # Fix wavelengths for broken fibers
             #  just use neighboring good fibers
+            #  bad = all zeros, or non-finite/out-of-range values (e.g. 999999 fill values
+            #  in FPI reference solutions made before the fpiwavesol fill-in fix)
             totwave = np.sum(newwaves[ichip,:,:],axis=1)
-            goodwave = (totwave > 1)
-            bdrows, = np.where(totwave < 1)
+            rowok = np.all(np.isfinite(newwaves[ichip,:,:]) & (newwaves[ichip,:,:] > 1.4e4) &
+                           (newwaves[ichip,:,:] < 1.8e4),axis=1)
+            goodwave = (totwave > 1) & rowok
+            bdrows, = np.where(~goodwave)
             for brow in bdrows:
                 if brow==0:
                     newcoef[ichip,:,brow] = newcoef[ichip,:,brow+1]
