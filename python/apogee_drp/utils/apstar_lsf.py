@@ -741,6 +741,35 @@ class ApStarLSF:
         fits.HDUList(hdus).writeto(filename, overwrite=overwrite, checksum=True)
 
 
+def _valid_extension(model, p, step=2.0):
+    """Data domain, trimmed back toward the training interior wherever the
+    extrapolated polynomial stops giving a finite, positive-width kernel."""
+    lo_d, hi_d = p["data_domain"]
+    tlo, thi = float(p["centers"].min()), float(p["centers"].max())
+    offsets = np.arange(-8, 9)
+    packed = model.doppler_parameters()
+
+    def ok(c):
+        # Use the packed evaluator that downstream readers (ASPCAP) apply.
+        try:
+            par = evaluate_apogee_gh(offsets - (c % 1), np.array([c]), packed)
+        except (ValueError, FloatingPointError):
+            return False
+        return bool(np.isfinite(par).all() and par.sum() > 0 and par.max() > 0)
+
+    lo = tlo
+    for c in np.arange(tlo, lo_d - step, -step):
+        if not ok(max(c, lo_d)):
+            break
+        lo = max(c, lo_d)
+    hi = thi
+    for c in np.arange(thi, hi_d + step, step):
+        if not ok(min(c, hi_d)):
+            break
+        hi = min(c, hi_d)
+    return lo, hi
+
+
 def _edge_check(model, visits, native_models, weights, wave, profiles, core=12, nstep=12):
     """Worst kernel error / peak in the extrapolated chip-edge zones.
 
@@ -1043,7 +1072,11 @@ def derive_apstar_lsf(
         status="EXPERIMENTAL",
     )
     if extrapolate_to_edges:
-        domains = np.array([p["data_domain"] for p in profiles.values()], float)
+        domains = np.array(
+            [_valid_extension(model, p) for p in profiles.values()], float
+        )
+        for p, d in zip(profiles.values(), domains):
+            p["data_domain"] = tuple(d)
         edge = _edge_check(model, visits, native_models, weights, wave, profiles)
         for chip, err in edge.items():
             diagnostics[str(chip)]["edge_max_peak_relative"] = err
