@@ -737,23 +737,19 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
                 pars = copy.copy(popt)
                 # Sometimes the chip gaps are horrible off for some groups
                 #  replace these with "average" values, so we can better remove the outlier points
+                #  Offsets normally agree to <1 pixel across groups, so flag anything >5 pixels
+                #  from the median of the plausible (|offset|<1000) values.
                 if ngroup>1:
-                    bdchip1, = np.where(np.abs(pars[npoly::3]) > 1000)
-                    gdchip1, = np.where(np.abs(pars[npoly::3]) < 1000)                
-                    if len(bdchip1)>0:
-                        print(str(len(bdchip1))+' chip gaps1 are bad',bdchip1)
-                        if len(gdchip1)>0:
-                            pars[npoly+3*bdchip1] = np.median(pars[npoly::3][gdchip1])
-                        else:
-                            pars[npoly+3*bdchip1] = pars0[4]                        
-                    bdchip2, = np.where(np.abs(pars[npoly+2::3]) > 1000)
-                    gdchip2, = np.where(np.abs(pars[npoly+2::3]) < 1000)                
-                    if len(bdchip2)>0:
-                        print(str(len(bdchip2))+' chip gaps1 are bad',bdchip2)
-                        if len(gdchip2)>0:
-                            pars[npoly+2+3*bdchip2] = np.median(pars[npoly+2::3][gdchip2])
-                        else:
-                            pars[npoly+2+3*bdchip2] = pars0[6]
+                    for ich,p0ind,lab in [(0,4,'a'),(2,6,'c')]:
+                        gaps = pars[npoly+ich::3]
+                        okgap = np.abs(gaps) < 1000
+                        medgap = np.median(gaps[okgap]) if np.sum(okgap)>0 else pars0[p0ind]
+                        bdchip, = np.where(np.abs(gaps-medgap) > 5)
+                        if len(bdchip)>0:
+                            print(str(len(bdchip))+' chip'+lab+' gaps are bad',bdchip)
+                            pars[npoly+ich+3*bdchip] = medgap
+                # Save the corrected values (not the raw fit) so they end up in allpars
+                popt = copy.copy(pars)
                 # Now calculate the residuals
                 res = y-func_multi_poly(x,*pars)
                 if verbose: 
@@ -868,14 +864,16 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
             
     # Now refine the solution by averaging zeropoint across all groups and
     # by fitting across different rows to require a smooth solution
-    if ngroup > 1:
+    #  Use maxgroup (all groups), not ngroup, which is left over from the last row
+    #  processed (0 if the last rows have no lines, e.g. dead fibers 1 and 2).
+    if maxgroup > 1:
         print('Refining the solution')
         newpars,newwaves = refine(allpars)
     else:
         newpars = allpars
 
     # Fill in values for "missing/bad" fibers
-    if ngroup>1:
+    if maxgroup>1:
         wmed = np.median(newpars,axis=1)
         wsig = dln.mad(newpars-wmed.reshape(-1,1),axis=1)
         bad10sig = np.abs(newpars-wmed.reshape(-1,1)) > 10*wsig.reshape(-1,1)
@@ -890,7 +888,7 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
                 newpars1 = (newpars[:,ind[0]]+newpars[:,ind[1]])*0.5
                 newpars[:,m] = newpars1
                 # Calculate wavelength arrays from refined solution
-                if ngroup > 1:
+                if maxgroup > 1:
                     x = np.zeros([3,2048])
                     for ichip,chip in enumerate(chips): 
                         x[0,:] = np.arange(2048)
