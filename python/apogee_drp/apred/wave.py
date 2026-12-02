@@ -2585,7 +2585,12 @@ def refine(oldpars,npoly=4,verbose=False):
                 meddw = np.median(dwaves[gd1])
                 sigdw = dln.mad(dwaves[gd1])
                 # outlier rejection
-                gd, = np.where( np.isfinite(dwaves) & (waves[chip][:,col] > 0.)  & (np.abs(dwaves-meddw) < 4*sigdw))
+                #  skip it when there is no scatter (e.g. the reference column 1024, where
+                #  dwaves is identically 0), otherwise every row is rejected and the fit fails
+                if sigdw > 0:
+                    gd, = np.where( np.isfinite(dwaves) & (waves[chip][:,col] > 0.)  & (np.abs(dwaves-meddw) < 4*sigdw))
+                else:
+                    gd = gd1
                 pfit = np.polyfit(rows[gd],waves[chip][gd,col]-waves[chip][gd,1024],3)
                 swaves[chip][gd,col] = np.polyval(pfit,rows[gd]) + waves[chip][gd,1024]
             except:
