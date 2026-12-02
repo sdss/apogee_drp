@@ -162,24 +162,27 @@ def retrofit_apstar_lsf(apstar_file, visit_dir, output=None, *, download=True,
     for k in ("CRVAL1", "CDELT1", "CRPIX1"):
         header[k] = whdr.get(k, 1)
     target = SimpleNamespace(header=header, wave=apstar_wave(whdr), flux=flux)
-    opts = RETROFIT_OPTIONS if options is None else options
-    try:
-        table = build_apstar_lsf_table(target, visitfiles, pixel, global_weights=glob,
-                                       vrel=vrel, options=opts)
-        used = "FULL-DEG4" if options is None else "USER"
-    except (RuntimeError, ValueError):
-        if options is not None:
-            raise
-        # The freer fit occasionally fails to converge; fall back to the
-        # pipeline's default restricted-degree H5 model.
-        table = build_apstar_lsf_table(target, visitfiles, pixel, global_weights=glob,
-                                       vrel=vrel, options=None)
-        used = "PIPELINE"
+    if options is not None:
+        attempts = [("USER", options)]
+    else:
+        # The freer fit occasionally fails to converge or goes nonpositive on
+        # archival LSFs; fall back to progressively simpler polynomial models.
+        attempts = [("FULL-DEG4", RETROFIT_OPTIONS), ("PIPELINE", None),
+                    ("DEG2-H4", dict(degree=2, horder=4, polynomial_degrees=None)),
+                    ("DEG1-H4", dict(degree=1, horder=4, polynomial_degrees=None))]
+    for i, (used, opts) in enumerate(attempts):
+        try:
+            table = build_apstar_lsf_table(target, visitfiles, pixel, global_weights=glob,
+                                           vrel=vrel, options=opts)
+            break
+        except (RuntimeError, ValueError):
+            if i == len(attempts) - 1:
+                raise
     lsfhdu = fits.table_to_hdu(table)
     lsfhdu.header["EXTNAME"] = "LSF TABLE"
     lsfhdu.header["LSFSRC"] = ("RETROFIT", "Built after the fact from apVisit HDU10")
     lsfhdu.header["LSFWGT"] = ("RECONSTRUCTED", "Weights rebuilt from apStar visit rows")
-    lsfhdu.header["LSFOPTS"] = (used, "Polynomial model: FULL-DEG4 or PIPELINE default")
+    lsfhdu.header["LSFOPTS"] = (used, "Polynomial model used (fallbacks: PIPELINE, DEG2-H4, DEG1-H4)")
     hdus[0].header["LSFMODE"] = ("GLOBAL-GH", "Per-flux-row LSFs in LSF TABLE HDU")
     hdus[0].header["LSFVER"] = 1
     hdus[0].header["LSFRETRO"] = (True, "LSF TABLE added by retrofit_apstar_lsf")

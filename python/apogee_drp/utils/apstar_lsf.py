@@ -236,11 +236,16 @@ class VisitLSF:
             raise ValueError("A finite visit-frame VREL in km/s is required")
         if coordinate_scale is None:
             binsize = pars[:, 0]
-            if wave.shape[1] != 4096 or not np.isin(binsize, [1.0, 2.0]).all():
+            if wave.shape[1] == 4096 and np.isin(binsize, [1.0, 2.0]).all():
+                coordinate_scale = binsize / 2
+            elif wave.shape[1] == 2048 and np.all(binsize == 1.0):
+                # Undithered visits (e.g. some DR17 LCO): array pixels are
+                # native pixels, as the LSF widths confirm (same width in A).
+                coordinate_scale = np.ones(3)
+            else:
                 raise ValueError(
                     "Unrecognized native convention: supply coordinate_scale"
                 )
-            coordinate_scale = binsize / 2
         scale = np.broadcast_to(np.asarray(coordinate_scale, float), (3,)).copy()
         resolution = np.broadcast_to(np.asarray(nres, float), (3,)).copy()
         if (
