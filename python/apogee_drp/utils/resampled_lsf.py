@@ -80,6 +80,7 @@ def build_apstar_lsf_table(
     rows = []
     filled_rows = {}
     sigma_rows = {}
+    edge_rows = {}
 
     def fit_row(row, kind, indices, w):
         empty_status = "NO_RV" if not len(indices) else "NO_DATA"
@@ -137,6 +138,8 @@ def build_apstar_lsf_table(
             d["validation_max_peak_relative"]
             for d in result.provenance["diagnostics"].values()
         )
+        edge = result.provenance.get("edge_max_peak_relative")
+        edge_rows[row] = max(edge.values()) if edge else np.nan
         if max_error is not None and error > max_error:
             raise ValueError(
                 f"apStar LSF row {row} ({kind}) error {error:.3%} exceeds {max_error:.3%}"
@@ -180,6 +183,7 @@ def build_apstar_lsf_table(
             PARAMETERS=packed,
             DOMAINS=np.array([r[4] for r in rows]).reshape(-1, 3, 2),
             MAXERR=[r[5] for r in rows],
+            EDGEERR=[edge_rows.get(r[0], np.nan) for r in rows],
             STATUS=[r[6] for r in rows],
             NATIVE_FILLED=[bool(filled_rows.get(r[0], False)) for r in rows],
             NATIVE_SIGMA_REFINED=[bool(sigma_rows.get(r[0],False)) for r in rows],
@@ -193,7 +197,8 @@ def build_apstar_lsf_table(
         LSFFRAME="REST",
         PIXORIG=0,
         QALIMIT=float(qa_threshold),
-        COMMENT="ROW matches zero-based FLUX row; DOMAINS excludes gaps and edges.",
+        COMMENT="ROW matches zero-based FLUX row; DOMAINS span covered pixels per chip "
+        "(polynomial extrapolated ~72 px at chip edges; EDGEERR is the worst edge kernel error/peak).",
     )
     return table
 

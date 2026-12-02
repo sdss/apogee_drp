@@ -741,6 +741,45 @@ class ApStarLSF:
         fits.HDUList(hdus).writeto(filename, overwrite=overwrite, checksum=True)
 
 
+def _edge_check(model, visits, native_models, weights, wave, profiles, core=12, nstep=12):
+    """Worst kernel error / peak in the extrapolated chip-edge zones.
+
+    Exact references are rebuilt with a short ``core`` half-width (only the
+    stencil fully inside every covering visit is needed) and compared, after
+    renormalizing both over the same window, with the polynomial model. Only
+    centers inside every contributing visit's coverage are tested.
+    """
+    out = {}
+    pixel_offsets = np.arange(-core, core + 1)
+    for chip, p in profiles.items():
+        lo_d, hi_d = p["data_domain"]
+        lo_c = max(x[0] for x in p["covered"])
+        hi_c = min(x[1] for x in p["covered"])
+        tlo, thi = p["centers"].min(), p["centers"].max()
+        centers = np.r_[np.linspace(lo_c + core + 14, tlo, nstep), np.linspace(thi, hi_c - core - 14, nstep)] + 0.3
+        worst = 0.0
+        for c in centers:
+            q = int(np.floor(c)) + pixel_offsets
+            try:
+                resp = np.array([
+                    (v.response(wave, c, q, chip) if nat is None else nat.visit_response(v, wave, c, q, chip))
+                    for v, nat in zip(visits, native_models)
+                ])
+            except ValueError:
+                continue
+            w = weights[:, q]
+            total = w.sum(axis=0)
+            if np.any(total <= 0):
+                continue
+            ref = np.sum(resp * w / total, axis=0)
+            ref /= ref.sum()
+            mod = model.evaluate(np.array([c]), (q - c)[None, :])[0]
+            mod /= mod.sum()
+            worst = max(worst, float(np.max(np.abs(mod - ref)) / ref.max()))
+        out[chip] = worst
+    return out
+
+
 def derive_apstar_lsf(
     apstar,
     visitfiles,
@@ -754,6 +793,8 @@ def derive_apstar_lsf(
     fit_h2=False,
     native_calibration=None,
     polynomial_degrees=None,
+    edge_margin=24,
+    extrapolate_to_edges=True,
 ):
     """Derive output-pixel GH coefficients from an apStar and contributing visits.
 
@@ -793,6 +834,18 @@ def derive_apstar_lsf(
     centers_per_chip : int
         Number of training wavelengths per chip, each at three subpixel phases.
         Additional wavelengths/phases are reserved for validation.
+    edge_margin : int
+        Extra pixels, beyond the ``halfwidth`` needed for complete reference
+        kernels, between the covered chip edge and the first training center.
+        It must cover the native sinc stencil (~21*nres/2 native pixels), so
+        values much below 24 make exact reference kernels impossible.
+    extrapolate_to_edges : bool
+        Report each chip domain as the full span of output pixels covered by
+        any contributing visit, so the smooth polynomial is extrapolated over
+        the last ``halfwidth + edge_margin`` pixels (~72 pixels, ~15 A) at
+        each chip edge. Edge accuracy is checked against shorter exact
+        reference kernels and recorded as ``edge_max_peak_relative``. If False,
+        the domain is the training interior.
     polynomial_degrees : sequence of int, optional
         Degree for each fitted field: sigma, H1, H3..Horder, wing fraction,
         wing sigma (insert H2 after H1 if fit_h2=True). Each must be in
@@ -879,8 +932,9 @@ def derive_apstar_lsf(
             rest = visit.wave[chip] / (1 + visit.vrel / CSPEED)
             cover = pixel[(wave >= rest.min()) & (wave <= rest.max())]
             intervals.append((cover.min(), cover.max()))
-        lo = max(x[0] for x in intervals) + halfwidth + 24
-        hi = min(x[1] for x in intervals) - halfwidth - 24
+        lo = max(x[0] for x in intervals) + halfwidth + edge_margin
+        hi = min(x[1] for x in intervals) - halfwidth - edge_margin
+        data_domain = (min(x[0] for x in intervals), max(x[1] for x in intervals))
         if hi <= lo:
             raise ValueError("No fully covered common interior for chip " + str(chip))
         base = np.linspace(lo + 1, hi - 1, centers_per_chip).astype(int)
@@ -944,6 +998,8 @@ def derive_apstar_lsf(
             offsets=offsets,
             reference=reference,
             training=np.arange(len(centers)) < len(train),
+            data_domain=data_domain,
+            covered=[tuple(x) for x in intervals],
         )
     fit_start = time.perf_counter()
     model, diagnostics = fit_polynomial_profiles(
@@ -986,9 +1042,21 @@ def derive_apstar_lsf(
         global_diagnostics=model.diagnostics,
         status="EXPERIMENTAL",
     )
-    domains = np.array(
-        [(p["centers"].min(), p["centers"].max()) for p in profiles.values()]
-    )
+    if extrapolate_to_edges:
+        domains = np.array([p["data_domain"] for p in profiles.values()], float)
+        edge = _edge_check(model, visits, native_models, weights, wave, profiles)
+        for chip, err in edge.items():
+            diagnostics[str(chip)]["edge_max_peak_relative"] = err
+        provenance["edge_max_peak_relative"] = edge
+    else:
+        domains = np.array(
+            [(p["centers"].min(), p["centers"].max()) for p in profiles.values()]
+        )
+    provenance["training_domains"] = [
+        (float(p["centers"].min()), float(p["centers"].max())) for p in profiles.values()
+    ]
+    provenance["edge_margin"] = edge_margin
+    provenance["extrapolate_to_edges"] = bool(extrapolate_to_edges)
     result = ApStarLSF(wave, [], profiles, provenance, model, domains)
     timings["total"] = time.perf_counter() - started
     timings["other"] = (
