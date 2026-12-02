@@ -16,8 +16,10 @@ Because the bad-pixel replacement inside visitcomb is not repeated, the
 continuum and so the weights are approximate; the LSF depends on the weights
 only through the slowly varying mix of visits, so this is a small effect.
 
-The visit Doppler shift used for resampling is VREL = VRAD - BC (DR17 headers
-store barycentric VRADn and BCn); a VRELn keyword is used when present.
+The visit Doppler shift used for resampling is VRELn when present. DR17
+apStar headers have no VRELn; their VRADn keywords (despite the comment) hold
+the Doppler shift itself, not the barycentric velocity: a Doppler rerun gives
+VREL equal to DR17 VRADn to 1e-6 km/s while VHELIO = VREL + BC matches.
 """
 
 from pathlib import Path
@@ -50,8 +52,8 @@ def visit_shifts(header):
     for i in range(1, nvisit + 1):
         if f"VREL{i}" in header:
             v = header[f"VREL{i}"]
-        elif f"VRAD{i}" in header and f"BC{i}" in header:
-            v = float(header[f"VRAD{i}"]) - float(header[f"BC{i}"])
+        elif f"VRAD{i}" in header:
+            v = header[f"VRAD{i}"]  # DR17: VRADn is the observed Doppler shift
         else:
             v = np.nan
         try:
@@ -76,10 +78,13 @@ def visit_continuum(flux, covered):
     return cont
 
 
-def reconstruct_weights(flux, err, bitmask):
-    """Return (pixel_weights, global_weights) shaped (nvisit, nwave)."""
+def reconstruct_weights(flux, err, bitmask, nvisit=None):
+    """Return (pixel_weights, global_weights) shaped (nvisit, nwave).
+
+    DR17 one-visit apStars carry an extra empty flux row; only row 0 is used.
+    """
     nrow, nwave = flux.shape
-    if nrow == 1:
+    if nrow == 1 or nvisit == 1:
         good = np.isfinite(err[0]) & (err[0] > 0)
         return good[None, :].astype(float), None
     nvisit = nrow - 2
@@ -103,7 +108,7 @@ def visit_url(apstar_header, sfile, release="dr17", telescope=None):
     """SAS URL of an apVisit listed in a DR17 apStar header (apo25m/lco25m)."""
     tel = (telescope or apstar_header.get("TELESCOP", "apo25m")).strip()
     field = apstar_header["FIELD"].strip()
-    parts = Path(sfile).stem.split("-")  # apVisit-dr17-PLATE-MJD-FIBER
+    parts = Path(sfile).stem.split("-")  # a[ps]Visit-dr17-PLATE-MJD-FIBER
     plate, mjd = parts[2], parts[3]
     return (f"{SAS}/{release}/apogee/spectro/redux/{release}/visit/"
             f"{tel}/{field}/{plate}/{mjd}/{sfile}")
@@ -146,8 +151,10 @@ def retrofit_apstar_lsf(apstar_file, visit_dir, output=None, *, download=True,
             fetch(visit_url(hdr, s, release, telescope), path)
         visitfiles.append(str(path))
     vrel = visit_shifts(hdr)
-    pixel, glob = reconstruct_weights(flux, err, mask)
-    if nvisit > 1 and flux.shape[0] != nvisit + 2:
+    pixel, glob = reconstruct_weights(flux, err, mask, nvisit)
+    if nvisit == 1:
+        flux = flux[:1]  # DR17 one-visit files have an extra, empty row
+    elif flux.shape[0] != nvisit + 2:
         raise ValueError("apStar flux rows do not match NVISITS")
     # Visits without a shift or without any weight are treated as rejected.
     vrel = np.where(pixel.sum(axis=1) > 0, vrel, np.nan) if nvisit > 1 else vrel
@@ -155,13 +162,24 @@ def retrofit_apstar_lsf(apstar_file, visit_dir, output=None, *, download=True,
     for k in ("CRVAL1", "CDELT1", "CRPIX1"):
         header[k] = whdr.get(k, 1)
     target = SimpleNamespace(header=header, wave=apstar_wave(whdr), flux=flux)
-    table = build_apstar_lsf_table(target, visitfiles, pixel, global_weights=glob,
-                                   vrel=vrel,
-                                   options=RETROFIT_OPTIONS if options is None else options)
+    opts = RETROFIT_OPTIONS if options is None else options
+    try:
+        table = build_apstar_lsf_table(target, visitfiles, pixel, global_weights=glob,
+                                       vrel=vrel, options=opts)
+        used = "FULL-DEG4" if options is None else "USER"
+    except (RuntimeError, ValueError):
+        if options is not None:
+            raise
+        # The freer fit occasionally fails to converge; fall back to the
+        # pipeline's default restricted-degree H5 model.
+        table = build_apstar_lsf_table(target, visitfiles, pixel, global_weights=glob,
+                                       vrel=vrel, options=None)
+        used = "PIPELINE"
     lsfhdu = fits.table_to_hdu(table)
     lsfhdu.header["EXTNAME"] = "LSF TABLE"
     lsfhdu.header["LSFSRC"] = ("RETROFIT", "Built after the fact from apVisit HDU10")
     lsfhdu.header["LSFWGT"] = ("RECONSTRUCTED", "Weights rebuilt from apStar visit rows")
+    lsfhdu.header["LSFOPTS"] = (used, "Polynomial model: FULL-DEG4 or PIPELINE default")
     hdus[0].header["LSFMODE"] = ("GLOBAL-GH", "Per-flux-row LSFs in LSF TABLE HDU")
     hdus[0].header["LSFVER"] = 1
     hdus[0].header["LSFRETRO"] = (True, "LSF TABLE added by retrofit_apstar_lsf")

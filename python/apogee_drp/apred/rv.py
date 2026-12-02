@@ -477,8 +477,11 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
 
 
 def dorv(allvisit,starver,obj=None,telescope=None,apred=None,clobber=False,verbose=False,tweak=False,
-         plot=False,windows=None,apstar_vers='stars',logger=None):
+         plot=False,windows=None,apstar_vers='stars',logger=None,load=None):
     """ Do the Doppler rv jointfit from list of files
+
+    ``load`` may be supplied to read visits from a non-standard layout
+    (e.g. public DR17 files, see apred/dr17_rerun.py).
     """
 
     if logger is None:
@@ -496,7 +499,8 @@ def dorv(allvisit,starver,obj=None,telescope=None,apred=None,clobber=False,verbo
         apred = str(allvisit['apred_vers'][0])
     if telescope is None:
         telescope = str(allvisit['telescope'][0])
-    load = apload.ApLoad(apred=apred,telescope=telescope)
+    if load is None:
+        load = apload.ApLoad(apred=apred,telescope=telescope)
     outfile = load.filename('Star',obj=obj)
     outdir = os.path.dirname(outfile)
     outbase = os.path.splitext(os.path.basename(outfile))[0]
@@ -1220,13 +1224,13 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
             rvtab['autoccf'] = rvtab['autoccf'][:,gdccf]
             apstar.comb_rvtab = rvtab
         except ValueError as err:
-            logger.error('Exception raised in visitcomb RV for: ', apstar.header['FIELD'],apstar.header['OBJID'])
+            logger.error('Exception raised in visitcomb RV for: '+str(apstar.header.get('FIELD',''))+' '+str(apstar.header['OBJID']))
             logger.error("ValueError: {0}".format(err))
         except RuntimeError as err:
-            logger.error('Exception raised in visitcomb RV for: ', apstar.header['FIELD'],apstar.header['OBJID'])
+            logger.error('Exception raised in visitcomb RV for: '+str(apstar.header.get('FIELD',''))+' '+str(apstar.header['OBJID']))
             logger.error("Runtime error: {0}".format(err))
         except: 
-            logger.error('Exception raised in visitcomb RV fit for: ',apstar.header['FIELD'],apstar.header['OBJID'])
+            logger.error('Exception raised in visitcomb RV fit for: '+str(apstar.header.get('FIELD',''))+' '+str(apstar.header['OBJID']))
             
     # Write the spectrum to file
     if write:

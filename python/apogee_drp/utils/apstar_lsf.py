@@ -466,9 +466,14 @@ def fit_chip(
         full[free] = x
         return full
 
+    # Some archival (e.g. DR17 HDU10) native LSFs start outside the bounds,
+    # such as very broad wings; start from the nearest feasible point.
+    lo_b, hi_b = lower.ravel()[free], upper.ravel()[free]
+    span = hi_b - lo_b
+    x0 = np.clip(coefs.ravel()[free], lo_b + 1e-6 * span, hi_b - 1e-6 * span)
     fitted = least_squares(
         lambda x: evaluate(expand(x))[0],
-        coefs.ravel()[free],
+        x0,
         jac=lambda x: evaluate(expand(x))[1][:, free],
         bounds=(lower.ravel()[free], upper.ravel()[free]),
         x_scale="jac",

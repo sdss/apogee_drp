@@ -10,9 +10,9 @@ def test_visit_shifts_from_dr17_header():
     h["NVISITS"] = 3
     h["VRAD1"], h["BC1"] = -39.7, 6.3
     h["VREL2"] = 12.0
-    h["VRAD3"] = -24.0  # no BC: unknown shift
+    h["VRAD3"] = "NaN"
     v = visit_shifts(h)
-    assert np.isclose(v[0], -46.0)
+    assert np.isclose(v[0], -39.7)  # DR17 VRADn is the Doppler shift
     assert v[1] == 12.0
     assert np.isnan(v[2])
 
