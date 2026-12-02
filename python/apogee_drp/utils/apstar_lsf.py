@@ -827,7 +827,7 @@ def derive_apstar_lsf(
     fit_h2=False,
     native_calibration=None,
     polynomial_degrees=None,
-    edge_margin=24,
+    edge_margin=4,
     extrapolate_to_edges=True,
 ):
     """Derive output-pixel GH coefficients from an apStar and contributing visits.
@@ -871,8 +871,7 @@ def derive_apstar_lsf(
     edge_margin : int
         Extra pixels, beyond the ``halfwidth`` needed for complete reference
         kernels, between the covered chip edge and the first training center.
-        It must cover the native sinc stencil (~21*nres/2 native pixels), so
-        values much below 24 make exact reference kernels impossible.
+        The native sinc stencil is kept inside each visit chip separately.
     extrapolate_to_edges : bool
         Report each chip domain as the full span of output pixels covered by
         any contributing visit, so the smooth polynomial is extrapolated over
@@ -961,13 +960,19 @@ def derive_apstar_lsf(
     sigmas, wing_sigmas = [], []
     for chip in range(3):
         # Conservative common interior avoids silently fitting truncated kernels.
-        intervals = []
+        intervals, safe = [], []
         for visit in visits:
             rest = visit.wave[chip] / (1 + visit.vrel / CSPEED)
             cover = pixel[(wave >= rest.min()) & (wave <= rest.max())]
             intervals.append((cover.min(), cover.max()))
-        lo = max(x[0] for x in intervals) + halfwidth + edge_margin
-        hi = min(x[1] for x in intervals) - halfwidth - edge_margin
+            # Keep the native sinc stencil inside the chip: its half-size is in
+            # native samples, so undithered (2048) visits need twice the margin.
+            ns = int(21 * visit.nres[chip] / 2) // 2 + 2
+            inner = np.sort(rest)[ns:-ns]
+            cover = pixel[(wave >= inner.min()) & (wave <= inner.max())]
+            safe.append((cover.min(), cover.max()))
+        lo = max(x[0] for x in safe) + halfwidth + edge_margin
+        hi = min(x[1] for x in safe) - halfwidth - edge_margin
         data_domain = (min(x[0] for x in intervals), max(x[1] for x in intervals))
         if hi <= lo:
             raise ValueError("No fully covered common interior for chip " + str(chip))
