@@ -47,18 +47,46 @@ j = where(plugmap.fiberdata.spectrographid eq 2 and $
              plugmap.fiberdata.holetype eq 'OBJECT' and $
              plugmap.fiberdata.objtype eq 'HOT_STD',nstars)
 
-; make sure we only use good tellurics
-;tell=plugmap.fiberdata[j].fiberid
+;; Pick telluric (HOT_STD) stars with good data on ALL three chips
 tell=[]
 ngd=0
 for i=0,nstars-1 do begin
-  dummy=where((outframe.chipb.mask[*,300-plugmap.fiberdata[j[i]].fiberid] and badmask()) gt 0,nbd)
-  if nbd lt 500 then begin
-    tell=[tell,plugmap.fiberdata[j[i]].fiberid]
-    ngd+=1
-  endif
+  fid = plugmap.fiberdata[j[i]].fiberid
+  row = 300-fid
+  good = 1
+  reason = ''
+  for ichip=0,2 do begin
+    w = outframe.(ichip).wavelength[*,row]
+    f = outframe.(ichip).flux[*,row]
+    m = outframe.(ichip).mask[*,row]
+    ;; Too many bad pixels
+    dummy = where((m and badmask()) gt 0,nbd)
+    if nbd ge 500 then begin
+      good = 0
+      reason += ' chip'+strtrim(ichip,2)+':mask'
+    endif
+    ;; Wavelengths must be finite and in the APOGEE range (catches 999999 fill values)
+    dummy = where(finite(w) eq 0 or w lt 15000. or w gt 17100.,nbdw)
+    if nbdw gt 0 then begin
+      good = 0
+      reason += ' chip'+strtrim(ichip,2)+':wave'
+    endif
+    ;; Need mostly finite, positive flux (the fit takes alog10 of it)
+    dummy = where(finite(f) eq 1 and f gt 0,ngdf)
+    if ngdf lt 0.5*npix then begin
+      good = 0
+      reason += ' chip'+strtrim(ichip,2)+':flux'
+    endif
+  endfor
+  if good eq 1 then begin
+    tell = [tell,fid]
+    ngd += 1
+  endif else begin
+    if not keyword_set(silent) then $
+      print,'Skipping telluric star fiber '+strtrim(fid,2)+':'+reason
+  endelse
 endfor
-nstars=ngd
+nstars = ngd
 
 ; need tellurics to do relative flux cal
 if nstars gt 0 then begin
@@ -164,13 +192,19 @@ if nstars gt 0 then begin
   ; apply the fit. Note that a term is added so that response gives 1/lambda**-4 shape
   for ichip=0,2 do begin
     for irow=0,299 do begin 
-      w=outframe.(ichip).wavelength[*,row]
-      spec=outframe.(ichip).flux[*,row]
+      w=outframe.(ichip).wavelength[*,irow]
       x = w-16000.
       ;;logflux = pars[0]*x^4 + pars[1]*x^3 + pars[2]*x^2 + pars[3]*x
       logflux = pars[0]*x^5 + pars[1]*x^4 + pars[2]*x^3 + pars[3]*x^2 + pars[4]*x
       logflux += 4*alog10(w/16000.)
       resp= 10.^logflux
+      ;; Don't apply a garbage response where the wavelength is bad
+      bdw = where(finite(w) eq 0 or w lt 15000. or w gt 17100. or $
+                  finite(resp) eq 0 or resp le 0,nbdw)
+      if nbdw gt 0 then begin
+        resp[bdw] = 1.0
+        outframe.(ichip).mask[bdw,irow] OR= maskval('BADPIX')
+      endif
       outframe.(ichip).flux[*,irow] /= resp
       bderr=where(outframe.(ichip).err[*,irow] eq baderr(),nbd)
       outframe.(ichip).err[*,irow] /= resp
