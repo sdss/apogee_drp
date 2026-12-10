@@ -185,9 +185,17 @@ def idl_median_filter_1d(
     width: int,
     *,
     edge_copy: bool,
+    medfilt1d: bool = False,
 ) -> np.ndarray:
     """
     Apply the one-dimensional IDL median-filter placement convention.
+
+    The default reproduces ``MEDFILT2D(..., DIM=2)``: the last ``width -
+    width/2`` values are restored (or, with /EDGE_COPY, set from the value
+    before them) regardless of the array length.  ``medfilt1d=True``
+    reproduces ``MEDIAN(x, width)`` / ``MEDFILT1D`` instead (odd widths):
+    positions ``width/2 .. n-1-width/2`` are filtered and /EDGE_COPY uses
+    ``width/2`` end values for an even length.  Both verified against IDL 8.8.
 
     Filtering is along the final axis.  With ``edge_copy=True``, this matches
     ``MEDFILT1D(..., /EDGE_COPY)`` and ``MEDFILT2D(..., DIM=2,
@@ -212,6 +220,7 @@ def idl_median_filter_1d(
 
     left = width // 2
     right = width - left
+    stop = nvalue - left if (medfilt1d and width % 2 == 1) else nvalue - right
     result = values.astype(
         np.result_type(values.dtype, np.float32), copy=True
     )
@@ -221,7 +230,7 @@ def idl_median_filter_1d(
         # Batched masked-array sorting is slower for the CR use case:
         # thousands of pixels but only ~45 read differences. Preserve the
         # faster v23 loop when Numba is unavailable or deliberately bypassed.
-        for index in range(left, nvalue - right):
+        for index in range(left, stop):
             result[..., index] = np.nanmedian(
                 values[..., index - left : index - left + width],
                 axis=-1,
@@ -231,10 +240,8 @@ def idl_median_filter_1d(
         # stack in one NumPy call. For the 2048-element reference profiles,
         # this removes thousands of small masked-array median calls.
         #
-        # The strided view contains nvalue-width+1 windows, whereas MEDFILT1D
-        # retains only nvalue-width filtered positions under the APOGEE
-        # placement convention. Dropping the final window preserves that
-        # historical off-by-one edge behavior exactly.
+        # The strided view contains nvalue-width+1 windows, one per filtered
+        # position of IDL MEDIAN for an odd width.
         window_shape = values.shape[:-1] + (nvalue - width + 1, width)
         window_strides = values.strides + (values.strides[-1],)
         windows = np.lib.stride_tricks.as_strided(
@@ -243,13 +250,17 @@ def idl_median_filter_1d(
             strides=window_strides,
             writeable=False,
         )
-        filtered = np.nanmedian(windows[..., :-1, :], axis=-1)
-        result[..., left : nvalue - right] = filtered
+        nfilter = stop - left
+        filtered = np.nanmedian(windows[..., :nfilter, :], axis=-1)
+        result[..., left : stop] = filtered
 
     if edge_copy:
+        # IDL MEDFILT1D /EDGE_COPY: wid2e = width - width/2, reduced to
+        # width/2 for an even-length array; result[n-wid2e:] = result[n-1-wid2e].
+        wid2e = left if (medfilt1d and nvalue % 2 == 0) else right
         result[..., :left] = result[..., left : left + 1]
-        result[..., nvalue - right :] = result[
-            ..., nvalue - right - 1 : nvalue - right
+        result[..., nvalue - wid2e :] = result[
+            ..., nvalue - wid2e - 1 : nvalue - wid2e
         ]
     return result
 

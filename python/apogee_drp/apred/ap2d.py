@@ -888,8 +888,13 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             hdu = fits.HDUList()
             hdu.append(fits.PrimaryHDU(header=head))
  
+            # frame_wave is keyed by chip index when there is no wavelength
+            # step (chips=[1] -> {1: ...}); by position otherwise.
+            chipout = (frame_wave[ichip] if isinstance(frame_wave, dict)
+                       and ichip in frame_wave else chipout)
+
             # HDU1 - Flux
-            flux = frame_wave[i]['flux']
+            flux = chipout['flux']
             if outlong:
                 flux = np.round(flux).astype(int)
             else:
@@ -901,7 +906,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             hdu[1].header['EXTNAME'] = 'FLUX'
             
             # HDU2 - error
-            err = errout(frame_wave[i]['err']) 
+            err = errout(chipout['err']) 
             if outlong:
                 err = np.round(err).astype(np.int32) 
             else:
@@ -913,7 +918,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             hdu[2].header['EXTNAME'] = 'ERROR'
             
             # HDU3 - mask
-            mask = frame_wave[i]['mask']
+            mask = chipout['mask']
             mask = mask.astype(np.int16)
             hdu.append(fits.ImageHDU(mask.T))
             hdu[3].header['CTYPE1'] = 'Pixel'
@@ -934,7 +939,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
  
             if wavefile is not None:
                 # HDU4 - Wavelengths
-                wave = frame_wave[i]['wavelength']
+                wave = chipout['wavelength']
                 hdu.append(fits.ImageHDU(wave.T))
                 hdu[4].header['CTYPE1'] = 'Pixel'
                 hdu[4].header['CTYPE2'] = 'Fiber'
@@ -943,7 +948,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
                 
                 # HDU5 - Wavelength solution coefficients [DOUBLE]
                 #-------------------------------------------------
-                wcoef = frame_wave[i]['wcoef'].astype(float)
+                wcoef = chipout['wcoef'].astype(float)
                 hdu.append(fits.ImageHDU(wcoef.T))
                 hdu[5].header['CTYPE1'] = 'Pixel'
                 hdu[5].header['CTYPE2'] = 'Parameters'

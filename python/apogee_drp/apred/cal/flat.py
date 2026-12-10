@@ -21,7 +21,8 @@ from .flatplot import flatplot
 
 CHIPS = ("a", "b", "c")
 DETECTOR_SHAPE = (2048, 2048)
-NORM_SLICE = (slice(800, 1000), slice(800, 1200))
+# IDL flatsum[800:1200,800:1000] (inclusive, [x,y]) -> rows 800..1000, cols 800..1200
+NORM_SLICE = (slice(800, 1001), slice(800, 1201))
 A_OUTER_SLICE = (slice(500, 1501), slice(1950, 2045))
 B_LEFT_SLICE = (slice(500, 1501), slice(5, 101))
 C_INNER_SLICE = (slice(500, 1501), slice(5, 101))
@@ -32,17 +33,82 @@ __all__ = [
     "normalize_flat_chips",
 ]
 
+def _idl_median(values, axis=None):
+    """IDL MEDIAN without /EVEN: NaNs ignored, upper middle of an even count."""
+    data = np.asarray(values)
+    if axis is None:
+        data = np.sort(data, axis=None)
+        data = data[np.isfinite(data)]
+        return data[data.size // 2] if data.size else np.float32(np.nan)
+    ordered = np.sort(data, axis=axis)                     # NaNs last
+    count = np.sum(np.isfinite(ordered), axis=axis, keepdims=True)
+    index = np.minimum(count // 2, data.shape[axis] - 1)
+    value = np.take_along_axis(ordered, index, axis=axis)
+    return np.squeeze(np.where(count > 0, value, np.nan), axis=axis)
+
+
+def _idl_zap(image, xwidth=100, ywidth=10):
+    """IDL ``zap(image, [xwidth, ywidth])``: running median, numpy (y, x).
+
+    The window is x-xwidth/2..x+xwidth/2, y-ywidth/2..y+ywidth/2, truncated
+    at the edges; NaNs are ignored and an even count takes the upper middle.
+    """
+    from numpy.lib.stride_tricks import as_strided
+    data = np.asarray(image, dtype=np.float32)
+    ny, nx = data.shape
+    hx, hy = int(xwidth) // 2, int(ywidth) // 2
+    wx, wy = 2 * hx + 1, 2 * hy + 1
+    padded = np.full((ny + 2 * hy, nx + 2 * hx), np.inf, dtype=np.float32)
+    inner = np.where(np.isfinite(data), data, np.inf)
+    padded[hy:hy + ny, hx:hx + nx] = inner
+    result = np.empty_like(data)
+    for y in range(ny):
+        block = padded[y:y + wy]
+        windows = as_strided(block, shape=(nx, wy, wx),
+                             strides=(block.strides[1], block.strides[0],
+                                      block.strides[1])).reshape(nx, wy * wx)
+        count = np.isfinite(windows).sum(axis=1)
+        kth = count // 2
+        part = np.partition(windows, np.unique(np.minimum(kth, wy * wx - 1)), axis=1)
+        value = part[np.arange(nx), np.minimum(kth, wy * wx - 1)]
+        result[y] = np.where(count > 0, value, np.nan)
+    return result
+
+
+def _idl_grow_mask(mask, localflat, low=0.95, high=1.05, niter=11):
+    """IDL mkflat neighbour growth on the flattened image.
+
+    Neighbours are found with flat-index offsets, so they wrap across rows
+    as in IDL; bit 4 is ORed onto every qualifying neighbour, masked or not.
+    """
+    flatmask = mask.reshape(-1)
+    local = np.asarray(localflat).reshape(-1)
+    npix = flatmask.size
+    offsets = (-1, 1, -2049, -2048, -2047, 2047, 2048, 2049)
+    with np.errstate(invalid="ignore"):
+        for _ in range(niter):
+            masked = np.flatnonzero(flatmask > 0)
+            for offset in offsets:
+                neighbors = masked + offset
+                neighbors[(neighbors < 0) | (neighbors > npix)] = 0
+                neighbors = np.minimum(neighbors, npix - 1)   # IDL clips
+                values = local[neighbors]
+                flatmask[neighbors[values < low]] |= np.uint8(4)
+                flatmask[neighbors[values > high]] |= np.uint8(4)
+    return mask
+
+
 def _normalization_median(array, region, label):
-    """Return a valid normalization median."""
-    value = np.nanmedian(np.asarray(array)[region])
+    """Return a valid normalization median (IDL MEDIAN semantics)."""
+    value = _idl_median(np.asarray(array)[region])
     if not np.isfinite(value) or value == 0:
         raise ValueError(f"Invalid {label} normalization: {value}")
-    return float(value)
+    return np.float32(value)
 
 
 def normalize_flat_chips(flatsum):
     """Normalize three summed detector flats across their chip boundaries."""
-    flatsum = np.asarray(flatsum, dtype=float).copy()
+    flatsum = np.asarray(flatsum, dtype=np.float32).copy()
     if flatsum.shape != DETECTOR_SHAPE + (3,):
         raise ValueError(
             "flatsum must have shape (2048, 2048, 3); "
@@ -87,7 +153,7 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     This function contains no APOGEE path handling or FITS I/O, making it
     suitable for direct unit testing with synthetic arrays.
     """
-    flat = np.asarray(flat, dtype=float).copy()
+    flat = np.asarray(flat, dtype=np.float32).copy()
     flatmask = np.asarray(flatmask)
     if flat.shape != flatmask.shape:
         raise ValueError("flat and flatmask must have identical shapes")
@@ -102,28 +168,12 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     flat[reduction_bad] = np.nan
     mask[reduction_bad] |= np.uint8(1)
 
-    # IDL used ZAP(flat, [100, 10]) as a local reference image.  A
-    # NaN-aware boxcar gives the same intended large-scale comparison
-    # without the enormous cost of a 100x10 running median.
-    reference = nan_uniform_filter(flat, size=(100, 10))
-    localflat = safe_divide(flat, reference)
-
-    rejected = (
-        (localflat < 0.85)
-        | (localflat > 1.25)
-        | (flat < 0.1)
-    )
+    # IDL: localflat = flat/zap(flat,[100,10])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        localflat = flat / _idl_zap(flat, 100, 10)
+        rejected = (localflat < 0.85) | (flat < 0.1) | (localflat > 1.25)
     mask[rejected] |= np.uint8(2)
-
-    # Grow only into neighboring pixels that exceed the looser thresholds.
-    loose_rejection = (localflat < 0.95) | (localflat > 1.05)
-    structure = np.ones((3, 3), dtype=bool)
-    for _ in range(11):
-        neighbors = binary_dilation(mask != 0, structure=structure)
-        new_neighbors = neighbors & loose_rejection & (mask == 0)
-        if not np.any(new_neighbors):
-            break
-        mask[new_neighbors] |= np.uint8(4)
+    _idl_grow_mask(mask, localflat)
 
     zero = np.isfinite(flat) & (flat == 0)
     mask[zero] |= np.uint8(8)
@@ -152,13 +202,18 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     else:
         # Preserve the historical behavior: record an estimate of the
         # spectral signature, but do not divide it out of the flat.
-        profile = np.nanmedian(flat, axis=0)
+        # IDL: cols[icol]=median(flat[icol,*]) (no /EVEN: upper middle of
+        # an even count, NaNs ignored), then ROBUST_POLY_FIT(x,cols,2).
+        from ...utils.numerics import idl_robust_poly_fit
+        ordered = np.sort(flat, axis=0)  # NaNs last
+        count = np.sum(np.isfinite(ordered), axis=0)
+        profile = np.where(count > 0, ordered[np.minimum(count // 2, flat.shape[0] - 1),
+                                             np.arange(flat.shape[1])], np.nan)
         x = np.arange(flat.shape[1], dtype=float)
         good = np.isfinite(profile)
         if np.count_nonzero(good) >= 3:
-            #coefficients = np.polyfit(x[good], profile[good], 2)
-            coefficeints = robust.polyfit(x[good], profile[good], 2)
-            profile = np.polyval(coefficients, x)
+            coefficients = idl_robust_poly_fit(x[good], profile[good], 2)
+            profile = np.polynomial.polynomial.polyval(x, coefficients)
         else:
             profile = np.ones(flat.shape[1], dtype=float)
         spectral_flat = np.broadcast_to(
@@ -172,7 +227,7 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
 
 def combine_flat_frames(load, images, nrep):
     """Median groups of ap2D frames and sum the resulting groups."""
-    flatsum = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.float64)
+    flatsum = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.float32)   # IDL fltarr
     flatmasks = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.uint32)
     first_header = None
 
@@ -195,7 +250,7 @@ def combine_flat_frames(load, images, nrep):
             if len(samples) == 1:
                 flatsum[:, :, ichip] += samples[0]
             else:
-                flatsum[:, :, ichip] += np.nanmedian(np.stack(samples), axis=0)
+                flatsum[:, :, ichip] += _idl_median(np.stack(samples), axis=0)
 
     if first_header is None:
         raise RuntimeError("No ap2D flat frames were read")

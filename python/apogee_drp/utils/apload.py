@@ -708,6 +708,7 @@ class ApLoad:
     
     def cmjd(self,frame) :
         """ Get chracter MJD from frame number """
+        frame = int(frame)
         num = (frame - frame%10000 ) / 10000
         return('{:05d}'.format(int(num)+55562) )
     

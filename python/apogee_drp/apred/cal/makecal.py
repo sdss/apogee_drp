@@ -172,7 +172,21 @@ class CalibrationContext:
         return int(self.load.cmjd(int(np.atleast_1d(exposure)[0])))
 
     def calibrations(self, mjd: int) -> dict[str, Any]:
-        return getcal(self.calfile, int(mjd))
+        """Calibration IDs for an MJD, under both ``dark`` and ``darkid`` keys.
+
+        ``getcal`` returns the bare cal-table names (``dark``, ``sparse``,
+        ...), while the builders ask for ``darkid``, ``sparseid``, ....
+        Purely numeric IDs are returned as ints.
+        """
+        calibrations = getcal(self.calfile, int(mjd))
+        for key in list(calibrations.keys()):
+            value = calibrations[key]
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value)
+                calibrations[key] = value
+            if not key.endswith("id") and key + "id" not in calibrations:
+                calibrations[key + "id"] = value
+        return calibrations
 
     @staticmethod
     def calid(calibrations: Mapping[str, Any], *names: str, default=None):

@@ -7,10 +7,11 @@ from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
-from scipy.interpolate import interp1d
+from scipy.interpolate import CubicSpline, interp1d
 from scipy.ndimage import gaussian_filter1d
 
 from ...utils import apload
+from ...datamodel.products import file_is_complete
 from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -172,13 +173,13 @@ def _interpolate_models(model_wave, models, target_wave):
         model_wave, models, target_wave)
     order = np.argsort(model_wave)
     source_wave = model_wave[order]
-    flat = models.reshape(-1, model_wave.size)
-    result = np.empty((flat.shape[0], target_wave.size), dtype=float)
-    for index, spectrum in enumerate(flat):
-        ordered = spectrum[order]
-        result[index] = np.interp(
-            target_wave, source_wave, ordered,
-            left=ordered[0], right=ordered[-1])
+    flat = models.reshape(-1, model_wave.size)[:, order]
+    # IDL aptelluric_convolve uses SPLINE() here; linear interpolation of the
+    # 0.1 A model changes deep-line depths by ~1-2%.
+    spline = CubicSpline(source_wave, flat, axis=1, bc_type="natural",
+                         extrapolate=False)
+    inside = np.clip(target_wave, source_wave[0], source_wave[-1])
+    result = spline(inside)
     return result.reshape(models.shape[:-1] + (target_wave.size,))
 
 
@@ -228,18 +229,35 @@ def _apply_position_dependent_lsf(spectra, profiles):
     if profiles.ndim != 2 or profiles.shape[0] != spectra.shape[1]:
         raise ValueError("profiles must have [wavelength,offset] dimensions")
 
+    # Scatter each input sample k with its own LSF, as IDL aptelluric_convolve:
+    #   out[k-half+j] += profile[k, j] * spectrum[k],  half <= k < n-half.
+    # A gather (out[k] = sum_j profile[k, j] * spectrum[k-half+j]) applies the
+    # LSF mirrored, which is wrong for the asymmetric Gauss-Hermite LSF.
     half = profiles.shape[1] // 2
-    padded = np.pad(spectra, ((0, 0), (half, half)), mode="edge")
+    n = spectra.shape[1]
+    if n <= 2 * half:
+        raise ValueError("spectra are shorter than the LSF kernel")
     output = np.zeros_like(spectra)
+    source = spectra[:, half:n - half]
     for index in range(profiles.shape[1]):
-        output += padded[:, index:index + spectra.shape[1]] * profiles[:, index]
+        output[:, index:index + n - 2 * half] += (
+            source * profiles[half:n - half, index])
     return output
 
 
 def convolve_gauss_hermite_models(
         model_wave, models, target_wave, fine_pixel, lsf_parameters, *,
-        oversample=2, kernel_half_width=14):
+        oversample=2, kernel_half_width=7, compute_oversample=10):
     """Convolve telluric grids with the full APOGEE Gauss-Hermite LSF.
+
+    The model is interpolated and convolved on a grid ``compute_oversample``
+    samples per detector pixel, then sampled at the output grid
+    (``oversample`` per pixel, given by ``fine_pixel``/``target_wave``).
+    IDL aptelluric_convolve computes on the 0.5 px output grid itself
+    (``compute_oversample=oversample``), which point-samples the 0.1 A model
+    every ~0.15 A and changes deep-line depths by ~1% (median) / 2.5% (p99).
+    After convolution the spectrum is smooth (LSF FWHM ~2 px), so sampling
+    it at 0.5 px loses nothing.
 
     The Doppler evaluator retains the Hermite terms, extended wings, and
     detector-position dependence that are lost when an LSF is replaced by a
@@ -268,6 +286,10 @@ def convolve_gauss_hermite_models(
     if int(kernel_half_width) != kernel_half_width or kernel_half_width <= 0:
         raise ValueError("kernel_half_width must be a positive integer")
     oversample = int(oversample)
+    if (int(compute_oversample) != compute_oversample or
+            compute_oversample < oversample or compute_oversample % oversample):
+        raise ValueError("compute_oversample must be a multiple of oversample")
+    factor = int(compute_oversample) // oversample
     parameters = _normalize_lsf_parameters(lsf_parameters)
     if target_wave.shape[0] == 1 and parameters.shape[0] > 1:
         target_wave = np.broadcast_to(
@@ -277,21 +299,32 @@ def convolve_gauss_hermite_models(
         raise ValueError(
             "target_wave and LSF parameters must contain the same fibers")
 
-    half = int(kernel_half_width) * oversample
+    half = int(kernel_half_width) * oversample * factor
     sample_offsets = np.arange(-half, half + 1, dtype=float)
-    detector_offsets = sample_offsets / oversample
+    detector_offsets = sample_offsets / (oversample * factor)
+    nout = target_wave.shape[1]
+    ncomp = (nout - 1) * factor + 1
+    # output sample m is compute sample m*factor
+    nearest = np.minimum(np.rint(np.arange(ncomp) / factor).astype(int), nout - 1)
     output = np.empty(
         models.shape[1:3] + (len(SPECIES), parameters.shape[0],
                              target_wave.shape[1]),
         dtype=np.float32)
     for fiber, vector in enumerate(parameters):
-        interpolated = _interpolate_models(
-            model_wave, models, target_wave[fiber])
-        flat = interpolated.reshape(-1, target_wave.shape[1])
+        outpix = fine_pixel[fiber]
+        comppix = outpix[0] + np.arange(ncomp) * (
+            (outpix[-1] - outpix[0]) / (ncomp - 1))
+        # target_wave is piecewise linear between detector pixels, which lie on
+        # the output grid, so linear interpolation onto the finer grid is exact.
+        compwave = np.interp(comppix, outpix, target_wave[fiber])
+        interpolated = _interpolate_models(model_wave, models, compwave)
+        flat = interpolated.reshape(-1, ncomp)
+        # The LSF changes negligibly over half a pixel: evaluate it at the
+        # output samples and use the nearest one for each compute sample.
         profiles = evaluate_gauss_hermite_lsf(
-            vector, fine_pixel[fiber], detector_offsets,
-            positive=True, normalize=True)
-        convolved = _apply_position_dependent_lsf(flat, profiles)
+            vector, outpix, detector_offsets,
+            positive=True, normalize=True)[nearest]
+        convolved = _apply_position_dependent_lsf(flat, profiles)[:, ::factor]
         shaped = convolved.reshape(
             len(SPECIES), models.shape[1], models.shape[2],
             target_wave.shape[1])
@@ -321,12 +354,24 @@ def _load_lsf_array(filename):
 def _load_lsf(filename):
     """Load the parameter vectors, evaluated array, and fitting method."""
     with fits.open(filename) as hdus:
-        if hdus[0].data is None:
+        if hdus[0].data is not None:
+            # Python LSF builder: LSFPARS in the primary, LSFMETH string.
+            phdu = hdus[0]
+            method = str(phdu.header.get("LSFMETH", "")).strip().upper()
+        elif "LSFPARS" in hdus and hdus["LSFPARS"].data is not None:
+            # IDL aplsf layout (production): empty primary, LSFPARS in ext 1,
+            # "LSF ARRAY" in ext 2.  IDL LSFs are always Gauss-Hermite; its
+            # LSFMETHD card is the fitting strategy, not the profile form.
+            phdu = hdus["LSFPARS"]
+            method = str(phdu.header.get("LSFMETH", "GAUSS-HERMITE")).strip().upper()
+        else:
             raise ValueError(f"LSF file has no parameter array: {filename}")
-        method = str(hdus[0].header.get("LSFMETH", "")).strip().upper()
-        array = (None if len(hdus) <= 1 or hdus[1].data is None else
-                 np.asarray(hdus[1].data, dtype=float))
-        raw_parameters = np.asarray(hdus[0].data, dtype=float)
+        if "LSF ARRAY" in hdus:
+            array = np.asarray(hdus["LSF ARRAY"].data, dtype=float)
+        else:
+            array = (None if len(hdus) <= 1 or hdus[1].data is None else
+                     np.asarray(hdus[1].data, dtype=float))
+        raw_parameters = np.asarray(phdu.data, dtype=float)
         parameters = (_normalize_lsf_parameters(raw_parameters)
                       if method in {"GAUSS-HERMITE", "GAUSS_HERMITE", "GH"}
                       else raw_parameters)
@@ -352,6 +397,9 @@ def _write_telluric(filename, wavelength, convolved, metadata, *, apred,
     primary.header["WAVEID"] = str(waveid)
     primary.header["LSFID"] = str(lsfid)
     primary.header["LSFMETH"] = str(lsf_method)
+    if "convsamp" in metadata:
+        primary.header["CONVSAMP"] = (int(metadata["convsamp"]),
+                                      "convolution samples per pixel")
     hdus = [primary]
     for air in range(metadata["nair"]):
         image = fits.ImageHDU(convolved[air], name="TELLURIC")
@@ -368,7 +416,7 @@ def _write_telluric(filename, wavelength, convolved, metadata, *, apred,
 
 def build_telluric(tellid, *, apred="daily", telescope="apo25m",
                    model_directory=None, oversample=2, extend=20,
-                   full=True, kernel_half_width=14,
+                   full=True, kernel_half_width=7, compute_oversample=10,
                    clobber=False, nowait=False, unlock=False, verbose=False):
     """Build three ``Telluric-WAVEID-LSFID`` calibration files."""
     waveid, lsfid = parse_telluric_id(tellid)
@@ -384,15 +432,18 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
             raise RuntimeError(
                 f"Telluric product {name} resolved to {len(outputs)} files; "
                 f"expected {len(CHIPS)}")
-        wave_status = load.product_status("wave", waveid)
-        lsf_status = load.product_status("lsf", lsfid)
-        missing = [filename for filename, complete in
-                   {**wave_status, **lsf_status}.items() if not complete]
+        # A 5-digit wave ID is a daily wavecal named by MJD (apWave-a-61381),
+        # not an exposure number, so it needs the unpadded dailywave layout.
+        waveproduct = "dailywave" if int(waveid) < 10_000_000 else "wave"
+        wavefiles = load.product_files(waveproduct, waveid)
+        # Only the three chip LSF files are read here; the LSF builder's
+        # -diagnostics file is optional (older LSF products lack it).
+        lsffiles = load.product_files("lsf", lsfid)[:len(CHIPS)]
+        missing = [filename for filename in [*wavefiles, *lsffiles]
+                   if not file_is_complete(filename)]
         if missing:
             raise FileNotFoundError(
                 "Missing Telluric dependency files: " + ", ".join(missing))
-        wavefiles = load.product_files("wave", waveid)
-        lsffiles = load.product_files("lsf", lsfid)[:len(CHIPS)]
         model_wave, models, metadata = load_telluric_models(model_directory)
         for chip, wavefile, lsffile, output in zip(
                 CHIPS, wavefiles, lsffiles, outputs):
@@ -415,7 +466,8 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
                 convolved = convolve_gauss_hermite_models(
                     model_wave, models, fine_wave, fine_pixel,
                     lsf_parameters, oversample=oversample,
-                    kernel_half_width=kernel_half_width)
+                    kernel_half_width=kernel_half_width,
+                    compute_oversample=compute_oversample)
                 convolution_method = "GAUSS-HERMITE"
             else:
                 if lsf_array is None:
@@ -425,7 +477,9 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
                     oversample=oversample)
                 convolution_method = "GAUSSIAN"
             _write_telluric(
-                output, fine_wave, convolved, metadata, apred=apred,
+                output, fine_wave, convolved,
+                {**metadata, "convsamp": (compute_oversample if use_full
+                                          else oversample)}, apred=apred,
                 waveid=waveid, lsfid=lsfid,
                 lsf_method=convolution_method)
             if verbose:

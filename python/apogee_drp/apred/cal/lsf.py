@@ -8,11 +8,13 @@ the existing APOGEE LSF readers.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
+from scipy import special
 from scipy.ndimage import median_filter
 from scipy.optimize import curve_fit, least_squares
 from scipy.signal import find_peaks
@@ -231,10 +233,58 @@ def pack_ghlsf_parameters(binsize, xoffset, porder, ghcoefs, *,
     return np.concatenate(parts)
 
 
+# Coefficients of x^k in the probabilists' Hermite polynomials He_n, n = 0..9.
+_HERMITE_E = [np.polynomial.hermite_e.herme2poly([0] * n + [1]) for n in range(10)]
+
+
+def _gausshermitebin(x, par, binsize=1.0):
+    """Port of IDL ``gausshermitebin.pro`` (pixel-integrated Hermite functions).
+
+    ``par`` is [N, 3+nherm]: height, center, sigma, H0..H(nherm-1).  The
+    integral over all pixels is height*H0*binsize.  Unlike
+    ``doppler.lsf.gausshermitebin`` (1.0.10), this keeps the highest-order
+    term (doppler's loops stop at nherm-2).
+    """
+    x = np.asarray(x, dtype=float)
+    par = np.asarray(par, dtype=float)
+    nherm = par.shape[1] - 3
+    if nherm < 1 or nherm > 10:
+        raise ValueError("gausshermitebin supports H0..H9")
+    w1 = (x - 0.5 * binsize - par[:, 1]) / par[:, 2]
+    w2 = (x + 0.5 * binsize - par[:, 1]) / par[:, 2]
+    e1 = np.exp(-0.5 * w1 ** 2)
+    e2 = np.exp(-0.5 * w2 ** 2)
+    # integ[i] = integral_{w1}^{w2} w^i exp(-w^2/2) dw
+    integ = np.zeros((nherm, x.size))
+    integ[0] = np.sqrt(np.pi / 2) * (special.erf(w2 / np.sqrt(2)) -
+                                     special.erf(w1 / np.sqrt(2)))
+    if nherm > 1:
+        integ[1] = e1 - e2
+    for i in range(2, nherm):
+        integ[i] = (-w2 ** (i - 1) * e2 + w1 ** (i - 1) * e1) + (i - 1) * integ[i - 2]
+    # power-of-w coefficients of sum_n H_n He_n(w)/sqrt(n!)
+    hh = np.zeros((nherm, x.size))
+    for n in range(nherm):
+        coef = _HERMITE_E[n] / np.sqrt(math.factorial(n))
+        for k, c in enumerate(coef):
+            if c != 0:
+                hh[k] += c * par[:, 3 + n]
+    return (hh * integ).sum(axis=0) * par[:, 0] / np.sqrt(2 * np.pi)
+
+
 def evaluate_gauss_hermite_lsf(parameters, centers, offsets, *,
                                 positive=False, normalize=False):
-    """Evaluate an APOGEE Gauss-Hermite LSF using Doppler."""
-    from doppler.lsf import ghlsf
+    """Evaluate an APOGEE Gauss-Hermite LSF exactly as IDL ``lsf_gh``/``apgprofile``.
+
+    ``offsets`` are pixel offsets from each center.  The Gauss-Hermite core gets
+    height ``1 - W0`` (W0 = wing fraction), H0 = 1 and the stored H1..Hn
+    coefficients unchanged; ``gausshermitebin`` applies the Hermite-function
+    normalization itself.  Two bugs in doppler 1.0.10 make ``doppler.lsf.ghlsf``
+    unusable here: it divides the coefficients by sqrt(2*pi*n!) before calling
+    ``gausshermitebin``, normalizing twice (the core is ~2.5x too weak against
+    the wings), and its ``gausshermitebin`` drops the highest-order term.
+    """
+    from doppler.lsf import ghwingsbin, unpack_ghlsf_params
 
     centers = np.atleast_1d(np.asarray(centers, dtype=float))
     offsets = np.asarray(offsets, dtype=float)
@@ -243,9 +293,37 @@ def evaluate_gauss_hermite_lsf(parameters, centers, offsets, *,
     if not np.all(np.isfinite(centers)) or not np.all(np.isfinite(offsets)):
         raise ValueError("centers and offsets must be finite")
 
-    result = np.asarray(ghlsf(offsets, centers, parameters), dtype=float)
-    if result.ndim == 1:
-        result = result[None, :]
+    params = (parameters if isinstance(parameters, dict)
+              else unpack_ghlsf_params(np.asarray(parameters, dtype=float)))
+    ncen, noff = len(centers), len(offsets)
+    xcen = centers + params["Xoffset"]
+    horder = int(params["Horder"])
+    nwpar = int(params.get("nWpar", 0) or 0)
+    wing = np.zeros(ncen)
+    if nwpar > 0:
+        wings = np.array([np.polynomial.polynomial.polyval(xcen, c)
+                          for c in params["Wcoefs"]])        # [nWpar, ncen]
+        wing = wings[0]
+    ghcoef = np.array([np.polynomial.polynomial.polyval(xcen, c)
+                       for c in params["GHcoefs"]])           # [Horder+1, ncen]
+    # IDL apgprofile GHinpar: [height, center, sigma, H0=1, H1..Hn]
+    inpar = np.empty((ncen, horder + 4))
+    inpar[:, 0] = 1.0 - wing
+    inpar[:, 1] = centers
+    inpar[:, 2] = ghcoef[0]
+    inpar[:, 3] = 1.0
+    inpar[:, 4:] = ghcoef[1:].T
+    xabs = (centers[:, None] + offsets[None, :]).ravel()
+    result = _gausshermitebin(xabs, np.repeat(inpar, noff, axis=0),
+                             params["binsize"])
+    if nwpar > 0:
+        winpar = np.empty((ncen, nwpar + 1))
+        winpar[:, 0] = wing
+        winpar[:, 1] = centers
+        winpar[:, 2:] = wings[1:].T
+        result = result + ghwingsbin(xabs, np.repeat(winpar, noff, axis=0),
+                                     params["binsize"], params["Wproftype"])
+    result = np.asarray(result, dtype=float).reshape(ncen, noff)
     if positive:
         result = np.maximum(result, 0.0)
     if normalize:

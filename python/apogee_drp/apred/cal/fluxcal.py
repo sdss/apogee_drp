@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, Sequence
 import warnings
 
+from ...utils.numerics import idl_robust_poly_fit
+
 import numpy as np
 from astropy.io import fits
 from scipy.ndimage import uniform_filter1d
@@ -21,6 +23,48 @@ __all__ = [
     "build_flux", "build_response", "make_flux_calibrations",
     "make_reference_spectra"
 ]
+
+
+def _idl_median(values, axis=None):
+    """NaN-ignoring median with IDL MEDIAN semantics (no /EVEN).
+
+    For an even number of finite values IDL returns the upper of the two
+    middle values rather than their mean.
+    """
+    data = np.sort(np.asarray(values, dtype=float), axis=axis)  # NaNs last
+    if axis is None:
+        data, axis = data.ravel(), 0
+    count = np.sum(np.isfinite(data), axis=axis, keepdims=True)
+    index = np.minimum(count // 2, data.shape[axis] - 1)
+    result = np.take_along_axis(data, index, axis=axis)
+    result = np.where(count > 0, result, np.nan)
+    return np.squeeze(result, axis=axis)
+
+
+def _idl_medfilt(values, width):
+    """IDL MEDFILT1D/MEDFILT2D(dim=1) with /EDGE along axis 0.
+
+    Interior points get the NaN-ignoring, upper-middle (no /EVEN) median of
+    a centred ``width`` window; the first and last ``width//2`` points copy
+    the nearest interior value.
+    """
+    from numpy.lib.stride_tricks import as_strided  # numpy<1.20 has no sliding_window_view
+    data = np.asarray(values, dtype=float)
+    squeeze = data.ndim == 1
+    if squeeze:
+        data = data[:, None]
+    width, half = int(width), int(width) // 2
+    result = np.empty_like(data)
+    for start in range(0, data.shape[1], 16):
+        block = np.ascontiguousarray(data[:, start:start + 16])
+        nout = block.shape[0] - width + 1
+        windows = as_strided(block, shape=(nout, block.shape[1], width),
+                             strides=(block.strides[0], block.strides[1], block.strides[0]),
+                             writeable=False)  # (n-w+1, nf, w)
+        result[half:half + windows.shape[0], start:start + 16] = _idl_median(windows, axis=-1)
+    result[:half] = result[half]
+    result[data.shape[0] - half:] = result[data.shape[0] - half - 1]
+    return result[:, 0] if squeeze else result
 
 
 def make_reference_spectra(fluxes, masks=None, *, telescope="apo25m",
@@ -53,18 +97,34 @@ def make_reference_spectra(fluxes, masks=None, *, telescope="apo25m",
         masks = [None] * 3
     if len(masks) != 3:
         raise ValueError("masks must contain three arrays")
+    def _edge_copy(values, width):
+        # IDL MEDFILT1D(...,/edge): the first and last width//2 samples take
+        # the nearest fully-filtered value.
+        half = int(width) // 2
+        values[:half] = values[half]
+        values[-half:] = values[-half - 1]
+        return values
+
     original = np.empty((npix, 3), float)
     for chip, (flux, mask) in enumerate(zip(arrays, masks)):
+        # IDL apmkfluxcal: use fibers whose (unmasked) median level is > 0.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            level = _idl_median(flux, axis=0)
         work = flux.copy()
         if mask is not None:
             if np.shape(mask) != flux.shape:
                 raise ValueError("mask and flux shapes must match")
             work[(np.asarray(mask, dtype=np.uint64) & bits) != 0] = np.nan
-        work[:, ~np.isfinite(np.nanmedian(work, axis=0))] = np.nan
-        smooth = running_nanmedian(work, median_width)
-        original[:, chip] = np.nanmedian(smooth, axis=1)
-        original[:4, chip] = np.nan
-        original[-4:, chip] = np.nan
+        work[:, ~(np.isfinite(level) & (level > 0))] = np.nan
+        smooth = _idl_medfilt(work, median_width)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            reference = _idl_median(smooth, axis=1)
+        reference[:4] = np.nan
+        reference[-4:] = np.nan
+        # IDL then smooths the fiber median once more: MEDFILT1D(...,41,/edge).
+        original[:, chip] = _idl_medfilt(reference, 41)
 
     offsets = np.array([-2048 - 150, 0, 2048 + 150], float)
     x = np.arange(npix, dtype=float)[:, None] - (npix - 1) / 2 + offsets
@@ -72,12 +132,12 @@ def make_reference_spectra(fluxes, masks=None, *, telescope="apo25m",
     if telescope == "lco25m":
         flat_pixel = np.arange(3 * npix).reshape(npix, 3, order="F")
         good &= (flat_pixel < 700) | (flat_pixel > 1900)
-    coefficients = robust_polyfit(x[good], original[good], 4)
+    coefficients = idl_robust_poly_fit(x[good], original[good], 4)
     fitted = np.polynomial.polynomial.polyval(x, coefficients)
     if telescope == "lco25m":
         pixel = np.arange(npix, dtype=float)
         outside = (pixel < 700) | (pixel > 1900)
-        redfit = robust_polyfit(pixel[outside], original[outside, 0], 2)
+        redfit = idl_robust_poly_fit(pixel[outside], original[outside, 0], 2)
         fitted[:, 0] *= original[:, 0] / np.polynomial.polynomial.polyval(
             pixel, redfit)
     return fitted, original
@@ -92,7 +152,7 @@ def _repair_fibers(ratio, *, mjd, telescope):
     good = np.flatnonzero(np.isfinite(medians))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        global_ratio = np.nanmedian(ratio, axis=1)
+        global_ratio = _idl_median(ratio, axis=1)
     for target in sorted(set(t for t in targets if 0 <= t < ratio.shape[1])):
         candidates = good[good != target]
         nearest = candidates[np.argsort(np.abs(candidates - target))[:2]]
@@ -134,19 +194,22 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
                 lo, hi = max(0, affected[0] - 50), min(flux.shape[0], affected[-1] + 51)
                 good = np.isfinite(ratio[lo:hi, fiber])
                 if good.sum() > 2:
-                    coefficients = robust_polyfit(
+                    coefficients = idl_robust_poly_fit(
                         pixel[lo:hi][good], ratio[lo:hi, fiber][good], 2)
                     ratio[affected, fiber] = np.polynomial.polynomial.polyval(
                         pixel[affected], coefficients)
-        smoothed = running_nanmedian(ratio, median_width)
-        fallback = running_nanmedian(smoothed, fill_width)
+        smoothed = _idl_medfilt(ratio, median_width)
         missing = ~np.isfinite(smoothed)
-        smoothed[missing] = fallback[missing]
+        for fiber in np.flatnonzero(missing.any(axis=0) & np.isfinite(smoothed).any(axis=0)):
+            fallback = _idl_medfilt(smoothed[:, fiber], fill_width)
+            smoothed[missing[:, fiber], fiber] = fallback[missing[:, fiber]]
         smoothed = interpolate_nonfinite(smoothed)
-        smoothed = uniform_filter1d(smoothed, size=int(smooth_width),
+        # IDL SMOOTH uses width+1 for an even width; /EDGE_TRUNCATE = nearest.
+        width = int(smooth_width) + (1 - int(smooth_width) % 2)
+        smoothed = uniform_filter1d(smoothed, size=width,
                                     axis=0, mode="nearest")
-        throughput = np.nanmedian(smoothed, axis=0)
-        throughput /= np.nanmedian(throughput)
+        throughput = _idl_median(smoothed, axis=0)
+        throughput /= _idl_median(throughput)
         results.append(smoothed.astype(np.float32))
         throughputs.append(throughput.astype(np.float32))
     return results, throughputs
@@ -162,8 +225,8 @@ def _write_flux(filename, calibration, throughput, reference, original,
     flux_hdu.header["BUNIT"] = "Relative Flux"
     thru_hdu = fits.ImageHDU(throughput, name="THROUGHPUT")
     thru_hdu.header["BUNIT"] = "Throughput"
-    ref_hdu = fits.ImageHDU(reference, name="REFERENCE SPECTRUM")
-    med_hdu = fits.ImageHDU(original, name="MEDIAN REFERENCE SPECTRUM")
+    ref_hdu = fits.ImageHDU(np.asarray(reference, np.float32), name="REFERENCE SPECTRUM")
+    med_hdu = fits.ImageHDU(np.asarray(original, np.float32), name="MEDIAN REFERENCE SPECTRUM")
     Path(filename).parent.mkdir(parents=True, exist_ok=True)
     fits.HDUList([primary, flux_hdu, thru_hdu, ref_hdu, med_hdu]).writeto(
         filename, overwrite=True)
@@ -218,14 +281,19 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
                 
         process(frames, load=load, fluxid=0, nocr=True, nfs=1,
                 doproc=True,cmjd=cmjd, darkid=darkid, flatid=flatid,
-                psfid=psfid, modelpsf=modelpsf, waveid=waveid,
+                # IDL mkflux calls approcess without waveid: the flux
+                # extraction is wavelength-free (waveid is only used below for
+                # BLACKBODY references).
+                psfid=psfid, modelpsf=modelpsf, waveid=None,
                 littrowid=littrowid, persistid=persistid, clobber=clobber,
                 onedclobber=onedclobber, unlock=unlock, verbose=verbose)
 
         spectra = load.spectrum(fluxid)
         chips = [spectra[chip] for chip in CHIPS]
-        fluxes = [chip["flux"] for chip in chips]
-        masks = [chip["mask"] for chip in chips]
+        # ap1D arrays are [fiber, pixel] (file layout); the flux algorithms
+        # work on [pixel, fiber] (IDL order), and _write_flux transposes back.
+        fluxes = [np.asarray(chip["flux"]).T for chip in chips]
+        masks = [np.asarray(chip["mask"]).T for chip in chips]
         exptype = chips[0]["header"].get("EXPTYPE", "UNKNOWN")
         wavelengths = None
         if str(exptype).strip().upper() == "BLACKBODY":

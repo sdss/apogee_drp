@@ -332,10 +332,18 @@ def reference_correct(
     keep_reference: bool = False,
     interpolate_rejected=False,
     saturation: float = 55_000.0,
+    float_cube: bool = False,
     verbose: bool = False,
     debug: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Apply the APOGEE reference-output and reference-pixel correction.
+
+    ``float_cube`` selects IDL's behaviour for a FLOAT raw cube
+    (``aploadraw,/real``, as IDL ``process()`` / mkdark read it): with CDS,
+    ``red -= cdsref`` turns the LONG working image into FLOAT, so the later
+    corrections are not truncated and only the final LONG output is.  The
+    default (False) is the UINT cube that ``ap3dproc`` reads, for which every
+    correction is truncated back to LONG.
 
     Parameters
     ----------
@@ -407,6 +415,11 @@ def reference_correct(
         else None
     )
     cds_ref = data[1, :, :2048].astype(np.int32) if cds and nread > 1 else 0
+    # IDL type of the working image after "red -= cdsref" (see docstring).
+    working_float = bool(float_cube and cds and nread > 1)
+    if working_float:
+        cds_ref = data[1, :, :2048].astype(np.float32)
+    work = np.float32 if working_float else np.int32
     yfrac = np.arange(2048, dtype=np.float32) / np.float32(2048.0)
     xfrac = np.arange(2048, dtype=np.float32) / np.float32(2048.0)
     last_good = nread - 1
@@ -433,7 +446,7 @@ def reference_correct(
             continue
 
         if cds:
-            red = (red - cds_ref).astype(np.int32)
+            red = (red - cds_ref).astype(work)
         ref = data[i, :, 2048:2560].astype(np.float32)
         if indiv == 1:
             correction = ref
@@ -444,7 +457,10 @@ def reference_correct(
         else:
             correction = None
         if correction is not None:
-            _reference_subtract_image_long(red, correction)
+            if working_float:
+                _reference_subtract_image(red, correction.astype(np.float32))
+            else:
+                _reference_subtract_image_long(red, correction)
             ref = (ref - correction).astype(np.int32)
 
         if vertical:
@@ -452,34 +468,35 @@ def reference_correct(
                 sl = slice(q * 512, (q + 1) * 512)
                 rlo = utils.idl_mean_float(red[2:4, sl],ignore_nonfinite=True)
                 rhi = utils.idl_mean_float(red[2045:2047, sl],ignore_nonfinite=True)
-                red[:,sl] = (red[:,sl] - rlo * (np.float32(1.0) - yfrac[:,None])).astype(np.int32)
-                red[:,sl] = (red[:,sl] - rhi * yfrac[:,None]).astype(np.int32)
+                red[:,sl] = (red[:,sl] - rlo * (np.float32(1.0) - yfrac[:,None])).astype(work)
+                red[:,sl] = (red[:,sl] - rhi * yfrac[:,None]).astype(work)
 
         if horizontal:
             clo = utils.idl_mean_float(red[:, 1:4],axis=1,ignore_nonfinite=True,)
             chi = utils.idl_mean_float(red[:, 2044:2047],axis=1,ignore_nonfinite=True)
-            slo = utils.idl_median_filter_1d(clo[None, :], 7, edge_copy=True)[0]
-            shi = utils.idl_median_filter_1d(chi[None, :], 7, edge_copy=True)[0]
+            # aprefcorr: medfilt1d(clo,7,/edge) on 2048 values
+            slo = utils.idl_median_filter_1d(clo[None, :], 7, edge_copy=True, medfilt1d=True)[0]
+            shi = utils.idl_median_filter_1d(chi[None, :], 7, edge_copy=True, medfilt1d=True)[0]
             if noflip:
                 red = (red- (slo[:, None]* (np.float32(1.0) - xfrac[None, :])
-                        + shi[:, None] * xfrac[None, :])).astype(np.int32)
+                        + shi[:, None] * xfrac[None, :])).astype(work)
             else:
                 bias = np.minimum(slo, shi)[:, None] * np.ones(
                     (1, 2048), dtype=np.float32)
                 bias[:, 512:1024] = bias[:, 512:1024][:, ::-1]
                 bias[:, 1536:2048] = bias[:, 1536:2048][:, ::-1]
-                red = (red - bias).astype(np.int32)
+                red = (red - bias).astype(work)
 
         if q3fix:
             offset = 0.5 * (np.median(red[:, 923:1024], axis=1)
                             - np.median(red[:, 1024:1125], axis=1)
                             + np.median(red[:, 1536:1637], axis=1)
                             - np.median(red[:, 1435:1536], axis=1))
-            offset = utils.idl_median_filter_1d(offset[None, :], 7, edge_copy=True)[0]
-            red[:, 1024:1536] = (red[:, 1024:1536] + offset[:, None]).astype(np.int32)
+            offset = utils.idl_median_filter_1d(offset[None, :], 7, edge_copy=True, medfilt1d=True)[0]
+            red[:, 1024:1536] = (red[:, 1024:1536] + offset[:, None]).astype(work)
 
         red[saturated] = 65_535
-        out[i] = red
+        out[i] = red          # LONG output: float truncates toward zero
         if refout is not None:
             refout[i] = ref
 
@@ -890,7 +907,10 @@ def process_array(
     nfowler: int = 10,
     up_the_ramp: bool = False,
     output_electrons: bool = False,
-    use_reference: bool = True,
+    # IDL ap3dproc default (usereference unset). Only the plan-driven ap3d()
+    # turns it on (IDL ap3d.pro: planstr.usereference, default 1); the
+    # calibration paths (approcess, mkflat, apmkfluxcal) leave it off.
+    use_reference: bool = False,
     q3fix: bool = False,
     return_cube: bool = False,
     verbose: bool = False,

@@ -33,6 +33,16 @@ def dark_variance(data, nread=1, gain=1.9, readnoise=18.0):
     return variance
 
 
+def _idl_apvariance_float(data, nread=1, gain=1.9, readnoise=18.0):
+    """apvariance.pro evaluated in IDL single precision (FLOAT data)."""
+    gain32 = np.float32(gain)
+    rng = np.float32(readnoise) / gain32
+    variance = np.asarray(data, dtype=np.float32) / gain32
+    variance[variance <= 0] = 0
+    variance += np.float32(nread) * (rng * rng)
+    return variance
+
+
 def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
                        row_block=32, read_masks=None):
     """Combine corrected dark ramps and construct calibration arrays.
@@ -96,14 +106,19 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
             samples[read_masks] = _IDL_LONG_INVALID
         model = utils.idl_median(samples, axis=0).astype(np.float32, copy=False)
         dark[:, ylo:yhi, :] = model
-        variance = dark_variance(model, nread=1, gain=gain,
-                                 readnoise=readnoise)
+        variance = _idl_apvariance_float(model, nread=1, gain=gain,
+                                         readnoise=readnoise)
         good = np.isfinite(samples) & np.isfinite(model[None, :, :, :])
         contribution = np.zeros(samples.shape, dtype=np.float32)
         np.divide((samples - model[None, :, :, :]) ** 2, variance[None, :, :, :],
                   out=contribution, where=good)
         number = np.sum(good, axis=0)
-        np.divide(np.sum(contribution, axis=0), number, out=chi2[:, ylo:yhi, :],
+        # mkdark.pro accumulates chi2 frame by frame in float32; np.sum's
+        # pairwise summation differs by a few ULP, so add in IDL order.
+        total = np.zeros(contribution.shape[1:], dtype=np.float32)
+        for frame_contribution in contribution:
+            total += frame_contribution
+        np.divide(total, number, out=chi2[:, ylo:yhi, :],
                   where=number > 0)
         chi2[:, ylo:yhi, :][number == 0] = 0.0
 
@@ -121,13 +136,17 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
     npixel = flat_rate.size
     hot_indices = np.flatnonzero(hot)
     bad_indices = np.flatnonzero(nonfinite_rate)
-    for seed_indices in (hot_indices, bad_indices):
+    for seed_indices, is_hot in ((hot_indices, True), (bad_indices, False)):
         for offset in (-1, 1, -nx, nx):
             neighbors = seed_indices + offset
             neighbors = neighbors[(neighbors >= 0) & (neighbors < npixel)]
             selected = (np.isfinite(flat_rate[neighbors]) &
                         (flat_rate[neighbors] > maxrate / 4.0))
             flat_mask[neighbors[selected]] |= np.uint8(4)
+            if is_hot and not selected.any() and neighbors.size:
+                # mkdark.pro tests "if nbad ge 0" for hot seeds, so with no
+                # match on[nlow] = on[-1] (last element) still gets bit 4.
+                flat_mask[neighbors[-1]] |= np.uint8(4)
 
     nbad = int(np.count_nonzero(~np.isfinite(dark)))
     dark[~np.isfinite(dark)] = 0.0
@@ -181,8 +200,10 @@ def _load_ramps(load, images, chip, directory, max_read=None,
                 rawfile, max_read=max_read,
                 temporary_directory=directory,
                 unlock=unlock, verbose=verbose)
+            # IDL mkdark -> process() reads the raw cube as FLOAT
+            # (aploadraw,/real), which changes aprefcorr's truncation.
             ramp, _, current_read_mask, _ = ap3d.reference_correct(
-                cube, current_header, indiv=3)
+                cube, current_header, indiv=3, float_cube=True)
             del cube
             baseline = ramp[1].copy()
             ramp[1:] -= baseline[None, :, :]

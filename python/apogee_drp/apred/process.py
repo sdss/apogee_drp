@@ -35,6 +35,28 @@ class ProcessRecord:
     elapsed: float
 
 
+def _nearest_night_psf(load: ApLoad, number: int) -> int | None:
+    """Closest-numbered complete PSF from the same day, as ``mkplan`` picks it.
+
+    The production path (``bin/ap2d`` -> ``mkplan``) traces with the night's
+    PSF and uses the model PSF only for the profiles.
+    """
+    from glob import glob
+    import os
+
+    base = ("%08d" % int(number))[:4]
+    directory = os.path.dirname(str(load.filename("PSF", num=int(number), chip="b")))
+    prefix = getattr(load, "prefix", "ap")
+    candidates = []
+    for filename in glob(os.path.join(directory, f"{prefix}PSF-b-{base}????.fits")):
+        stem = os.path.basename(filename)[len(prefix) + 6:len(prefix) + 14]
+        if stem.isdigit() and load.product_exists("psf", int(stem)):
+            candidates.append(int(stem))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda value: abs(value - int(number)))
+
+
 def _id(current: int | None, legacy: int | None, name: str) -> int | None:
     """Combine a Python ``*id`` argument with its legacy IDL spelling."""
 
@@ -121,7 +143,11 @@ def process(
     selected_psfid = psfid if psfid is not None else traceid
     legacy_psf = psf if psf is not None else trace
     if selected_psfid is None and legacy_psf is None:
-        selected_psfid = modelpsf_psfid
+        # Trace with the night's PSF (as mkplan does); fall back to the model
+        # PSF's own dense PSF only when the night has none.
+        selected_psfid = _nearest_night_psf(load, numbers[0])
+        if selected_psfid is None:
+            selected_psfid = modelpsf_psfid
 
     ids = {
         "Detector": _id(detid, detector, "detector"),
