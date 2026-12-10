@@ -120,13 +120,16 @@ if __name__ == '__main__' :
                     
     # Pick IDL or Python
     #  Python is used by default for the calibration types that have been
-    #  checked against IDL (see PYTHON_TYPES).  The LSF, multiwave, model PSF
-    #  and model persistence, and the --file/--mjd/--nskip modes still use IDL.
+    #  checked against IDL (see PYTHON_TYPES).  The LSF uses the native
+    #  Gauss-Hermite fit (utils/native_lsf.py), which fits the airglow lines
+    #  about as well as the IDL LSF.  Model persistence and the
+    #  --file/--mjd/--nskip modes still use IDL.
     PYTHON_TYPES = {'det':'detector','dark':'dark','flat':'flat','bpm':'bpm',
                     'fiber':'fiber','sparse':'sparse','littrow':'littrow',
                     'persist':'persist','response':'response','psf':'psf',
                     'flux':'flux','wave':'wave','dailywave':'dailywave',
-                    'fpi':'fpi','telluric':'telluric'}
+                    'fpi':'fpi','telluric':'telluric','lsf':'lsf',
+                    'multiwave':'multiwave','modelpsf':'modelpsf'}
     products = [n for n in chknames if argsdict[n] is not None]
     # As in makecal.pro, --psf and --modelpsf are options (the PSF to use)
     #  when building flux, wave or fpi

@@ -360,8 +360,28 @@ def test_makecal_modelpsf_dispatches_builder(monkeypatch, tmp_path):
     monkeypatch.setattr(
         context, "row",
         lambda *args, **kwargs: {"sparse": 12, "psf": 34})
+    monkeypatch.setattr(context.load, "product_exists",
+                        lambda product, name: True, raising=False)
     makecal.modelpsf("12-34", context)
     assert calls == [(('12-34',), {
         "sparseid": 12, "psfid": 34, "apred": "daily",
         "telescope": "apo25m", "clobber": True, "unlock": True,
         "verbose": True})]
+
+
+def test_makecal_modelpsf_builds_missing_sparse_and_psf_first(monkeypatch, tmp_path):
+    order = []
+    monkeypatch.setattr(makecal, "build_modelpsf",
+                        lambda *args, **kwargs: order.append("modelpsf"))
+    monkeypatch.setattr(makecal, "sparse",
+                        lambda name, ctx: order.append(("sparse", name, ctx.clobber)))
+    monkeypatch.setattr(makecal, "psf",
+                        lambda name, ctx: order.append(("psf", name, ctx.clobber)))
+    context = makecal.CalibrationContext(
+        load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={}, clobber=True)
+    monkeypatch.setattr(context, "row",
+                        lambda *args, **kwargs: {"sparse": 12, "psf": 34})
+    monkeypatch.setattr(context.load, "product_exists",
+                        lambda product, name: False, raising=False)
+    makecal.modelpsf("12-34", context)
+    assert order == [("sparse", 12, False), ("psf", 34, False), "modelpsf"]

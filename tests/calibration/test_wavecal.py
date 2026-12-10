@@ -328,9 +328,41 @@ def test_makecal_multiwave_never_builds_dependencies(monkeypatch, tmp_path):
         dependencies=True)
     monkeypatch.setattr(
         context, "frames", lambda *args, **kwargs: [123, 124])
+    monkeypatch.setattr(context.load, "product_exists",
+                        lambda product, name: True)
     makecal.multiwave("60000", context)
     assert calls[0][0] == ([123, 124],)
     assert calls[0][1]["dependencies"] is False
+
+
+def test_makecal_multiwave_measures_unmeasured_pairs(monkeypatch, tmp_path):
+    """As mkmultiwave.pro: MAKECAL,wave=pair,/nofit for each exposure pair
+    without apLines, with that night's PSF, before the combined fit."""
+    from apogee_drp.apred.cal import wavecal as wavecal_module
+    measured, fitted = [], []
+    monkeypatch.setattr(makecal, "build_wave",
+                        lambda pair, **kwargs: measured.append((list(pair), kwargs)))
+    monkeypatch.setattr(makecal, "build_multiwave",
+                        lambda *args, **kwargs: fitted.append(args))
+    context = makecal.CalibrationContext(
+        load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={})
+    monkeypatch.setattr(context, "frames",
+                        lambda *args, **kwargs: [11, 12, 21, 22])
+    monkeypatch.setattr(context, "mjd", lambda frame: 60000 + frame // 10)
+    monkeypatch.setattr(context, "calibrations", lambda mjd: {
+        "darkid": 1, "flatid": 2, "fiberid": 3, "psfid": mjd})
+    monkeypatch.setattr(makecal, "_selected_psf",
+                        lambda ctx, cal: (cal["psfid"], None))
+    # The first pair is already measured.
+    for frame in (11, 12):
+        path = Path(wavecal_module._lines_file(context.load, frame))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    makecal.multiwave("60000", context)
+    assert [pair for pair, _ in measured] == [[21, 22]]
+    assert measured[0][1]["nofit"] is True
+    assert measured[0][1]["psfid"] == 60002
+    assert fitted == [([11, 12, 21, 22],)]
 
 
 @pytest.mark.parametrize("dependencies", [False, True])

@@ -252,12 +252,15 @@ def process(
                 model_file = str(Path(load.filename("PSFModel", num=ids["PSFModel"],
                                                     directory=True)) /
                                  ids["PSFModel"])
+            # ap2dproc takes calibration "files" as directory/ID8, like the PSF
             flux_file = None
             if ids["Flux"] is not None:
-                flux_file = load.filename("Flux", num=ids["Flux"])
+                flux_file = str(Path(load.filename("Flux", num=ids["Flux"])).parent
+                                / f"{int(ids['Flux']):08d}")
             wave_file = None
             if ids["Wave"] is not None:
-                wave_file = load.filename("Wave", num=ids["Wave"])
+                wave_file = str(Path(load.filename("Wave", num=ids["Wave"])).parent
+                                / f"{int(ids['Wave']):08d}")
             process_2d(
                 inpfile, psf_file,
                 extract_type=(5 if ids["PSFModel"] is not None else 4),

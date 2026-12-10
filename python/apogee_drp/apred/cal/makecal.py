@@ -471,6 +471,13 @@ def psf(name: str, context: CalibrationContext) -> None:
 @calibration_builder("modelpsf")
 def modelpsf(name: str, context: CalibrationContext) -> None:
     row = context.row("modelpsf", name)
+    # As makecal.pro: make the sparse and PSF calibrations first if needed
+    from dataclasses import replace
+    deps = replace(context, clobber=False)
+    if row["sparse"] and not context.load.product_exists("sparse", int(row["sparse"])):
+        sparse(int(row["sparse"]), deps)
+    if row["psf"] and not context.load.product_exists("psf", int(row["psf"])):
+        psf(int(row["psf"]), deps)
     build_modelpsf(
         name, sparseid=row["sparse"], psfid=row["psf"],
         apred=context.apred, telescope=context.telescope,
@@ -579,8 +586,35 @@ def wave(name: str, context: CalibrationContext) -> None:
 
 @calibration_builder("multiwave")
 def multiwave(name: str, context: CalibrationContext) -> None:
+    frames = context.frames("multiwave", name)
+    # As mkmultiwave.pro: measure the arc lines of each exposure pair first
+    # (MAKECAL,wave=...,/nofit). The combined fit (wave.wavecal) skips any
+    # exposure without an apLines file.
+    if context.clobber or not context.load.product_exists("multiwave", name):
+        from dataclasses import replace
+        from pathlib import Path
+        from .wavecal import _lines_file
+        deps = replace(context, clobber=False, psfid=None)
+        for index in range(0, len(frames), 2):
+            pair = frames[index:index + 2]
+            if all(Path(_lines_file(context.load, f)).is_file() for f in pair):
+                continue
+            calibrations = context.calibrations(context.mjd(pair[0]))
+            psfid, model = _selected_psf(deps, calibrations)
+            try:
+                if model and not context.load.product_exists("modelpsf", model):
+                    modelpsf(model, deps)
+                build_wave(
+                    pair, name=pair[0], apred=context.apred,
+                    telescope=context.telescope,
+                    darkid=calibrations.get("darkid"),
+                    flatid=calibrations.get("flatid"), psfid=psfid,
+                    modelpsf=model, fiberid=calibrations.get("fiberid"),
+                    nofit=True, unlock=context.unlock, verbose=context.verbose)
+            except Exception as exc:
+                print(f"multiwave {name}: line measurement failed for {pair}: {exc}")
     build_multiwave(
-        context.frames("multiwave", name), name=name,
+        frames, name=name,
         apred=context.apred, telescope=context.telescope,
         clobber=context.clobber, unlock=context.unlock,
         dependencies=False, verbose=context.verbose,
@@ -617,6 +651,15 @@ def lsf(name: str, context: CalibrationContext) -> None:
     row = context.row("lsf", name)
     frames = context.frames("lsf", name)
     calibrations = context.calibrations(context.mjd(frames[0]))
+    # As in makecal.pro/mklsf.pro: make the multiwave and PSF calibrations
+    # this LSF needs if they do not exist yet (without clobbering them).
+    from dataclasses import replace
+    deps = replace(context, clobber=False)
+    waveid = context.calid(calibrations, "multiwaveid", "waveid")
+    if waveid and not context.load.product_exists("multiwave", waveid):
+        multiwave(waveid, deps)
+    if row["psfid"] and not context.load.product_exists("psf", int(row["psfid"])):
+        psf(int(row["psfid"]), deps)
     build_lsf(
         frames, context.calid(calibrations, "multiwaveid", "waveid"),
         darkid=calibrations.get("darkid"),

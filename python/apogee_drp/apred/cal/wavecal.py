@@ -163,6 +163,9 @@ def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
         if not load.product_exists("multiwave", output_name):
             raise RuntimeError("Multiwave solver did not create all chip products")
         Path(_marker_file(load, output_name, suffix=".multidat")).touch()
+        # IDL mkmultiwave/makecal check for apWave-NAMEpy.dat
+        Path(str(Path(load.filename("Wave", num=output_name)).with_suffix(""))
+             + "py.dat").touch()
 
 
 def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,

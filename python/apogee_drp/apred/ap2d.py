@@ -786,9 +786,9 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
         # Adding wavelengths
         #-------------------
         if wavefile is not None:
-            wavefiles = os.path.dirname(wavefile)+'/'+load.prefix+'wave-'+chiptag+'-'+os.path.basename(wavefile)+'.fits' 
+            # wavefiles (one per chip) were set when the inputs were checked
             if not silent: 
-                print('Adding wavelengths from ',os.path.dirname(wavefile)+'/'+load.prefix+'wave-'+os.path.basename(wavefile))
+                print('Adding wavelengths from ',os.path.dirname(wavefile)+'/'+load.prefix+'Wave-'+os.path.basename(wavefile))
             # Get the wavelength calibration data
             wcoef,whead = fits.getdata(wavefiles[ichip],1,header=True)
             wim,whead2 = fits.getdata(wavefiles[ichip],2,header=True)
@@ -840,34 +840,18 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
   
     # Now we have output structure with three chips, each with tags header, flux, err, mask
  
-    # Add wavelength information to the frame structure
-    #--------------------------------------------------
-    # Loop through the chips
+    # Add wavelength information
+    #---------------------------
+    # As IDL ap1dwavecal with /noshift: the wavelengths come from the
+    # wavelength calibration. With skywave, the sky-line shift is applied
+    # after the ap1D files are written (wave.getskywave, as bin/ap1dwavecal).
     if wavefile is not None:
-        for k in range(2+1): 
-            # Get the wavelength calibration data
-            wcoef,whead = fits.getdata(wavefiles[k],1,header=True)
-            # Add to the chip structure
-            chstr = output[k]
-            chstr = create_struct(temporary(chstr),'filename',files[k],'wave_dir',outdir,'wavefile',wavefiles[k],'wcoef',wcoef) 
-            # Now add this to the final frame structure
-            if k == 0: 
-                frame = create_struct('chip'+chiptag[k],chstr) 
-            else: 
-                frame = create_struct(frame,'chip'+chiptag[k],chstr) 
-        del output  # free up memory
-        if os.path.exists(outdir)==False:
-            os.makedirs(outdir,exist_ok=True)
-        plotfile = outdir+'/plots/pixshift-'+baseframeid
-        if skywave:
-            #wave.getskywave(args.frameid,args.waveid,vers=args.apred,telescope=args.telescope)            
-            frame_wave = wave.ap1dwavecal(frame,plugmap=plugmap,verbose=True,plot=True,pfile=plotfile)
-        else: 
-            #wave.getskywave(args.frameid,args.waveid,vers=args.apred,telescope=args.telescope)
-            frame_wave = wave.ap1dwavecal(frame,verbose=True,noshift=True)
-        del frame  # free up memory
-    else:
-        frame_wave = output 
+        for ichip in output:
+            wcoef = fits.getdata(wavefiles[ichip],1).astype(float)   # [nfiber, ncoef]
+            wim = fits.getdata(wavefiles[ichip],2).astype(float)     # [nfiber, npix]
+            output[ichip]['wcoef'] = wcoef.T
+            output[ichip]['wavelength'] = wim.T
+    frame_wave = output
 
  
     # Write output file
@@ -939,8 +923,8 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
  
             if wavefile is not None:
                 # HDU4 - Wavelengths
-                wave = chipout['wavelength']
-                hdu.append(fits.ImageHDU(wave.T))
+                wavearr = chipout['wavelength']
+                hdu.append(fits.ImageHDU(wavearr.T))
                 hdu[4].header['CTYPE1'] = 'Pixel'
                 hdu[4].header['CTYPE2'] = 'Fiber'
                 hdu[4].header['BUNIT'] = 'Wavelength (Angstroms)' 
@@ -964,6 +948,13 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             if os.path.exists(outfile): os.remove(outfile)  # make sure there's nothing there
             hdu.writeto(outfile,overwrite=True)
             hdu.close()
+
+    # Sky-line wavelength shift (IDL ap2dproc /skywave)
+    if wavefile is not None and skywave and not nowrite:
+        waveid = int(os.path.basename(wavefile))
+        if not silent:
+            print('Sky-line wavelength correction with waveid ',waveid)
+        wave.getskywave(int(baseframeid),waveid,vers=load.apred,telescope=load.telescope)
 
     # Remove the lock file
     lock.lock(onedfile,clear=True)
