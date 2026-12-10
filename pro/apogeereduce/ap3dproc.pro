@@ -2187,9 +2187,11 @@ print,'no_checksum: ', no_checksum
   ;      We used median(dCounts) to extrapolate the saturated pixels
   ;      Use the variability in dCounts to estimate the error of doing this
   if keyword_set(satfix) then begin
-    varim += sat_extrap_error     ; add saturation extrapolation error
+    ; sat_extrap_error is a sigma and has the cube's width (2560 with
+    ;   usereference), so square it and take the science columns only
+    varim += sat_extrap_error[0:nx-1,*]^2     ; add saturation extrapolation error
   endif else begin
-    varim = varim*(1-satmask[*,*,0]) + satmask[*,*,0]*99999999.   ; saturated pixels are bad!
+    varim = varim*(1-satmask[0:nx-1,*,0]) + satmask[0:nx-1,*,0]*99999999.   ; saturated pixels are bad!
   endelse
   ; Unfixable pixels
   unfmask = long((long(mask) AND maskval('UNFIXABLE')) eq maskval('UNFIXABLE'))  ; unfixable
@@ -2201,7 +2203,7 @@ print,'no_checksum: ', no_checksum
   if keyword_set(crfix) then begin
     ; loop in case there are multiple CRs per pixel
     for i=0LL,crstr.ncr-1 do if crstr.data[i].x lt 2048 then $
-      varim[crstr.data[i].x,crstr.data[i].y]+=crstr.data[i].fixerror
+      varim[crstr.data[i].x,crstr.data[i].y]+=crstr.data[i].fixerror^2   ; fixerror is a sigma
   endif else begin
     varim = varim*(1-crmask) + crmask*99999999.               ; pixels with CRs are bad!
   endelse

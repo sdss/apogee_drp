@@ -1177,20 +1177,16 @@ def process_array(
         variance += np.fmax(dark_cube[nread - 1] / gain_image, np.float32(0.0))
     variance += sample_noise**2
     if fix_saturation:
-        # ap3dproc.pro: sat_extrap_error is fltarr(nx,ny) with the cube's nx
-        # (2560 when the reference output is kept, usereference), but varim is
-        # 2048 wide after reference subtraction. IDL's "varim += sat_extrap_error"
-        # then adds the first 2048*ny elements in memory order, misplacing the
-        # saturation error along rows. Reproduced for parity with production
-        # (a bug in the IDL; identical to [:, :science_nx] when nx == 2048).
-        variance += sat_error.ravel()[: variance.size].reshape(variance.shape)
+        # sat_error is a sigma over the cube's full width (2560 with the
+        # reference output); add its square for the science columns only.
+        variance += sat_error[:, :science_nx] ** 2
     else:
         variance = flag_bad(variance, sat_info[:, :science_nx, 0] != 0)
     variance = flag_bad(variance, (mask & PIXMASK.getval("UNFIXABLE")) != 0)
     if fix_cosmic_rays:
         for event in cosmic_rays:
             if event.x < science_nx:
-                variance[event.y, event.x] += event.fix_error
+                variance[event.y, event.x] += np.float32(event.fix_error) ** 2  # a sigma
     else:
         variance = flag_bad(variance, (mask & PIXMASK.getval("CRPIX")) != 0)
     variance = flag_bad(variance, (mask & PIXMASK.getval("BADPIX")) != 0)
