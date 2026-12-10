@@ -215,9 +215,24 @@ def flux_calibrate(
     hot_indices = np.flatnonzero(hot)
     good_telluric_fibers: list[int] = []
     for index in hot_indices:
+        # ap1dfluxing.pro: every chip needs <500 masked pixels, all
+        # wavelengths within 15000-17100 A, and >= half the pixels with
+        # finite, positive flux.
         row = _fiber_rows(np.asarray([fiberid[index]]), nfibers)[0]
-        mask = np.asarray(chips[1].mask)[row]
-        if np.count_nonzero((mask.astype(np.int64) & int(badmask)) > 0) < 500:
+        reason = ""
+        for ichip, chip in enumerate(chips):
+            mask = np.asarray(chip.mask)[row]
+            wave = np.asarray(chip.wavelength)[row]
+            flux = np.asarray(chip.flux)[row]
+            if np.count_nonzero((mask.astype(np.int64) & int(badmask)) > 0) >= 500:
+                reason += f" chip{ichip}:mask"
+            if np.any(~np.isfinite(wave) | (wave < 15000.0) | (wave > 17100.0)):
+                reason += f" chip{ichip}:wave"
+            if np.count_nonzero(np.isfinite(flux) & (flux > 0)) < 0.5 * npix:
+                reason += f" chip{ichip}:flux"
+        if reason:
+            print(f"Skipping telluric star fiber {int(fiberid[index])}:{reason}")
+        else:
             good_telluric_fibers.append(int(fiberid[index]))
     telluric_fibers = np.asarray(good_telluric_fibers, dtype=int)
     if telluric_fibers.size:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import copy
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -402,7 +403,16 @@ def estimate_continuum(
 
 
 def _shift_chipfit(frame: VisitFrame) -> np.ndarray:
-    value = frame.shift["chipfit"] if isinstance(frame.shift, dict) else frame.shift.chipfit
+    shift = frame.shift
+    if isinstance(shift, dict):
+        value = shift.get("chipfit", shift.get("CHIPFIT", np.zeros(4)))
+    elif hasattr(shift, "colnames") or getattr(shift, "dtype", None) is not None \
+            and getattr(shift.dtype, "names", None):
+        names = list(getattr(shift, "colnames", None) or shift.dtype.names)
+        match = [n for n in names if n.lower() == "chipfit"]
+        value = shift[match[0]] if match and len(shift) else np.zeros(4)
+    else:
+        value = shift.chipfit
     array = np.asarray(value)
     return array[0] if array.ndim > 1 and array.shape[0] == 1 else array
 
@@ -703,6 +713,8 @@ def dither_combine(
             average_wave=average_wave,
             bad_mask=bad_mask,
         )
+        _combined_header(output, frames, frames, None, shifts,
+                         global_weight=global_weight)
         return output, None
     pairs = dither_pairs(shifts, snsort=True)
     reference_index = int(pairs[0].index[0])
@@ -730,4 +742,87 @@ def dither_combine(
         average_wave=average_wave,
         bad_mask=bad_mask,
     )
+    _combined_header(output, pair_frames, frames, pairs, shifts,
+                     global_weight=global_weight)
     return output, pairs
+
+
+def _combined_header(output, combframes, allframes, pairs, shifts, *,
+                     global_weight=False):
+    """Header bookkeeping at the end of APDITHERCOMB (apdithercomb.pro)."""
+    from astropy.io import fits as _fits
+    from astropy.time import Time
+
+    def headers(frame):
+        out = []
+        for chip in frame:
+            if chip.header is None:
+                chip.header = _fits.Header()
+            elif not isinstance(chip.header, _fits.Header):
+                chip.header = _fits.Header(chip.header)
+            out.append(chip.header)
+        return out
+
+    def first_header(frame):
+        header = frame.chipa.header
+        return header if header is not None else _fits.Header()
+
+    def add(key, value, comment=None):
+        for header in headers(output):
+            header[key] = value if comment is None else (value, comment)
+
+    def history(text):
+        for header in headers(output):
+            header.add_history(text)
+
+    lead = "APDITHERCOMB: "
+    npairs = len(combframes)
+    history(lead + f"Combining {npairs} dither pairs")
+    history(lead + ("Using global spectrum weighting" if global_weight
+                    else "Using pixel-by-pixel weighting"))
+    if pairs is not None:
+        for i, (pair, frame) in enumerate(zip(pairs, combframes)):
+            history(lead + f"Pair {i + 1}")
+            history(lead + Path(str(frame.metadata.get("filename1", ""))).name)
+            history(lead + f"Shift={float(pair.shift[0]):g} at row 0")
+            history(lead + Path(str(frame.metadata.get("filename2", ""))).name)
+            history(lead + f"Shift={float(pair.shift[1]):g} at row 0")
+        add("NPAIRS", str(npairs))
+        add("NCOMBINE", str(npairs * 2))
+        number = 0
+        for pair in pairs:
+            for k in range(2):
+                number += 1
+                add(f"SHIFT{number}", float(pair.shift[k]))
+                add(f"FRAME{number}", int(pair.framenum[k]))
+    else:
+        names = [getattr(s, "framenum", None) for s in shifts]
+        add("NCOMBINE", len(names))
+        for i, name in enumerate(names):
+            add(f"FRAME{i + 1}", name)
+    total = sum(float(first_header(f).get("EXPTIME", 0.0)) for f in combframes)
+    add("EXPTIME", total, "Total visit exposure time per dither pos")
+    if npairs == 1:
+        return      # IDL returns here for a single pair
+    jdmid = []
+    exptime = []
+    for frame in allframes:
+        header = first_header(frame)
+        exp = float(header.get("EXPTIME", 0.0))
+        if "JD-MID" in header:
+            jd = float(header["JD-MID"])
+        elif "DATE-OBS" not in header:
+            return          # no timing information to combine
+        else:
+            jd = Time(header["DATE-OBS"], format="isot", scale="utc").jd + \
+                0.5 * exp / 86400.0
+        jdmid.append(jd - 2400000.0)
+        exptime.append(exp)
+    jdmid = np.asarray(jdmid)
+    exptime = np.asarray(exptime, dtype=np.float64)
+    comb_jdmid = float(np.sum(exptime * jdmid) / np.sum(exptime)) + 2400000.0
+    comb_utmid = Time(comb_jdmid, format="jd", scale="utc").isot
+    add("UT-MID", comb_utmid, "Date at midpoint of visit")
+    add("JD-MID", comb_jdmid, "JD at midpoint of visit")
+    first = int(np.argmin(jdmid))
+    add("DATE-OBS", first_header(allframes[first]).get("DATE-OBS"))

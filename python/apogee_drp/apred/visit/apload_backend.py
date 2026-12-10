@@ -22,6 +22,53 @@ from .models import ChipFrame, VisitFrame
 _CHIPS = ("a", "b", "c")
 
 
+# ap1dvisit.pro visitstr (column order and IDL types)
+VISITSTR_FIELDS = [
+    ("apogee_id", ""), ("target_id", ""), ("file", ""), ("uri", ""),
+    ("apred_vers", ""), ("fiberid", np.int16(0)), ("plate", "0"),
+    ("exptime", np.float32(0)), ("nframes", np.int32(0)), ("mjd", np.int32(0)),
+    ("telescope", ""), ("survey", ""), ("field", ""), ("design", ""),
+    ("programname", ""), ("objtype", ""), ("assigned", np.int16(0)),
+    ("on_target", np.int16(0)), ("valid", np.int16(0)), ("too", "F"),
+    ("delta_ra", np.float64(0)), ("delta_dec", np.float64(0)),
+    ("ra", np.float64(0)), ("dec", np.float64(0)), ("glon", np.float64(0)),
+    ("glat", np.float64(0)), ("healpix", np.int32(0)),
+    ("relflux", np.float32(0)), ("mtpflux", np.float32(0)),
+    ("jmag", np.float32(0)), ("jerr", np.float32(0)), ("hmag", np.float32(0)),
+    ("herr", np.float32(0)), ("kmag", np.float32(0)), ("kerr", np.float32(0)),
+    ("src_h", ""), ("pmra", np.float32(0)), ("pmdec", np.float32(0)), ("pm_src", ""),
+    ("apogee_target1", np.int32(0)), ("apogee_target2", np.int32(0)),
+    ("apogee_target3", np.int32(0)), ("apogee_target4", np.int32(0)),
+    ("sdss5_target_pks", ""), ("sdss5_target_catalogids", ""),
+    ("sdss5_target_carton_pks", ""), ("sdss5_target_cartons", ""),
+    ("sdss5_target_flagshex", ""), ("brightneicount", np.int16(0)),
+    ("brightneiflag", np.int16(0)), ("brightneifluxfrac", np.float32(0)),
+    ("catalogid", np.int64(0)), ("sdss_id", np.int64(0)),
+    ("ra_sdss_id", np.float64(0)), ("dec_sdss_id", np.float64(0)),
+    ("gaia_release", ""), ("gaia_sourceid", np.int64(0)),
+    ("gaia_plx", np.float32(0)), ("gaia_plx_error", np.float32(0)),
+    ("gaia_pmra", np.float32(0)), ("gaia_pmra_error", np.float32(0)),
+    ("gaia_pmdec", np.float32(0)), ("gaia_pmdec_error", np.float32(0)),
+    ("gaia_gmag", np.float32(0)), ("gaia_gerr", np.float32(0)),
+    ("gaia_bpmag", np.float32(0)), ("gaia_bperr", np.float32(0)),
+    ("gaia_rpmag", np.float32(0)), ("gaia_rperr", np.float32(0)),
+    ("sdssv_apogee_target0", np.int64(0)), ("firstcarton", ""), ("cadence", ""),
+    ("program", ""), ("category", ""), ("targflags", ""), ("snr", np.float32(0)),
+    ("visitflag", np.int32(0)), ("visitflags", ""), ("dateobs", ""),
+    ("jd", np.float64(0)),
+]
+
+
+
+def _gitvers() -> str:
+    """apogee_drp git hash, as IDL getgitvers()."""
+    try:
+        from ...utils.plan import getgitvers
+        return getgitvers()
+    except Exception:
+        return ""
+
+
 def _field(row: Any, name: str, default: Any = None) -> Any:
     if isinstance(row, Mapping):
         for key, value in row.items():
@@ -55,6 +102,18 @@ def _fiber_rows(data, nfiber, name):
     if array.shape[1] == nfiber:
         return array.T.copy()
     raise ValueError(f"{name} has no {nfiber}-fiber axis: {array.shape}")
+
+
+def _coefficients_by_fiber(frame, nfiber=300):
+    """Files store wavelength/LSF coefficients [coef, fiber]; use [fiber, coef]."""
+    for chip in frame:
+        for name in ("wcoef", "lsfcoef"):
+            value = getattr(chip, name, None)
+            if value is None:
+                continue
+            value = np.asarray(value)
+            if value.ndim == 2 and value.shape[1] == nfiber and value.shape[0] != nfiber:
+                setattr(chip, name, value.T.copy())
 
 
 def _pixel_image(data, shape, name):
@@ -123,7 +182,7 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         plan["plateid"] = int(plan["plateid"])
         plan.setdefault("field", plan.get("fieldid", ""))
         plan["reduction_version"] = str(plan.get("apred_vers", self.apred))
-        plan["software_version"] = str(plan.get("gitvers", ""))
+        plan["software_version"] = str(plan.get("gitvers", "") or _gitvers())
         plan["visit_directory"] = str(
             Path(
                 self.filename(
@@ -289,7 +348,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
             plan = self._current_plan
             loaded = self.load.cframe(self._number_from_filename(files[0]),
                                       plan["plateid"], plan["mjd"], field=plan.get("field"))
-            return VisitFrame.from_mapping(loaded)
+            frame = VisitFrame.from_mapping(loaded)
+            _coefficients_by_fiber(frame)
+            return frame
         if lower == "plate":
             if len(files) == 1:
                 first = str(files[0])
@@ -358,6 +419,7 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
                         values[name] = np.asarray(value, dtype=dtype).copy()
                 chips.append(ChipFrame(**values))
             frame = VisitFrame(*chips)
+            _coefficients_by_fiber(frame)
             frame.validate()
             return frame
         finally:
@@ -460,57 +522,102 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         nframes: int,
         relflux: np.ndarray,
     ) -> Table:
+        """The ``visitstr`` rows of ap1dvisit.pro, in its 80-column layout."""
+        from astropy.coordinates import SkyCoord
+        import astropy.units as u
+        from ...utils import bitmask
+
         fiberdata = self.fiber_data(plugmap)
-        rows: list[dict[str, Any]] = []
+        names = [name for name, _ in VISITSTR_FIELDS]
+        lookup = {str(n).lower(): n for n in (getattr(fiberdata, "colnames", None)
+                                               or fiberdata.dtype.names)}
+        programname = ""
+        for key in ("programname", "PROGRAMNAME"):
+            value = plugmap.get(key) if isinstance(plugmap, Mapping) else getattr(plugmap, key, None)
+            if value is not None:
+                programname = str(np.atleast_1d(value)[0]).strip()
+                break
         files_by_fiber: dict[int, str] = {}
         if self._last_products is not None:
             for filename in self._last_products.visit_files:
                 try:
-                    fiber = int(Path(filename).stem.rsplit("-", 1)[-1])
-                    files_by_fiber[fiber] = filename
+                    files_by_fiber[int(Path(filename).stem.rsplit("-", 1)[-1])] = filename
                 except ValueError:
                     pass
+        starmask = bitmask.StarBitMask()
+        rows = []
         for index in np.asarray(object_indices, dtype=int):
             row = fiberdata[index]
+            values = {name: default for name, default in VISITSTR_FIELDS}
+            # STRUCT_ASSIGN,objdata[istar],visitstr,/nozero
+            for name in names:
+                if name in lookup:
+                    item = row[lookup[name]]
+                    if isinstance(item, (bool, np.bool_)):
+                        item = "T" if item else "F"
+                    values[name] = item
             fiber = int(_field(row, "fiberid"))
+            obj = str(_field(row, "tmass_style", "")).strip()
             filename = files_by_fiber.get(fiber)
             if filename is None:
-                candidate = self._product_filename(
-                    "Visit",
-                    plate=plan["plateid"],
-                    mjd=plan["mjd"],
-                    fiber=fiber,
-                    field=plan.get("field", ""),
-                    reduction=str(_field(row, "tmass_style", "")),
-                )
-                filename = str(candidate)
+                filename = str(self._product_filename(
+                    "Visit", plate=plan["plateid"], mjd=plan["mjd"], fiber=fiber,
+                    field=plan.get("field", ""), reduction=obj))
             header = fits.getheader(filename, 0)
-            names = getattr(getattr(row, "dtype", None), "names", None) or ()
-            values = {name.lower(): _field(row, name) for name in names}
+            if "gaia_sourceid" in lookup and str(values["gaia_sourceid"]).strip() == "":
+                values["gaia_sourceid"] = -1
+            coord = SkyCoord(float(values["ra"]) * u.deg, float(values["dec"]) * u.deg,
+                             frame="fk5", equinox="J2000")
+            # aploadvisit.pro: str.visitflag = sxpar(head,'VISITFLG')
+            visitflag = int(header.get("VISITFLG", header.get("STARFLAG", 0)))
             values.update(
-                apogee_id=str(_field(row, "tmass_style", "")).strip(),
+                apogee_id=obj,
                 target_id=str(_field(row, "object", "")).strip(),
                 file=Path(filename).name,
                 uri=os.path.relpath(filename, os.environ.get("MWM_ROOT", "/")),
                 apred_vers=self.apred,
                 fiberid=fiber,
-                plate=str(plan["plateid"]),
+                plate=str(plan["plateid"]).strip(),
+                field=str(plan.get("field", "")).strip(),
+                design=str(plan.get("designid", -999)).strip(),
+                exptime=float(header.get("EXPTIME", 0.0)),
+                nframes=int(nframes),
                 mjd=int(plan["mjd"]),
                 telescope=self.telescope,
+                glon=float(coord.galactic.l.deg),
+                glat=float(coord.galactic.b.deg),
+                apogee_target1=_field(row, "target1", 0),
+                apogee_target2=_field(row, "target2", 0),
+                apogee_target3=_field(row, "target3", 0),
+                apogee_target4=_field(row, "target4", 0),
                 survey=survey,
-                field=str(plan.get("field", "")),
-                design=str(plan.get("designid", -999)),
-                nframes=int(nframes),
-                exptime=float(header.get("EXPTIME", 0.0)),
+                programname=programname,
                 dateobs=str(header.get("DATE-OBS", "")),
                 jd=float(header.get("JD-MID", header.get("JD", 0.0))),
                 snr=float(header.get("SNR", 0.0)),
                 relflux=float(header.get("RELFLUX", 1.0)),
                 mtpflux=float(header.get("MTPFLUX", 1.0)),
-                visitflag=int(header.get("STARFLAG", header.get("VISITFLAG", 0))),
+                visitflag=visitflag,
+                visitflags=starmask.getname(visitflag),
             )
+            if int(plan["plateid"]) >= 15000:
+                values["targflags"] = bitmask.targflags(
+                    int(values["sdssv_apogee_target0"]), 0, 0, 0, survey="sdss5")
+            else:
+                values["targflags"] = bitmask.targflags(
+                    int(values["apogee_target1"]), int(values["apogee_target2"]),
+                    int(values["apogee_target3"]), int(values["apogee_target4"]),
+                    survey=survey.lower())
             rows.append(values)
-        return Table(rows=rows)
+        table = Table()
+        for name, default in VISITSTR_FIELDS:
+            column = [r[name] for r in rows]
+            if isinstance(default, str):
+                table[name.upper()] = np.asarray([str(v).strip() for v in column] or [""])[:len(rows)]
+            else:
+                table[name.upper()] = np.asarray(column, dtype=np.asarray(default).dtype) \
+                    if rows else np.zeros(0, dtype=np.asarray(default).dtype)
+        return table
 
     def write_visit_summary(
         self,
@@ -520,17 +627,44 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         plan: Mapping[str, Any],
         source_frame: Any,
     ) -> None:
+        """apVisitSum file, plus the visit row as HDU 11 of each apVisit."""
+        import getpass, platform, time as _time
+        source = getattr(getattr(source_frame, "chipa", None), "header", None) or fits.Header()
         header = fits.Header()
         header["PLATEID"] = int(plan["plateid"])
         header["MJD"] = int(plan["mjd"])
-        header["APRED"] = self.apred
-        if rows is not None and len(rows):
-            header["NSPECTRA"] = len(rows)
-        hdul = fits.HDUList(
-            [fits.PrimaryHDU(header=header), fits.table_to_hdu(Table(rows))]
-        )
+        header["EXPTIME"] = (source.get("EXPTIME", 0.0), "Total visit exptime per dither pos")
+        for key, comment in (("JD-MID", " JD at midpoint of visit"),
+                             ("UT-MID", " Date at midpoint of visit")):
+            if key in source:
+                header[key] = (source[key], comment)
+        header["NCOMBINE"] = int(source.get("NCOMBINE", 1))
+        if "NPAIRS" in source:
+            header["NPAIRS"] = (source["NPAIRS"], " Number of dither pairs combined")
+        header["V_APRED"] = (plan.get("software_version", ""), "apogee software version")
+        header["APRED"] = (self.apred, "apogee reduction version")
+        lead = "AP1DVISIT: "
+        header.add_history(lead + _time.ctime())
+        header.add_history(lead + f"{getpass.getuser()} on {platform.node()}")
+        header.add_history(lead + f"Python {platform.python_version()}")
+        nrows = 0 if rows is None else len(rows)
+        header.add_history(lead + f"apVisit information for {nrows} Spectra")
+        table = Table(rows)
+        hdul = fits.HDUList([fits.PrimaryHDU(header=header), fits.table_to_hdu(table)])
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         hdul.writeto(filename, overwrite=True)
+        # MWRFITS,visitstr,visitfile: append each row to its apVisit file
+        directory = Path(str(plan.get("visit_directory", Path(filename).parent)))
+        for irow in range(nrows):
+            visitfile = directory / str(table["FILE"][irow])
+            if not visitfile.exists():
+                continue
+            with fits.open(visitfile, mode="update") as visit:
+                hdu = fits.BinTableHDU(table[irow:irow + 1])
+                if len(visit) > 11:
+                    visit[11] = hdu
+                else:
+                    visit.append(hdu)
 
     def ingest_visits(self, rows: Any) -> None:
         if self._visit_ingester is not None:
@@ -558,5 +692,7 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
                         for key, value in item.items()})
                   for item in tellstars]
         combined = tables[0] if len(tables) == 1 else vstack(tables)
+        from .io import idl_table
+        combined = idl_table(combined)
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         combined.write(filename, overwrite=True)

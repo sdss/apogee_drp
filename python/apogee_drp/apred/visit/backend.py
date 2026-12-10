@@ -146,7 +146,8 @@ class NativeVisitBackendMixin:
         plotfile: str,
         nofit: bool,
     ) -> dict[str, Any]:
-        mode = str(plan.get("dither_shift_mode", "lines")).lower()
+        # ap1dvisit.pro always calls APDITHERSHIFT with /xcorr.
+        mode = str(plan.get("dither_shift_mode", "xcorr")).lower()
         result = native_dither_shift(reference, frame,
                                      xcorr=mode in {"xcorr", "correlation"},
                                      object_spectra=bool(plan.get("dither_object_spectra",
@@ -244,6 +245,16 @@ class NativeVisitBackendMixin:
             return shift
         if hasattr(shift, "__dataclass_fields__"):
             return asdict(shift)
+        # One-row SHIFT table read back from an apCframe file
+        names = getattr(shift, "colnames", None) or \
+            getattr(getattr(shift, "dtype", None), "names", None)
+        if names:
+            if len(shift) == 0:
+                return {}
+            out = {str(n).lower(): np.asarray(shift[n][0]) for n in names}
+            if "chipshift" in out and out["chipshift"].shape == (2, 3):
+                out["chipshift"] = out["chipshift"].T   # IDL fltarr(3,2)
+            return out
         return {
             name: getattr(shift, name)
             for name in ("shiftfit", "shifterr", "chipshift", "chipfit")

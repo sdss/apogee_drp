@@ -34,10 +34,13 @@ class VisitProductResult:
 
 
 def _optional(value: Any, name: str, default: Any = None) -> Any:
-    try:
-        return _get(value, name)
-    except (KeyError, AttributeError):
-        return default
+    """Field lookup that accepts the IDL upper-case column names too."""
+    for key in dict.fromkeys((name, name.upper(), name.lower())):
+        try:
+            return _get(value, key)
+        except (KeyError, AttributeError, ValueError):
+            continue
+    return default
 
 
 def _column(fiberdata: Any, name: str, default: Any = None) -> np.ndarray:
@@ -92,7 +95,12 @@ def _flux_array(values: Any) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _coefficient_hdu(data: Any, extname: str, unit: str) -> fits.ImageHDU:
-    hdu = fits.ImageHDU(np.asarray(data, dtype=np.float64), name=extname)
+    array = np.asarray(data, dtype=np.float64)
+    # In memory [fiber, coefficient]; IDL writes [coefficient, fiber]
+    # in numpy order (NAXIS1 = fiber, as CTYPE1 says).
+    if array.ndim == 2 and array.shape[0] == 300 and array.shape[1] != 300:
+        array = array.T
+    hdu = fits.ImageHDU(array, name=extname)
     hdu.header["CTYPE1"] = "Fiber"
     hdu.header["CTYPE2"] = "Parameters"
     hdu.header["BUNIT"] = unit
@@ -124,20 +132,39 @@ def _primary_header(
     header["APRED"] = reduction_version
     header["PLATE"] = plate
     header["MJD5"] = int(mjd)
-    header["LOCID"] = locid
+    try:
+        header["LOCID"] = int(str(locid).strip())
+    except (TypeError, ValueError):
+        header["LOCID"] = locid
+    header["DATE"] = (__import__("datetime").datetime.utcnow().strftime("%Y-%m-%d"),
+                      "Creation UTC (CCCC-MM-DD) date of FITS header")
     header["TELESCOP"] = telescope
     header.add_history("AP1DVISIT: Python output")
     return header
 
 
+def _idl_hdu(hdu: fits.BinTableHDU, name: str) -> fits.BinTableHDU:
+    from .io import idl_table
+    if not len(hdu.columns):
+        return hdu
+    return fits.BinTableHDU(idl_table(Table(hdu.data)), name=name)
+
+
 def _plugmap_header_hdu(plugmap: Any) -> fits.BinTableHDU:
-    return _table_hdu(_plugmap_metadata(plugmap), "PLUGMAP HEADER")
+    name = "PLUGMAP HEADER"
+    return _idl_hdu(_table_hdu(_plugmap_metadata(plugmap), name), name)
 
 
 def _structure_hdu(value: Any, name: str) -> fits.BinTableHDU:
+    """Write an IDL structure array (here a list of dataclasses) as a table."""
     if value is None:
         return fits.BinTableHDU(Table(), name=name)
-    return _table_hdu(value, name)
+    if isinstance(value, (list, tuple)) and value and \
+            hasattr(value[0], "__dataclass_fields__"):
+        names = list(value[0].__dataclass_fields__)
+        value = Table({key: [np.asarray(getattr(item, key)) for item in value]
+                       for key in names})
+    return _idl_hdu(_table_hdu(value, name), name)
 
 
 def write_plate_products(
@@ -278,7 +305,7 @@ def _magnitude(fiberdata: Any, index: int, band: int) -> float:
     value = _fiber_value(fiberdata, direct, index)
     if value is not None:
         return float(value)
-    magnitudes = np.asarray(_get(fiberdata, "mag"))
+    magnitudes = np.asarray(_optional(fiberdata, "mag"))
     return float(magnitudes[index, band])
 
 
@@ -373,7 +400,9 @@ def _relative_fluxes(relflux: Any | None, nfibers: int) -> tuple[np.ndarray, np.
         raise ValueError("relflux must contain one value per detector fiber")
     mtp = relative.copy()
     for start in range(0, nfibers, 30):
-        mtp[start : start + 30] = np.median(relative[start : start + 30])
+        # IDL median() of an even-sized sample returns the upper middle value
+        block = np.sort(relative[start : start + 30])
+        mtp[start : start + 30] = block[block.size // 2]
     relative /= np.max(relative)
     mtp /= np.max(mtp)
     return relative, mtp
@@ -441,7 +470,12 @@ def build_visit_hdul(
         key = f"FRAME{number}"
         if key in source_header:
             header[key] = source_header[key]
-    header["LOCID"] = locid
+    try:
+        header["LOCID"] = int(str(locid).strip())
+    except (TypeError, ValueError):
+        header["LOCID"] = locid
+    header["DATE"] = (__import__("datetime").datetime.utcnow().strftime("%Y-%m-%d"),
+                      "Creation UTC (CCCC-MM-DD) date of FITS header")
     header["PLATE"] = plate
     header["TELESCOP"] = telescope
     header["MJD5"] = mjd

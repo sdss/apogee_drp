@@ -73,6 +73,15 @@ def _get(container: Any, name: str) -> Any:
         for key in container:
             if str(key).lower() == lower:
                 return container[key]
+    # astropy Table / FITS_rec / structured array columns
+    names = getattr(container, "colnames", None)
+    if names is None:
+        names = getattr(getattr(container, "dtype", None), "names", None)
+    if names:
+        lower = name.lower()
+        for key in names:
+            if str(key).lower() == lower:
+                return container[key]
     if hasattr(container, name):
         return getattr(container, name)
     lower = name.lower()
@@ -124,6 +133,12 @@ def _image_hdu(
     bunit: str,
 ) -> fits.ImageHDU:
     array = np.asarray(data, dtype=dtype)
+    if extname in ("WAVE COEFFICIENTS", "LSF COEFFICIENTS") and array.ndim == 2:
+        # In memory [fiber, coefficient]; the IDL file layout is
+        # [coefficient, fiber] in numpy order (NAXIS1 = nfiber).
+        nfiber = 300
+        if array.shape[0] == nfiber and array.shape[1] != nfiber:
+            array = array.T
     hdu = fits.ImageHDU(array, name=extname)
     hdu.header["CTYPE1"] = "Pixel"
     hdu.header["CTYPE2"] = "Fiber"
@@ -174,6 +189,31 @@ def _table_hdu(value: Any, name: str) -> fits.BinTableHDU:
     else:
         table = Table(rows=np.atleast_1d(value))
     return fits.BinTableHDU(table, name=name)
+
+
+def idl_table(table: Table, nfiber: int = 300) -> Table:
+    """Give a table the column layout IDL MWRFITS writes.
+
+    Column names are upper case, one-element cells are scalars, 64-bit
+    numbers become 32-bit (IDL long/float), and per-fiber 2-D cells stored
+    [fiber, k] in Python are written [k, fiber] as IDL fltarr(nfiber, k) is.
+    """
+    out = Table()
+    for name in table.colnames:
+        col = np.asarray(table[name])
+        cell = col.shape[1:]
+        if cell and int(np.prod(cell)) == 1:
+            col = col.reshape(len(col))
+        elif len(cell) == 2 and cell[0] == nfiber and cell[1] != nfiber:
+            col = np.swapaxes(col, 1, 2)
+        elif str(name).upper() == "CHIPSHIFT" and cell == (3, 2):
+            col = np.swapaxes(col, 1, 2)      # IDL fltarr(3,2)
+        if col.dtype == np.int64:
+            col = col.astype(np.int32)
+        elif col.dtype == np.float64:
+            col = col.astype(np.float32)
+        out[str(name).upper()] = col
+    return out
 
 
 def _plugmap_metadata(plugmap: Any) -> dict[str, Any]:
@@ -241,9 +281,12 @@ def write_cframes(
                 _image_hdu(data, dtype=dtype, extname=extname, bunit=bunit)
             )
         hdus.append(_table_hdu(fiberdata, "PLUGMAP"))
-        hdus.append(_table_hdu(plugmeta, "PLUGMAP HEADER"))
-        hdus.append(_table_hdu(tellstar, "TELLURIC"))
-        hdus.append(_table_hdu(shift, "SHIFT"))
+        for value, extname in ((plugmeta, "PLUGMAP HEADER"),
+                               (tellstar, "TELLURIC"), (shift, "SHIFT")):
+            hdu = _table_hdu(value, extname)
+            if len(hdu.columns):
+                hdu = fits.BinTableHDU(idl_table(Table(hdu.data)), name=extname)
+            hdus.append(hdu)
 
         path = str(filename)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -273,6 +316,9 @@ def read_cframes(files: Sequence[str | Path]) -> VisitFrame:
                 values[field] = np.asarray(
                     hdul[hdu_index].data, dtype=dtype
                 ).copy()
+                if field in ("wcoef", "lsfcoef") and values[field].ndim == 2 \
+                        and values[field].shape[1] == 300 and values[field].shape[0] != 300:
+                    values[field] = values[field].T.copy()
             chips.append(ChipFrame(**values))
             if index == 0:
                 plugmap = {

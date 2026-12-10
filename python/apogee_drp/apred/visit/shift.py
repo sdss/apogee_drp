@@ -341,7 +341,8 @@ def dither_shift(
             values = fit_values[rows, columns]
             pars, *_ = np.linalg.lstsq(design, values, rcond=None)
             residual = values - design @ pars
-            mad = np.median(np.abs(residual - np.median(residual)))
+            # IDL mad() includes the 1.4826 normal-distribution factor
+            mad = 1.4826 * np.median(np.abs(residual - np.median(residual)))
             if not np.isfinite(mad) or mad == 0:
                 break
             reject = np.abs(residual) > 5.0 * mad

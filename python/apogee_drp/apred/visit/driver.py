@@ -12,6 +12,7 @@ IDL must transpose the legacy ``(npix, nfiber)`` representation at its boundary.
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import time
@@ -48,6 +49,13 @@ class VisitContext:
     plots_dir: str
     force: bool
     test: bool
+    tellstars: list = field(default_factory=list)
+    # Dither state carried between exposures, as in ap1dvisit.pro: the
+    # reference frame is the uncalibrated (pre-sky) frame of the last
+    # exposure seen while the plan was still "not dithered".
+    nodither: bool = True
+    reference_frame: Any = None
+    reference_command: float | None = None
 
 
 class PlanFailure(RuntimeError):
@@ -395,27 +403,45 @@ def _shift_record(
 
 
 
+def _set_shift(frame: Any, shiftout: Mapping[str, Any]) -> None:
+    """Attach the APDITHERSHIFT result as the one-row SHIFT table."""
+    from astropy.table import Table
+    table = Table()
+    table["TYPE"] = [str(shiftout.get("type", "xcorr"))]
+    table["SHIFTFIT"] = [np.asarray(shiftout["shiftfit"], dtype=np.float32)]
+    table["SHIFTERR"] = [np.float32(shiftout.get("shifterr", 0.0))]
+    # IDL fltarr(3,2) is written with dim (3,2), i.e. numpy shape (2,3)
+    table["CHIPSHIFT"] = [np.asarray(shiftout["chipshift"], dtype=np.float32).reshape(3, 2).T]
+    table["CHIPFIT"] = [np.asarray(shiftout["chipfit"], dtype=np.float32)]
+    if hasattr(frame, "shift"):
+        frame.shift = table
+    else:
+        frame["shift"] = table
+
+
 def calibrate_exposure(
     exposure: dict,
     backend: VisitBackend,
     context: VisitContext,
-    reference_frame: Frame | None = None,
-    reference_command: float | None = None,
     clobber: bool = False,
     verbose: bool = False,
     newwave: bool = False,
     dithonly: bool = False,
-    log: logging.Logger | None = None,
+    logger: logging.Logger | None = None,
+    index: int = 0,
 ) -> None:
+    """Calibrate one exposure and write its apCframe files (ap1dvisit.pro).
 
-    frame_start = time.monotonic()
-    exposures = list(backend.plan["APEXP"])
-    j, = np.where(exposures==exposure)
-    framenum = backend.frame_number(exposure, backend.plan)
-    cfiles = list(backend.cframe_files(backend.plan, framenum, CHIPS))
-    wavefiles, lsffiles = backend.calibration_files(backend.plan, CHIPS)
-    nodither = True
-    
+    ``index`` is the exposure's position in the plan (0 = first exposure).
+    """
+    log = logger or dln.basiclogger()
+    plan = context.plan
+    plugmap = context.plugmap
+    j = int(index)
+    framenum = backend.frame_number(exposure, plan)
+    cfiles = list(backend.cframe_files(plan, framenum, CHIPS))
+    wavefiles, lsffiles = context.wavefiles, context.lsffiles
+
     if not clobber and all(Path(f).exists() for f in cfiles):
         if verbose:
             log.info('  {:s} exposure files exist already'.format(framenum))
@@ -423,70 +449,72 @@ def calibrate_exposure(
 
     if verbose:
         log.info('Calibrating exposure {:s}'.format(framenum))
-    
-    files = list(backend.one_d_files(backend.plan,framenum,CHIPS))
-    backend.validate_files(files,mjd=int(backend.plan["mjd"]),kind="1D")
+
+    files = list(backend.one_d_files(plan, framenum, CHIPS))
+    backend.validate_files(files, mjd=int(plan["mjd"]), kind="1D")
     # Load 1D files
     raw = backend.load_frame(files, kind="1D")
-    sanitize_frame(raw,chip_arrays=backend.chip_pixel_arrays)
-    frame = backend.prepare_frame(raw,plan=backend.plan,wavefiles=wavefiles,
-                                  lsffiles=lsffiles,plate_dir=backend.plate_dir,
+    sanitize_frame(raw, chip_arrays=backend.chip_pixel_arrays)
+    frame = backend.prepare_frame(raw, plan=plan, wavefiles=wavefiles,
+                                  lsffiles=lsffiles, plate_dir=context.plate_dir,
                                   newwave=newwave)
-    commanded = float(backend.header_value(frame, "DITHPIX",0.0))
-    if (j > 0 and commanded != 0 and reference_command is not None and
-        abs(commanded - reference_command) > 0.002 ):
-        nodither = False
-    nofit = backend.plan['platetype'] == "single"
-    # Measure dither shift
-    if j > 0 and reference_frame is not None:
-        shiftout = backend.dither_shift(reference_frame, frame,
-                                        plugmap=backend.plugmap, plan=plan,
-                                        plotfile=str(Path(plots_dir)/f"dithershift-{framenum}"),
-                                        nofit=nofit)
+    commanded = float(backend.header_value(frame, "DITHPIX", 0.0))
+    log.info('  dither_commanded: {:.4f}'.format(commanded))
+    if (j > 0 and commanded != 0 and context.reference_command is not None and
+            abs(commanded - context.reference_command) > 0.002):
+        context.nodither = False
+    nofit = plan['platetype'] == "single"
+    zero_shift = {"type": "xcorr", "shiftfit": np.zeros(2), "shifterr": 0.0,
+                  "chipshift": np.zeros((3, 2)), "chipfit": np.zeros(4)}
+    # Measure dither shift relative to the reference frame
+    if j > 0 and not context.nodither and context.reference_frame is not None:
+        shiftout = dict(backend.dither_shift(
+            context.reference_frame, frame, plugmap=plugmap, plan=plan,
+            plotfile=str(Path(context.plots_dir) / f"dithershift-{framenum}"),
+            nofit=nofit))
     else:
-        shiftout = {"shiftfit": np.zeros(2),"shifterr": 0.0,
-                    "chipshift": np.zeros((3, 2)),"chipfit": np.zeros(4)}
-    if j == 0 or nodither:
-        reference_frame = frame
+        # Reference frame.  It keeps its sky and telluric absorption.
+        context.reference_frame = copy.deepcopy(frame)
         if commanded != 0:
-            reference_command = commanded
-        shiftout = dict(shiftout)
-        shiftout["shiftfit"] = np.zeros(2)
-        shiftout["shifterr"] = 0.0
+            context.reference_command = commanded
+        shiftout = dict(zero_shift)
+    shiftout.setdefault("type", "xcorr")
     shiftfit = np.asarray(shiftout["shiftfit"])
-    backend.add_history(frame,"APDITHERSHIFT: Measuring dither shift")
+    backend.add_history(frame, "APDITHERSHIFT: Measuring dither shift")
     if shiftfit[0] == 0:
-        backend.add_history(frame,"APDITHERSHIFT: This is the reference frame")
+        backend.add_history(frame, "APDITHERSHIFT: This is the reference frame")
     backend.add_header(frame, "DITHSH", float(shiftfit[0]))
     backend.add_header(frame, "DITHSLOP", float(shiftfit[1]))
     backend.add_header(frame, "EDITHSH", float(shiftout.get("shifterr", 0.0)))
-    if verbose:
-        log.info('  dither shift={:.2f}  slope={:.2f}'.format(shiftfit[0],shiftfit[1]))
+    _set_shift(frame, shiftout)
+    log.info('  dither shift={:.4f}  slope={:.3g}'.format(shiftfit[0], shiftfit[1]))
     # Wavelength calibration
     if newwave:
         if verbose:
             log.info('  Wavelength calibration')
-        frame = backend.wavelength_calibrate(frame, plugmap=backend.plugmap, plan=backend.plan,
-                                             plotfile=str(Path(backend.plots_dir) /
+        frame = backend.wavelength_calibrate(frame, plugmap=plugmap, plan=plan,
+                                             plotfile=str(Path(context.plots_dir) /
                                                           f"pixshift-{framenum}"),
                                              dithonly=dithonly)
     # Sky subtraction
     log.info('  Sky subtraction')
-    frame = backend.sky_subtract(frame,plugmap=backend.plugmap,force=backend.use_force)
+    frame = backend.sky_subtract(frame, plugmap=plugmap, force=context.force)
+    if isinstance(frame, tuple):      # (frame, metrics)
+        frame = frame[0]
     # Telluric correction
-    if backend.plan['platetype'] not in {"sky", "cal"}:
+    if plan['platetype'] not in {"sky", "cal"}:
         log.info('  Telluric correction')
-        frame, tellstar = backend.telluric_correct(frame,plugmap=backend.plugmap,
-                                                   plan=backend.plan,plots_dir=backend.plots_dir,
-                                                   test=backend.test,force=backend.use_force)
-        tellstar["im"] = np.int32(int(framenum))                            
-        backend.tellstars.append(tellstar)
+        frame, tellstar = backend.telluric_correct(frame, plugmap=plugmap,
+                                                   plan=plan, plots_dir=context.plots_dir,
+                                                   test=context.test, force=context.force)
+        if tellstar is not None:
+            tellstar["im"] = np.int32(int(framenum))
+            context.tellstars.append(tellstar)
     # Write apCframe
     log.info('  Writing apCframe files')
-    backend.write_cframes(frame, backend.plugmap, cfiles)
-            
+    backend.write_cframes(frame, plugmap, cfiles)
     return
-                
+
 
 def ap1dvisit(
     planfile: str | Path,
@@ -584,7 +612,6 @@ def ap1dvisit(
     exposures = list(plan["APEXP"])
     nframes = len(exposures)
     nodither = True
-    reference_frame = None
     reference_command = None
     telluric_errors = 0
     allframes = []
@@ -609,11 +636,9 @@ def ap1dvisit(
             if not backend.load.exists('Cframe',num=framenum) or clobber:
                 try:
                     calibrate_exposure(exposure, backend, context,
-                                       reference_frame=reference_frame,
-                                       reference_command=reference_command,
                                        clobber=clobber, verbose=verbose,
                                        newwave=newwave, dithonly=dithonly,
-                                       logger=log)
+                                       logger=log, index=j)
                 except Exception as exc:
                     outcome.failed_frames += 1
                     message = f"frame {framenum}: {exc}"
@@ -626,13 +651,13 @@ def ap1dvisit(
 
             # Validate and load the Cframe data
             backend.validate_files(cfiles,mjd=int(plan["mjd"]),kind="Cframe")
-            frame = backend.load_frame(cfiles, kind="Cframe", plan=plan)
+            frame = backend.load_frame(cfiles, kind="Cframe")
             commanded = float(backend.header_value(frame,"DITHPIX",0.0))
             if reference_command is None:
                 reference_command = commanded
-                reference_frame = frame
             elif (commanded != 0 and abs(commanded - reference_command) > 0.002):
                 nodither = False
+            nodither = nodither and context.nodither
             score = _frame_score(backend, frame, fiberdata,
                                  science, single=plate_type=="single")
             shifts.append(_shift_record(backend,frame,j,framenum,score))
@@ -643,8 +668,8 @@ def ap1dvisit(
 
         if dithonly:
             return results
-        if backend.tellstars and plate_type in {"single", "normal"}:
-            backend.write_tellstar_summary(plan, backend.tellstars)
+        if context.tellstars and plate_type in {"single", "normal"}:
+            backend.write_tellstar_summary(plan, context.tellstars)
         minframes = 1 if nodither else 2
         if len(allframes) < minframes:
             raise PlanFailure(f"only {len(allframes)} good frame(s); need {minframes}")
