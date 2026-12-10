@@ -19,6 +19,10 @@ import sys
 import subprocess
 import pdb
 import traceback
+import datetime
+import time
+from apogee_drp.database import apogeedb
+from apogee_drp.plan import apogeedrp
 
 if __name__ == '__main__' :
 
@@ -56,6 +60,9 @@ if __name__ == '__main__' :
     parser.add_argument('--clobber', type=str, nargs='*', help='Overwrite files')
     parser.add_argument('--unlock', type=str, nargs='*', help='Remove lock file and start fresh')
     parser.add_argument('--librarypsf', type=str, nargs='*', help='Use PSF library')
+    parser.add_argument('--pbskey', type=int, help='pbs/slurm key identifier')
+    parser.add_argument('--idl', action='store_true', help='Force the IDL makecal')
+    parser.add_argument('--python', action='store_true', help='Force the Python makecal')
     parser.add_argument('-v','--verbose', action='store_true', help='Verbose output')    
     args = parser.parse_args()
     argsdict = vars(args)
@@ -106,10 +113,83 @@ if __name__ == '__main__' :
                     cmd += ','+str(key)+'=0'
                 else:
                     cmd += ','+str(key)+'=1'
+
+    now = datetime.datetime.now()
+    start = time.time()
+    print("Start: ",now.strftime("%Y-%m-%d %H:%M:%S"))
                     
+    # Pick IDL or Python
+    #  Python is used by default for the calibration types that have been
+    #  checked against IDL (see PYTHON_TYPES).  The LSF, multiwave, model PSF
+    #  and model persistence, and the --file/--mjd/--nskip modes still use IDL.
+    PYTHON_TYPES = {'det':'detector','dark':'dark','flat':'flat','bpm':'bpm',
+                    'fiber':'fiber','sparse':'sparse','littrow':'littrow',
+                    'persist':'persist','response':'response','psf':'psf',
+                    'flux':'flux','wave':'wave','dailywave':'dailywave',
+                    'fpi':'fpi','telluric':'telluric'}
+    products = [n for n in chknames if argsdict[n] is not None]
+    # As in makecal.pro, --psf and --modelpsf are options (the PSF to use)
+    #  when building flux, wave or fpi
+    psfoption = any(argsdict[n] is not None for n in ['flux','wave','fpi'])
+    if psfoption:
+        products = [n for n in products if n not in ['psf','modelpsf']]
+    pythonok = (len(products)>0 and all(n in PYTHON_TYPES for n in products)
+                and args.nskip is None)
+    if args.idl and args.python:
+        raise ValueError('Use only one of --idl and --python')
+    usepython = args.python or (pythonok and not args.idl)
+    if args.python and not pythonok:
+        raise ValueError('No Python makecal for: '+', '.join(products))
+
+    def flagset(key):
+        val = argsdict[key]
+        if val is None: return False
+        if len(val)==0: return True
+        return val[0].lower() not in ['0','false','f']
+
     # Run the command
-    try:
-        if args.verbose: print(cmd)
-        subprocess.call(["idl","-e",cmd])
-    except:
-        traceback.print_exc()
+    status = 0
+    if usepython:
+        from apogee_drp.apred.cal import makecal as pymakecal
+        opts = dict(apred=args.vers,telescope=args.telescope,clobber=flagset('clobber'),
+                    unlock=flagset('unlock'),verbose=True,librarypsf=flagset('librarypsf'),
+                    nofit=flagset('nofit'))
+        if psfoption:
+            if args.psf is not None: opts['psfid'] = args.psf
+            if args.modelpsf is not None: opts['modelpsf'] = args.modelpsf
+        for n in products:
+            print('Python makecal '+PYTHON_TYPES[n]+' '+str(argsdict[n]))
+            try:
+                pymakecal.makecal(PYTHON_TYPES[n],argsdict[n],**opts)
+            except:
+                traceback.print_exc()
+                status = 1
+    else:
+        try:
+            if args.verbose: print(cmd)
+            subprocess.call(["idl","-e",cmd])
+        except:
+            traceback.print_exc()
+
+    # Check the results and insert status into the database
+    # mastercal
+    mastercal_types = ['det','dark','flat','bpm','fiber','sparse','littrow',
+                       'persist','response','modelpsf','multiwave','lsf']
+    ismastercal = [True if argsdict[c]!=None else False for c in mastercal_types]
+    #argdict, det,dark,flat,bpm,fiber,sparse,littrow,persist,response,modelpsf,multiwave,lsf
+    #if ismastercal:
+    #    check_mastercals(names,caltype,logfiles,pbskey,vers,telescope,verbose=True)
+    #    # loads into mastercal_status
+    
+    # dailycal
+    #argdict: psf,flux,arcs,dailywave,fpi,telluric
+    dailycal_types = ['psf','flux','wave','dailywave','fpi','telluric']
+    isdailycal = [True if argsdict[c]!=None else False for c in dailycal_types]
+    #if isdailycal:
+    #    check_calib(expinfo,logfiles,pbskey,vers,verbose=True)
+    # check_calib loads it into the database too, in calib_status
+    
+    now = datetime.datetime.now()
+    print("End: ",now.strftime("%Y-%m-%d %H:%M:%S"))
+    print("elapsed: ",time.time()-start)
+    sys.exit(status)

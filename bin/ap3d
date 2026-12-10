@@ -32,6 +32,7 @@ if __name__ == '__main__' :
     parser.add_argument('--telescope', type=str, nargs=1, help='Telescope')
     parser.add_argument('--clobber', help='Overwrite files?',action="store_true")
     parser.add_argument('--unlock', help='Remove lock files and start fresh',action="store_true")
+    parser.add_argument('--idl', help='Run the IDL ap3d instead of the Python version',action="store_true")
     args = parser.parse_args()
 
     if args.clobber:
@@ -57,7 +58,23 @@ if __name__ == '__main__' :
     else:
         planfile = args.planfile[0]
 
+    if args.idl:
+        try:
+            subprocess.call(["idl","-e","ap3d,'"+planfile+"',clobber="+clobber+",unlock="+unlock])
+        except:
+            traceback.print_exc()
+        sys.exit()
+
+    # Python ap3d (default)
+    from apogee_drp.apred import ap3d as ap3dmod
     try:
-        subprocess.call(["idl","-e","ap3d,'"+planfile+"',clobber="+clobber+",unlock="+unlock])
+        records = ap3dmod.ap3d(planfile,clobber=args.clobber,unlock=args.unlock,
+                               verbose=True,continue_on_error=True)
     except:
         traceback.print_exc()
+        sys.exit(1)
+    failed = [r for r in records if r.status=='failed']
+    for r in failed:
+        print('ap3d FAILED: ',r.exposure,r.chip,r.error)
+    if len(failed)>0:
+        sys.exit(1)
