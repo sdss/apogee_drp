@@ -57,10 +57,12 @@ def _process_exposures(exposures, *, load, darkid, flatid, psfid,
 
 
 def _run_fpi_solution(mjd, *, observatory, apred, number, clobber, verbose):
+    # dailyfpiwave() has no "dependencies" keyword; it builds the dailywave
+    # solution itself only if that file is missing (makecal builds it first).
     from .. import fpi
     return fpi.dailyfpiwave(int(mjd), observatory=observatory,
                             apred=apred, num=str(int(number)), clobber=clobber,
-                            verbose=verbose, dependencies=False)
+                            verbose=verbose)
 
 
 def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",

@@ -308,15 +308,23 @@ def _reference_subtract_image(image: np.ndarray, ref: np.ndarray) -> None:
     image[:, 1536:2048] -= ref[:, ::-1]
 
 
+def _idl_long_float(values: np.ndarray) -> np.ndarray:
+    """IDL promotion of LONG in an expression with FLOAT: single precision."""
+    return np.asarray(values).astype(np.float32, copy=False)
+
+
 def _reference_subtract_image_long(
     image: np.ndarray, ref: np.ndarray
 ) -> None:
     """IDL ``APREFCORR_SUB`` with assignment back into a LONG image."""
 
-    image[:, 0:512] = (image[:, 0:512] - ref).astype(np.int32)
-    image[:, 512:1024] = (image[:, 512:1024] - ref[:, ::-1]).astype(np.int32)
-    image[:, 1024:1536] = (image[:, 1024:1536] - ref).astype(np.int32)
-    image[:, 1536:2048] = (image[:, 1536:2048] - ref[:, ::-1]).astype(np.int32)
+    # IDL evaluates LONG - FLOAT in single precision before storing back
+    # into the LONG image; NumPy would promote int32 - float32 to float64.
+    f = _idl_long_float
+    image[:, 0:512] = (f(image[:, 0:512]) - f(ref)).astype(np.int32)
+    image[:, 512:1024] = (f(image[:, 512:1024]) - f(ref[:, ::-1])).astype(np.int32)
+    image[:, 1024:1536] = (f(image[:, 1024:1536]) - f(ref)).astype(np.int32)
+    image[:, 1536:2048] = (f(image[:, 1536:2048]) - f(ref[:, ::-1])).astype(np.int32)
 
 
 def reference_correct(
@@ -468,8 +476,9 @@ def reference_correct(
                 sl = slice(q * 512, (q + 1) * 512)
                 rlo = utils.idl_mean_float(red[2:4, sl],ignore_nonfinite=True)
                 rhi = utils.idl_mean_float(red[2045:2047, sl],ignore_nonfinite=True)
-                red[:,sl] = (red[:,sl] - rlo * (np.float32(1.0) - yfrac[:,None])).astype(work)
-                red[:,sl] = (red[:,sl] - rhi * yfrac[:,None]).astype(work)
+                # float32 arithmetic as IDL LONG -= FLOAT (see _idl_long_float)
+                red[:,sl] = (_idl_long_float(red[:,sl]) - np.float32(rlo) * (np.float32(1.0) - yfrac[:,None])).astype(work)
+                red[:,sl] = (_idl_long_float(red[:,sl]) - np.float32(rhi) * yfrac[:,None]).astype(work)
 
         if horizontal:
             clo = utils.idl_mean_float(red[:, 1:4],axis=1,ignore_nonfinite=True,)
@@ -485,7 +494,7 @@ def reference_correct(
                     (1, 2048), dtype=np.float32)
                 bias[:, 512:1024] = bias[:, 512:1024][:, ::-1]
                 bias[:, 1536:2048] = bias[:, 1536:2048][:, ::-1]
-                red = (red - bias).astype(work)
+                red = (_idl_long_float(red) - bias).astype(work)
 
         if q3fix:
             offset = 0.5 * (np.median(red[:, 923:1024], axis=1)
@@ -493,7 +502,7 @@ def reference_correct(
                             + np.median(red[:, 1536:1637], axis=1)
                             - np.median(red[:, 1435:1536], axis=1))
             offset = utils.idl_median_filter_1d(offset[None, :], 7, edge_copy=True, medfilt1d=True)[0]
-            red[:, 1024:1536] = (red[:, 1024:1536] + offset[:, None]).astype(work)
+            red[:, 1024:1536] = (_idl_long_float(red[:, 1024:1536]) + np.float32(offset)[:, None]).astype(work)
 
         red[saturated] = 65_535
         out[i] = red          # LONG output: float truncates toward zero
@@ -1074,8 +1083,10 @@ def process_array(
             start = max(sat_info[y, x, 1] - 1, 0)
             if fix_saturation:
                 dcounts[x, start:] = med[x]
-                sigma = variability[y, x] * max(med[x], 1e-4)
-                sat_error[y, x] = sigma * sat_info[y, x, 2]
+                # IDL: variability_im * (med_dCounts > 0.0001) * satmask[..,2],
+                # all single precision (a Python float would promote to float64).
+                sigma = np.float32(variability[y, x]) * np.fmax(np.float32(med[x]), np.float32(1e-4))
+                sat_error[y, x] = sigma * np.float32(sat_info[y, x, 2])
             else:
                 dcounts[x, start:] = 0.0
 
@@ -1152,24 +1163,37 @@ def process_array(
             raise ValueError("persistence_model must match the 2-D science image")
         image -= pmodel
 
+    # ap3dproc.pro: "x > 0" floors and "varim*(1-m) + m*99999999." masking.
+    # Both keep IDL's NaN behaviour: NaN > 0 is 0 (np.fmax), and a NaN
+    # variance stays NaN under the mask arithmetic (its error becomes 1).
+    def flag_bad(values, selected):
+        flag = np.asarray(selected).astype(np.float32)
+        return values * (np.float32(1.0) - flag) + flag * BAD_VARIANCE
+
     variance = np.zeros_like(image, dtype=np.float32)
     if not up_the_ramp:
-        variance += np.maximum(image + (pmodel if pmodel is not None else 0), 0) / gain_image
+        variance += np.fmax((image + (pmodel if pmodel is not None else 0)) / gain_image, np.float32(0.0))
     if dark_cube is not None:
-        variance += np.maximum(dark_cube[nread - 1], 0) / gain_image
+        variance += np.fmax(dark_cube[nread - 1] / gain_image, np.float32(0.0))
     variance += sample_noise**2
     if fix_saturation:
-        variance += sat_error[:, :science_nx]
+        # ap3dproc.pro: sat_extrap_error is fltarr(nx,ny) with the cube's nx
+        # (2560 when the reference output is kept, usereference), but varim is
+        # 2048 wide after reference subtraction. IDL's "varim += sat_extrap_error"
+        # then adds the first 2048*ny elements in memory order, misplacing the
+        # saturation error along rows. Reproduced for parity with production
+        # (a bug in the IDL; identical to [:, :science_nx] when nx == 2048).
+        variance += sat_error.ravel()[: variance.size].reshape(variance.shape)
     else:
-        variance[sat_info[:, :science_nx, 0] != 0] = BAD_VARIANCE
-    variance[(mask & PIXMASK.getval("UNFIXABLE")) != 0] = BAD_VARIANCE
+        variance = flag_bad(variance, sat_info[:, :science_nx, 0] != 0)
+    variance = flag_bad(variance, (mask & PIXMASK.getval("UNFIXABLE")) != 0)
     if fix_cosmic_rays:
         for event in cosmic_rays:
             if event.x < science_nx:
                 variance[event.y, event.x] += event.fix_error
     else:
-        variance[(mask & PIXMASK.getval("CRPIX")) != 0] = BAD_VARIANCE
-    variance[(mask & PIXMASK.getval("BADPIX")) != 0] = BAD_VARIANCE
+        variance = flag_bad(variance, (mask & PIXMASK.getval("CRPIX")) != 0)
+    variance = flag_bad(variance, (mask & PIXMASK.getval("BADPIX")) != 0)
 
     if flat is not None:
         if verbose:
@@ -1190,7 +1214,9 @@ def process_array(
         finite_var = variability[:, :science_nx][(sat_info[:, :science_nx, 0] == 0)
                                                  & (median_dcounts[:, :science_nx] > 20)]
     global_variability = float(np.median(finite_var)) if finite_var.size else -1.0
-    error = np.maximum(np.sqrt(variance), 1.0)
+    # IDL "sqrt(varim) > 1": a NaN (e.g. negative up-the-ramp variance)
+    # becomes 1, which np.fmax reproduces; np.maximum would keep the NaN.
+    error = np.fmax(np.sqrt(variance), np.float32(1.0))
     _update_header(hdr,nread=nread,gain=float(np.median(gain_image)),
         # AP3DPROC uses MEDIAN([sample_noise]) without /EVEN. The helper also
         # ignores the minority of non-finite per-pixel noise estimates.
