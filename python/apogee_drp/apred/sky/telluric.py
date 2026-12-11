@@ -592,6 +592,29 @@ def telluric_correct_frame(
         chip_b_flux=fluxes[1],
     )
     if detector_rows.size < (1 if single else 2):
+        primary, _ = select_telluric_standards(plugmap, starfitopt=starfitopt)
+        if force and primary.size == 0:
+            # IDL APTELLURIC: no telluric stars, /force set and fewer than two
+            # stars with decent flux (e.g. an all-sky configuration):
+            # "Cannot perform telluric correction", telluric = 1, no error.
+            magnitude = np.asarray(_field(fiberdata, "mag"), dtype=float)
+            nmag = magnitude.shape[1] if magnitude.ndim == 2 else 5
+            tellstar = {
+                "im": np.int32(0),
+                "scale": np.zeros((nfibers, 3), np.float32),
+                "sig": np.zeros(3, np.float32),
+                "nfit": np.zeros(3, np.int16),
+                "bestmod": np.zeros(3, np.int16),
+                "fitpars": np.zeros((3, 6), np.float32),
+                "fitscale": np.zeros((nfibers, 3), np.float32),
+                "rchisq": np.zeros(nfibers, np.float32),
+                "status": np.zeros(nfibers, np.int16),
+                "zeta": np.zeros(nfibers, np.float32),
+                "eta": np.zeros(nfibers, np.float32),
+                "mag": np.zeros((nfibers, nmag), np.float32),
+            }
+            _set_field(output, "tellstar", tellstar)
+            return TelluricFrameResult(output, tellstar, [], [])
         raise ValueError("not enough telluric standards")
 
     star_fits = []

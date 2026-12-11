@@ -17,6 +17,7 @@ from .io import (
     _get,
     _plugmap_metadata,
     _table_hdu,
+    plugmap_hdu,
 )
 from .models import ChipFrame, VisitFrame
 
@@ -274,7 +275,7 @@ def write_plate_products(
             _coefficient_hdu(
                 chip.lsfcoef, "LSF COEFFICIENTS", "LSF Coefficients"
             ),
-            _table_hdu(fiberdata, "PLUGMAP"),
+            plugmap_hdu(fiberdata),
             _plugmap_header_hdu(plugmap),
             _structure_hdu(shiftstr, "SHIFT"),
             _structure_hdu(pairstr, "PAIR"),
@@ -290,6 +291,16 @@ def write_plate_products(
         fits.HDUList(hdus).writeto(output, overwrite=overwrite)
         written.append(str(output))
     return written
+
+
+def _header_value(value: Any) -> Any:
+    """IDL SXADDPAR writes non-finite floats as the strings NaN/Infinity;
+    astropy refuses them as numbers."""
+    if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+        if np.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
 
 
 def _fiber_value(fiberdata: Any, name: str, index: int, default: Any = None) -> Any:
@@ -509,7 +520,7 @@ def build_visit_hdul(
     ):
         value = _fiber_value(fiberdata, source_key, index)
         if value is not None:
-            header[output_key] = value
+            header[output_key] = _header_value(value)
     header["HPLUS"] = hplus
     header["HMINUS"] = hminus
     if mjd >= 59556:
@@ -525,7 +536,7 @@ def build_visit_hdul(
         ):
             value = _fiber_value(fiberdata, source_key, index)
             if value is not None:
-                header[output_key] = value
+                header[output_key] = _header_value(value)
     if relative is not None:
         header["RELFLUX"] = float(relative[0][fiber_row])
         header["MTPFLUX"] = float(relative[1][fiber_row])

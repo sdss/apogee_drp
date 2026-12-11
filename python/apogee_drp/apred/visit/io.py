@@ -191,6 +191,27 @@ def _table_hdu(value: Any, name: str) -> fits.BinTableHDU:
     return fits.BinTableHDU(table, name=name)
 
 
+def plugmap_hdu(fiberdata: Any) -> fits.BinTableHDU:
+    """PLUGMAP extension with upper-case column names, as IDL MWRFITS writes.
+
+    Other DRP code (e.g. apogeedrp.check_apred) reads OBJTYPE, FIBERID and so
+    on from apPlate/apCframe HDU 11 by these names.
+    """
+    hdu = _table_hdu(fiberdata, "PLUGMAP")
+    for name in list(hdu.columns.names):
+        if name != name.upper():
+            hdu.columns.change_name(name, name.upper())
+    return hdu
+
+
+def _lower_columns(table: Table) -> Table:
+    """Python visit code uses lower-case plugmap column names."""
+    for name in table.colnames:
+        if name != name.lower():
+            table.rename_column(name, name.lower())
+    return table
+
+
 def idl_table(table: Table, nfiber: int = 300) -> Table:
     """Give a table the column layout IDL MWRFITS writes.
 
@@ -225,6 +246,11 @@ def _plugmap_metadata(plugmap: Any) -> dict[str, Any]:
     for key, value in values.items():
         if str(key).lower() in {"fiberdata", "guidedata"}:
             continue
+        if value is None:
+            # IDL fills a missing header keyword with SXPAR's 0, and the
+            # PLUGMAP HEADER table then holds '0' (e.g. PROGRAMNAME on
+            # all-sky configurations).  None cannot be written to FITS.
+            value = "0"
         array = np.asarray(value)
         if array.ndim <= 1:
             output[str(key)] = array.reshape(1, -1) if array.ndim == 1 else [value]
@@ -280,7 +306,7 @@ def write_cframes(
             hdus.append(
                 _image_hdu(data, dtype=dtype, extname=extname, bunit=bunit)
             )
-        hdus.append(_table_hdu(fiberdata, "PLUGMAP"))
+        hdus.append(plugmap_hdu(fiberdata))
         for value, extname in ((plugmeta, "PLUGMAP HEADER"),
                                (tellstar, "TELLURIC"), (shift, "SHIFT")):
             hdu = _table_hdu(value, extname)
@@ -322,7 +348,7 @@ def read_cframes(files: Sequence[str | Path]) -> VisitFrame:
             chips.append(ChipFrame(**values))
             if index == 0:
                 plugmap = {
-                    "fiberdata": Table(hdul[11].data),
+                    "fiberdata": _lower_columns(Table(hdul[11].data)),
                     "metadata": Table(hdul[12].data),
                 }
                 tellstar = Table(hdul[13].data)

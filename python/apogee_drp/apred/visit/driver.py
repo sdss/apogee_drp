@@ -36,6 +36,8 @@ __all__ = [
 
 CHIPS = ("a", "b", "c")
 ALLOWED_PLATE_TYPES = {"normal", "twilight", "sky", "single", "cal"}
+# Plate types that ap1dvisit.pro reduces past the dither shift
+FULL_REDUCTION_TYPES = {"normal", "single", "twilight"}
 
 @dataclass
 class VisitContext:
@@ -488,6 +490,10 @@ def calibrate_exposure(
     backend.add_header(frame, "EDITHSH", float(shiftout.get("shifterr", 0.0)))
     _set_shift(frame, shiftout)
     log.info('  dither shift={:.4f}  slope={:.3g}'.format(shiftfit[0], shiftfit[1]))
+    # ap1dvisit.pro: other plate types (cal, sky) stop here (goto,BOMB1),
+    # so only the dither shift is measured and no apCframe is written.
+    if plan['platetype'] not in FULL_REDUCTION_TYPES:
+        return
     # Wavelength calibration
     if newwave:
         if verbose:
@@ -566,7 +572,9 @@ def ap1dvisit(
     plan = backend.load_plan(planfile, verbose=verbose)
     plate_type = str(plan.get("platetype", "normal")).strip().lower()
     if plate_type not in ALLOWED_PLATE_TYPES:
-        raise PlanFailure(f"unsupported plate type {plate_type!r}")
+        # ap1dvisit.pro skips these plans (e.g. dark plans) with goto,BOMB
+        log.info("Skipping plan with plate type %r (not reduced by ap1dvisit)", plate_type)
+        return results
     plan["platetype"] = plate_type
     plan.setdefault("field", "")
     fps = int(plan["mjd"]) >= 59556
@@ -649,6 +657,8 @@ def ap1dvisit(
                     if halt:
                         raise
 
+            if plate_type not in FULL_REDUCTION_TYPES:
+                continue        # IDL BOMB1: nothing more for cal/sky plans
             # Validate and load the Cframe data
             backend.validate_files(cfiles,mjd=int(plan["mjd"]),kind="Cframe")
             frame = backend.load_frame(cfiles, kind="Cframe")
@@ -666,7 +676,7 @@ def ap1dvisit(
             log.info("frame %s completed in %.1f s",framenum,time.monotonic()-frame_start)
                     
 
-        if dithonly:
+        if dithonly or plate_type not in FULL_REDUCTION_TYPES:
             return results
         if context.tellstars and plate_type in {"single", "normal"}:
             backend.write_tellstar_summary(plan, context.tellstars)

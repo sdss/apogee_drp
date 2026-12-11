@@ -7,32 +7,70 @@
 # @License: BSD 3-Clause
 # @Copyright: Jon Holtzman
 
-
-from __future__ import division
-from __future__ import print_function
-from __future__ import absolute_import
-from __future__ import unicode_literals
-
 import argparse
 import os
 import sys
 import subprocess
-import pdb
 import traceback
+
+# Plan files handled by the Python steps (same set as IDL apred.pro)
+PLANPREFIXES = ['apPlan-','apCalPlan-','apDarkPlan-','apExtraPlan-',
+                'asPlan-','asCalPlan-','asDarkPlan-','asExtraPlan-']
+
+def run_idl(planfile,flag,clobber):
+    subprocess.call(["idl","-e","apred,'"+planfile+"','"+flag+"','"+clobber+"'"])
 
 if __name__ == '__main__' :
 
     parser = argparse.ArgumentParser(
         prog=os.path.basename(sys.argv[0]),
-        description='Runs apogee IDL reduction')
+        description='Runs apogee reduction (ap3d, ap2d, ap1dvisit) on a plan file')
 
     parser.add_argument('planfile', type=str, help='Plan file')
     parser.add_argument('--clobber', help='Overwrite files?',action="store_true")
     parser.add_argument("--flag",type=str,default='11111')
+    parser.add_argument('--idl', help='Run the IDL apred instead of the Python steps',action="store_true")
     args=parser.parse_args()
     if args.clobber: clobber='1'
     else : clobber='0'
+    planfile = args.planfile
+    # IDL reads the flag as a binary string
+    bits = int(args.flag,2)
+    base = os.path.basename(planfile)
+
+    # IDL for --idl and for the cal.yaml/dailycal.yaml/.cal modes (as bin/makecal)
+    if args.idl or not any(base.startswith(p) for p in PLANPREFIXES):
+        try:
+            run_idl(planfile,args.flag,clobber)
+        except:
+            traceback.print_exc()
+        sys.exit()
+
+    print('planfile: ',planfile)
+    print('flag: ',args.flag)
+    print('clobber: ',clobber)
     try:
-        subprocess.call(["idl","-e","apred,'"+args.planfile+"','"+args.flag+"','"+clobber+"'"])
+        # ap3d
+        if (bits & 1) != 0:
+            cmd = ['ap3d','--planfile',planfile]
+            if args.clobber: cmd += ['--clobber']
+            subprocess.call(cmd)
+        # ap2d (IDL apred always passes --clobber)
+        if (bits & 2) != 0:
+            subprocess.call(['ap2d','--planfile',planfile,'--clobber'])
+        # ap1dvisit, with the visit rows loaded into the database
+        if (bits & 4) != 0:
+            from apogee_drp.utils import plan as plan_utils
+            from apogee_drp.apred.visit.driver import ap1dvisit
+            from apogee_drp.apred.visit.apload_backend import ApLoadVisitBackend
+            planstr = plan_utils.load(planfile,np=True)
+            apred = planstr['apred_vers']
+            telescope = planstr['telescope']
+            backend = ApLoadVisitBackend(apred=apred,telescope=telescope,verbose=True,ingest=True)
+            ap1dvisit(planfile,backend,apred=apred,telescope=telescope,
+                      clobber=args.clobber,verbose=True)
     except:
         traceback.print_exc()
+        sys.exit(1)
+
+    print('apred completed successfully')

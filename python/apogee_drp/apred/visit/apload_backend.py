@@ -131,7 +131,8 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
 
     Parameters other than ``apred`` and ``telescope`` are dependency-injection
     hooks used by tests and site deployments.  Normal users do not need them.
-    Database ingestion is disabled unless ``ingest=True`` or an explicit
+    Database ingestion is disabled unless ``ingest=True`` (rows go to the
+    apogee_drp.visit table, as IDL DBINGEST_VISIT does) or an explicit
     ``visit_ingester`` is supplied.
     """
 
@@ -365,6 +366,19 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
             frame = VisitFrame.from_mapping(loaded)
             for index, chip in enumerate(frame):
                 chip.filename = str(files[index])
+                # As IDL ap1dvisit ("using WCOEF from 1D..."): take the
+                # wavelength coefficients from the ap1D WAVEPARS extension,
+                # which ap1dwavecal has corrected for this exposure's
+                # FPI/sky shift together with the WAVELENGTH image.  Without
+                # them prepare_frame falls back to the reference apWave
+                # coefficients, which disagree with the WAVELENGTH image and
+                # offset the dither-combined wavelengths (and RVs).
+                if chip.wcoef is None and Path(str(files[index])).exists():
+                    with fits.open(files[index], memmap=False) as hdul:
+                        wavepars = _hdu_by_name(hdul, "WAVEPARS")
+                    if wavepars is not None:
+                        chip.wcoef = _fiber_rows(
+                            wavepars, chip.flux.shape[0], "ap1D WAVEPARS")
             return frame
         raise ValueError(f"unsupported frame kind {kind!r}")
 
@@ -670,9 +684,15 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         if self._visit_ingester is not None:
             self._visit_ingester(rows)
         elif self.ingest:
-            raise RuntimeError(
-                "database ingestion requested but no visit_ingester was supplied"
-            )
+            # Same as IDL DBINGEST_VISIT: load the apVisitSum rows into
+            # the apogee_drp.visit table.
+            from ...database import apogeedb
+
+            db = apogeedb.DBSession()
+            try:
+                db.ingest("visit", rows)
+            finally:
+                db.close()
 
     def write_tellstar_summary(
         self, plan: Mapping[str, Any], tellstars: Sequence[Any]
