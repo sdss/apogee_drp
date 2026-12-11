@@ -416,6 +416,10 @@ def _visit_flag(
         flag |= int(STAR_BITS.getval("PERSIST_JUMP_POS"))
     if blue_median < 0.667 * green_median * expected_ratio:
         flag |= int(STAR_BITS.getval("PERSIST_JUMP_NEG"))
+    # Visits with evident persistence: mark all persistence pixels BADPIX.
+    # Intentionally differs from IDL apvisit_output.pro, where operator
+    # precedence ("mask and maskval(...) gt 0" is "mask and 1") makes this
+    # step select only pixels that are already BADPIX, so IDL never adds it.
     if flag & int(STAR_BITS.getval("PERSIST_JUMP_POS")):
         persistence_pixels = np.zeros(mask.shape, dtype=bool)
         for name in ("PERSIST_LOW", "PERSIST_MED", "PERSIST_HIGH"):
