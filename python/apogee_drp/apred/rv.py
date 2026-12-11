@@ -1113,8 +1113,8 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
     else: meanfib = 999999.
     if len(allvisit) > 1: sigfib=allvisit['fiberid'].std(ddof=1)
     else: sigfib = 0.
-    apstar.header['MEANFIB'] = (meanfib,'S/N weighted mean fiber number')
-    apstar.header['SIGFIB'] = (sigfib,'standard deviation (unweighted) of fiber number')
+    apstar.header['MEANFIB'] = (_hdrnum(meanfib),'S/N weighted mean fiber number')
+    apstar.header['SIGFIB'] = (_hdrnum(sigfib),'standard deviation (unweighted) of fiber number')
     apstar.header['NRES'] = ('{:5.2f}{:5.2f}{:5.2f}'.format(*nres),'number of pixels/resolution used for sinc')
 
     # individual visit information in header
@@ -1122,23 +1122,18 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
         i = i0+1
         apstar.header['SFILE{:d}'.format(i)] = (visit['file'],' Visit #{:d} spectrum file'.format(i))
         apstar.header['DATE{:d}'.format(i)] = (visit['dateobs'], 'DATE-OBS of visit {:d}'.format(i))
-        apstar.header['JD{:d}'.format(i)] = (visit['jd'], 'Julian date of visit {:d}'.format(i))
+        apstar.header['JD{:d}'.format(i)] = (_hdrnum(visit['jd']), 'Julian date of visit {:d}'.format(i))
         # hjd = helio_jd(visitstr[i].jd-2400000.0,visitstr[i].ra,visitstr[i].dec)
         #apstar.header['HJD{:d}'.format(i)] = 
         apstar.header['FIBER{:d}'.format(i)] = (visit['fiberid'],' Fiber, visit {:d}'.format(i))
-        apstar.header['BC{:d}'.format(i)] = (visit['bc'],' Barycentric correction (km/s), visit {:d}'.format(i))
-        visit_chisq = visit['chisq']
-        if np.isfinite(visit_chisq)==False: visit_chisq = 'NaN'
-        apstar.header['CHISQ{:d}'.format(i)] = (visit_chisq,' Chi-squared fit of Cannon model, visit {:d}'.format(i))
-        visit_vrel = visit['vrel']
-        visit_vrelerr = visit['vrelerr']
-        if np.isfinite(visit_vrel)==False: visit_vrel = 'NaN'
-        apstar.header['VREL{:d}'.format(i)] = (visit_vrel,' Doppler shift (km/s) of visit {:d}'.format(i))
-        apstar.header['VERR{:d}'.format(i)] = (visit_vrelerr,' RV uncertainty of visit {:d}'.format(i))
-        visit_vrad = visit['vrad']
-        if np.isfinite(visit_vrad)==False: visit_vrad = 'NaN'
-        apstar.header['VRAD{:d}'.format(i)] = (visit_vrad,' Barycentric velocity (km/s), visit {:d}'.format(i))
-        apstar.header['SNRVIS{:d}'.format(i)] = (visit['snr'],' Signal/Noise ratio, visit {:d}'.format(i))
+        apstar.header['BC{:d}'.format(i)] = (_hdrnum(visit['bc']),' Barycentric correction (km/s), visit {:d}'.format(i))
+        # Per-visit values can be NaN (e.g. a failed RV fit for a faint
+        # visit), and astropy refuses NaN header values: write 'NaN' strings.
+        apstar.header['CHISQ{:d}'.format(i)] = (_hdrnum(visit['chisq']),' Chi-squared fit of Cannon model, visit {:d}'.format(i))
+        apstar.header['VREL{:d}'.format(i)] = (_hdrnum(visit['vrel']),' Doppler shift (km/s) of visit {:d}'.format(i))
+        apstar.header['VERR{:d}'.format(i)] = (_hdrnum(visit['vrelerr']),' RV uncertainty of visit {:d}'.format(i))
+        apstar.header['VRAD{:d}'.format(i)] = (_hdrnum(visit['vrad']),' Barycentric velocity (km/s), visit {:d}'.format(i))
+        apstar.header['SNRVIS{:d}'.format(i)] = (_hdrnum(visit['snr']),' Signal/Noise ratio, visit {:d}'.format(i))
         apstar.header['FLAG{:d}'.format(i)] = (visit['visitflag'],' VISITFLAG for visit {:d}'.format(i))
         apstar.header.insert('SFILE{:d}'.format(i),('COMMENT','VISIT {:d} INFORMATION'.format(i)))
 

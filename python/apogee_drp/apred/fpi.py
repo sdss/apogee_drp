@@ -188,6 +188,8 @@ def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,ver
         fpilines = fitlines(fpiframe,verbose=verbose)
         # Save the catalog
         print('Writing FPI lines to ',fpilinesfile)
+        # cal/<instrument>/fpi/ may not exist yet in a fresh reduction tree
+        os.makedirs(os.path.dirname(fpilinesfile),exist_ok=True)
         fpilines.write(fpilinesfile,overwrite=True)
     # write out median numbes of lines per chip
     
@@ -244,6 +246,7 @@ def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,ver
             fpilines = fitlines(fpiframe,verbose=verbose)
             # Save the catalog
             print('  Writing FPI lines to ',fpilinesfile)
+            os.makedirs(os.path.dirname(fpilinesfile),exist_ok=True)
             fpilines.write(fpilinesfile,overwrite=True)
         # Throw out exposures that don't have enough lines detected
         #  this can happen if this isn't actually an FPI exposure
@@ -667,6 +670,8 @@ def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred
     """
 
     nchips,npoly,nfibers = fpiwcoef.shape
+    if os.path.dirname(outfile)!='':
+        os.makedirs(os.path.dirname(outfile),exist_ok=True)
 
     # Save the new wavelength solution
     for ichip,chip in enumerate(chips):
@@ -893,6 +898,8 @@ def fpi1dwavecal(planfile=None,frameid=None,out=None,instrument=None,fpiid=None,
             hdu[5].header['EXTNAME'] = 'WAVEPARS'
             hdu.append(fits.table_to_hdu(linestr))              # FPI 2-fiber lines table
             hdu[6].header['EXTNAME'] = 'FPITABLE'
+            if os.path.dirname(outname)!='':
+                os.makedirs(os.path.dirname(outname),exist_ok=True)
             hdu.writeto(outname.replace('1D-','1D-'+chip+'-'),overwrite=True)
             hdu.close()
             
