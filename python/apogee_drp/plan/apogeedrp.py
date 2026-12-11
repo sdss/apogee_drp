@@ -1324,10 +1324,21 @@ def create_sumfiles(apred,telescope,mjd5=None,maxmjd=None,logger=None):
               'rv_autofwhm','n_components', 'rv_components', 'goodvisit']
     
 
-    # Straight join query of visit and rv_visit
+    # Join of visit and rv_visit.  rv_visit has one row per visit for every
+    # STARVER the star was ever fit with, so a straight join returns several
+    # rows per visit (7.5M rows for 3.9M visits in Dec 2026) and runs out of
+    # memory.  Only the rows of each star's latest STARVER (<= maxmjd if given)
+    # are kept below, so select those in the database instead.  Rows with no
+    # rv_visit match (STARVER null or '') are always kept, as below.
     cols = np.hstack(('v.'+np.char.array(vcols),'rv.'+np.char.array(rvcols)))
-    sql = 'select '+','.join(cols)+' from apogee_drp.visit as v LEFT JOIN apogee_drp.rv_visit as rv ON rv.visit_pk=v.pk'
+    isnum = "rv.starver ~ '^[0-9]+$'"
+    if maxmjd is not None:
+        isnum += ' and rv.starver::int <= '+str(int(maxmjd))
+    sql = 'select '+','.join(np.hstack((vcols,rvcols)))+' from ('
+    sql += 'select '+','.join(cols)+', max(case when '+isnum+' then rv.starver::int end) over (partition by v.apogee_id) as maxver_'
+    sql += ' from apogee_drp.visit as v LEFT JOIN apogee_drp.rv_visit as rv ON rv.visit_pk=v.pk'
     sql += " where v.apred_vers='"+apred+"' and v.telescope='"+telescope+"'"
+    sql += ") as x where starver is null or starver='' or (starver ~ '^[0-9]+$' and starver::int = maxver_)"
     logger.info('Getting all of the visit table information')
     visit = db.query(sql=sql)
     db.close()
