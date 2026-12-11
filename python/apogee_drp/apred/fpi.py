@@ -112,6 +112,9 @@ def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,ver
     db = apogeedb.DBSession()
     expinfo = db.query(sql="select * from apogee_drp.exposure where mjd="+str(mjd5)+" and observatory='"+load.observatory+"'")
     db.close()   # close the database connection
+    if len(expinfo)==0:
+        raise Exception('No apogee_drp.exposure rows for MJD='+str(mjd5)+' observatory='+load.observatory+
+                        '. Load the exposures into the database first.')
     si = np.argsort(expinfo['num'])
     expinfo = expinfo[si]
     # Loop over the exposures and mark time periods of constant dither position

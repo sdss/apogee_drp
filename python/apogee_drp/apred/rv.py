@@ -1079,10 +1079,13 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
     vrad = (allvisit['vrad']*allvisit['snr']).sum() / allvisit['snr'].sum()
     if np.isfinite(vrad)==False: vrad = 'NaN'
     apstar.header['VRAD'] = (vrad,'S/N weighted mean barycentric RV')
+    # Keep vscatter/verr numeric for the arithmetic; FITS headers can't hold
+    # non-finite floats, so write the string 'NaN' to the header instead
+    def _hdrval(val):
+        return val if np.isfinite(val) else 'NaN'
     vscatter = allvisit['vrad'].std(ddof=1)
-    if np.isfinite(vscatter)==False: vscatter = 'NaN'
     if len(allvisit) > 1:
-        apstar.header['vscatter'] = (vscatter, 'standard deviation of visit RVs')
+        apstar.header['vscatter'] = (_hdrval(vscatter), 'standard deviation of visit RVs')
         verr = vscatter/np.sqrt(len(allvisit))
     else:
         apstar.header['VSCATTER'] = ('NaN', 'standard deviation of visit RVs')
@@ -1092,8 +1095,8 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
     #verr = np.sqrt((allvisit['vrelerr']**2*allvisit['snr']**2).sum() / (allvisit['snr']**2).sum())
     #apstar.header['VERR'] = (verr,'weighted error in VRAD')
 
-    apstar.header['VERR'] = (verr,'standard error in VRAD')
-    apstar.header['VERR_MED'] = (np.median(allvisit['vrelerr']),'median error in visit VRAD')
+    apstar.header['VERR'] = (_hdrval(verr),'standard error in VRAD')
+    apstar.header['VERR_MED'] = (_hdrval(np.median(allvisit['vrelerr'])),'median error in visit VRAD')
     
     rv_teff = allvisit['rv_teff'].max()
     if np.isfinite(rv_teff)==False: rv_teff = 'NaN'
