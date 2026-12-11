@@ -1079,10 +1079,14 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
     vrad = (allvisit['vrad']*allvisit['snr']).sum() / allvisit['snr'].sum()
     if np.isfinite(vrad)==False: vrad = 'NaN'
     apstar.header['VRAD'] = (vrad,'S/N weighted mean barycentric RV')
-    vscatter = allvisit['vrad'].std(ddof=1)
-    if np.isfinite(vscatter)==False: vscatter = 'NaN'
+    # Keep the numbers numeric for arithmetic; only header values become the
+    # string 'NaN' (astropy refuses NaN header values).  With dorvfit=False
+    # the visit RVs can all be NaN, and the string used to reach the division.
+    def _hdrnum(value):
+        return value if np.isfinite(value) else 'NaN'
     if len(allvisit) > 1:
-        apstar.header['vscatter'] = (vscatter, 'standard deviation of visit RVs')
+        vscatter = allvisit['vrad'].std(ddof=1)
+        apstar.header['VSCATTER'] = (_hdrnum(vscatter), 'standard deviation of visit RVs')
         verr = vscatter/np.sqrt(len(allvisit))
     else:
         apstar.header['VSCATTER'] = ('NaN', 'standard deviation of visit RVs')
@@ -1092,8 +1096,8 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
     #verr = np.sqrt((allvisit['vrelerr']**2*allvisit['snr']**2).sum() / (allvisit['snr']**2).sum())
     #apstar.header['VERR'] = (verr,'weighted error in VRAD')
 
-    apstar.header['VERR'] = (verr,'standard error in VRAD')
-    apstar.header['VERR_MED'] = (np.median(allvisit['vrelerr']),'median error in visit VRAD')
+    apstar.header['VERR'] = (_hdrnum(verr),'standard error in VRAD')
+    apstar.header['VERR_MED'] = (_hdrnum(np.median(allvisit['vrelerr'])),'median error in visit VRAD')
     
     rv_teff = allvisit['rv_teff'].max()
     if np.isfinite(rv_teff)==False: rv_teff = 'NaN'

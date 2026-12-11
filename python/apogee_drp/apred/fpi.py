@@ -109,9 +109,15 @@ def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,ver
     # but don't include darks
     
     # Get dithering information for this night
+    fileinfo = expinfo   # from the raw files above, also has dithpix
     db = apogeedb.DBSession()
     expinfo = db.query(sql="select * from apogee_drp.exposure where mjd="+str(mjd5)+" and observatory='"+load.observatory+"'")
     db.close()   # close the database connection
+    # Without exposure rows for this night (or for the FPI frame), use the
+    # raw-file information instead of failing on the empty query result
+    if len(expinfo)==0 or np.sum(expinfo['num']==fpinum)==0:
+        print('No apogee_drp.exposure rows for MJD='+str(mjd5)+' with the FPI frame, using the raw-file exposure information')
+        expinfo = fileinfo
     si = np.argsort(expinfo['num'])
     expinfo = expinfo[si]
     # Loop over the exposures and mark time periods of constant dither position
