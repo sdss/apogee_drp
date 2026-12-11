@@ -16,34 +16,51 @@ __all__ = ["CHIPS", "build_bpm", "combine_bpm_masks"]
 
 
 def combine_bpm_masks(darkmask, flatmask=None, badrows=None, pixmask=None):
-    """
-    Construct a bad-pixel mask from dark and flat calibration masks.
+    """Combine the dark and flat masks of one chip into a bad-pixel mask.
 
-    This function performs only the numerical mask construction. It does
-    not read or write files and does not use APOGEE directory structures.
+    Python version of the mask logic in IDL ``mkbpm.pro``.  No file I/O.
+    Every pixel flagged in the dark mask gets BADDARK and BADPIX, every
+    pixel flagged in the flat mask gets BADFLAT and BADPIX, and whole
+    detector rows listed in ``badrows`` get BADPIX.
 
     Parameters
     ----------
-    darkmask : ndarray
-        Input dark-frame mask. Nonzero pixels are flagged as BADDARK
-        and BADPIX.
-
-    flatmask : ndarray, optional
-        Input flat-frame mask. Nonzero pixels are flagged as BADFLAT
-        and BADPIX. If omitted, no pixels are flagged from the flat.
-
-    badrows : array-like, optional
-        Detector-row indices to flag as BADPIX.
-
+    darkmask : array-like of int, shape (ny, nx)
+        The ``MASK`` extension of an apDark file (see
+        :func:`~.dark.build_dark`).  Any nonzero value (saturated, hot or
+        hot neighbor) counts as bad.
+    flatmask : array-like of int, shape (ny, nx), optional
+        The ``MASK`` extension of an apFlat file (see
+        :func:`~.flat.make_flat_chip`).  Any nonzero value counts as bad.
+        Default None: nothing is flagged from the flat.
+    badrows : array-like of int, optional
+        0-based row (y) indices of whole bad detector rows.  Default None.
     pixmask : PixelBitMask, optional
-        APOGEE pixel bit-mask object. A new PixelBitMask is constructed
-        when omitted.
+        :class:`apogee_drp.utils.bitmask.PixelBitMask` used to look up the
+        bit values.  Default: a new one.
 
     Returns
     -------
-    mask : ndarray
-        Constructed integer bad-pixel mask with the same shape as
-        ``darkmask``.
+    mask : ndarray of int64, shape (ny, nx)
+        Pixel bitmask using the APOGEE PIXMASK bits: BADPIX (1),
+        BADDARK (16) and BADFLAT (32).  0 for good pixels.
+
+    Raises
+    ------
+    ValueError
+        If ``darkmask`` is not 2-D, ``flatmask`` has a different shape, or
+        a row in ``badrows`` is outside the image.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> dark = np.zeros((4, 4), int); dark[1, 2] = 2
+    >>> flat = np.zeros((4, 4), int); flat[3, 0] = 1
+    >>> combine_bpm_masks(dark, flat, badrows=[0])
+    array([[ 1,  1,  1,  1],
+           [ 0,  0, 17,  0],
+           [ 0,  0,  0,  0],
+           [33,  0,  0,  0]])
     """
     darkmask = np.asarray(darkmask)
 
@@ -117,12 +134,67 @@ def _add_provenance(header, darkfile, flatfile):
 def build_bpm(bpmid, apred="daily", telescope="apo25m", darkid=None,
               flatid=None, badrow=None, clobber=False, unlock=False,
               verbose=False):
-    """
-    Create APOGEE bad-pixel-mask calibration files.
+    """Build an APOGEE bad-pixel mask (apBPM) from a dark and a flat.
 
-    This wrapper handles APOGEE filenames, locking, FITS I/O, and the
-    three detector chips. The numerical mask construction is performed
-    by :func:`combine_bpm_masks`.
+    Python version of IDL ``mkbpm.pro``.  ``makecal("bpm", bpmid)`` and
+    the command line ``makecal --bpm <bpmid>`` call it with the
+    ``darkid`` and ``flatid`` from the BPM's row in the master
+    calibration file.  For each chip it reads the ``MASK`` extension of
+    the dark and flat, combines them with :func:`combine_bpm_masks` and
+    writes the result.  The dark and flat must already exist.
+
+    Nothing is built if the product already exists, unless ``clobber``.
+    A lock file stops two processes from building the same BPM.
+
+    Parameters
+    ----------
+    bpmid : int
+        BPM calibration ID.  Names the output files.  By convention it is
+        the dark ID.
+    apred : str, optional
+        Reduction version, e.g. ``"daily"``.  Default ``"daily"``.
+    telescope : str, optional
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    darkid : int
+        Dark calibration ID whose mask is used.  Required.
+    flatid : int, optional
+        Flat calibration ID whose mask is used.  Default None or 0: no flat
+        mask, only the dark mask.
+    badrow : sequence, optional
+        Known bad detector rows.  Each entry has ``chip`` (0, 1 or 2 for a,
+        b, c) and ``row`` (0-based y index) fields or attributes, e.g. a
+        structured array with those fields.  Default None.  ``makecal``
+        does not pass it.
+    clobber : bool, optional
+        Rebuild even if the BPM exists.  Default False.
+    unlock : bool, optional
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional
+        Print progress.  Default False.
+
+    Returns
+    -------
+    None
+        The products are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``darkid`` is not given, or a mask has the wrong shape.
+
+    Notes
+    -----
+    Writes ``<p>BPM-<chip>-<id>.fits`` (``<p>`` is ``ap`` or ``as``) for
+    each chip in the bpm calibration directory: a 2048x2048 int16 image in
+    the primary HDU (EXTNAME = BPM) with the PIXMASK bits of
+    :func:`combine_bpm_masks`, and the input DARKFILE and FLATFILE and
+    software provenance in the header.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.bpm import build_bpm
+    >>> build_bpm(15640003, apred="daily", telescope="apo25m",   # doctest: +SKIP
+    ...           darkid=15640003, flatid=2410013)
     """
     if darkid is None:
         raise ValueError("darkid must be supplied")

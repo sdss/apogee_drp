@@ -1,4 +1,16 @@
-"""Build APOGEE relative-flux and blackbody-response calibrations."""
+"""Build APOGEE relative-flux (apFlux) and response (apResponse) calibrations.
+
+The flux calibration corrects for the different throughput of each fiber
+and for the fiber-to-fiber variation of the spectral response, using a
+dome flat (or quartz/blackbody lamp) exposure in which every fiber sees the
+same light.  The response calibration turns a blackbody-lamp flux
+calibration into an absolute response.
+
+:func:`build_flux` and :func:`build_response` are the entry points; the
+array work is in :func:`make_reference_spectra` and
+:func:`make_flux_calibrations`.  Spectra here are ordered (pixel, fiber),
+as in IDL.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +42,67 @@ def make_reference_spectra(fluxes, masks=None, *, telescope="apo25m",
                            exptype="UNKNOWN", wavelengths=None, bbtemp=None,
                            absolute=False, bad_pixel_bits=None,
                            median_width=41):
-    """Construct the original and fitted lamp reference spectra."""
+    """Make the lamp spectrum that every fiber is divided by.
+
+    Python version of the reference part of IDL ``apmkfluxcal.pro``.
+
+    For a ``"BLACKBODY"`` exposure the reference is a Planck function at
+    ``bbtemp`` on the given wavelengths, normalized to 1 at the middle
+    pixel of chip b unless ``absolute``.
+
+    Otherwise (dome or quartz flats):
+
+    1. For each chip, mask bad pixels and fibers whose median is <= 0,
+       median filter each fiber along pixels (``median_width``), take the
+       median over fibers, set the 4 pixels at each end to NaN, and median
+       filter again (41 pixels).  This is the "original" (measured)
+       reference.
+    2. Fit a robust 4th-order polynomial to the three chips together, in
+       pixel with the chips placed side by side with 150-pixel gaps (chip
+       a on the left as in the arrays).  At LCO pixels 700-1900 of chip a
+       are left out of the fit, and the fit for chip a is then multiplied
+       by the ratio of the data to a quadratic fit outside that range, to
+       keep a known feature.  This smooth fit is the reference.
+
+    Parameters
+    ----------
+    fluxes : sequence of 3 array-like, each shape (npix, nfiber)
+        ap1D flux of chips a, b, c, ordered (pixel, fiber).
+    masks : sequence of 3 array-like, optional
+        ap1D pixel masks, same shapes.  Default None (no masking).
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"`` (see step 2).  Default ``"apo25m"``.
+    exptype : str, optional, keyword-only
+        EXPTYPE of the exposure.  ``"BLACKBODY"`` uses a Planck function.
+        Default ``"UNKNOWN"``.
+    wavelengths : sequence of 3 array-like, optional, keyword-only
+        Wavelength (Angstroms) of each pixel of each chip.  Required for
+        BLACKBODY.
+    bbtemp : float, optional, keyword-only
+        Blackbody temperature in K.  Required for BLACKBODY.
+    absolute : bool, optional, keyword-only
+        BLACKBODY only: do not normalize.  Default False.
+    bad_pixel_bits : int, optional, keyword-only
+        Mask bits that mark a pixel bad.  Default
+        ``PixelBitMask().badval()``.
+    median_width : int, optional, keyword-only
+        First median filter width in pixels.  Default 41.
+
+    Returns
+    -------
+    reference : ndarray, shape (npix, 3)
+        Smooth reference spectrum of each chip (the fit, or the Planck
+        function).
+    original : ndarray, shape (npix, 3)
+        Measured median spectrum of each chip (or the unnormalized Planck
+        function).
+
+    Raises
+    ------
+    ValueError
+        If there are not three 2-D arrays of the same shape, masks do not
+        match, or BLACKBODY inputs are missing.
+    """
     arrays = [np.asarray(flux, float) for flux in fluxes]
     if len(arrays) != 3 or any(array.ndim != 2 for array in arrays):
         raise ValueError("fluxes must contain three [pixel, fiber] arrays")
@@ -136,7 +208,66 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
                            telescope="apo25m", bad_pixel_bits=None,
                            littrow_bit=None, median_width=51,
                            fill_width=201, smooth_width=100):
-    """Calculate relative-flux images and normalized fiber throughputs."""
+    """Make the relative-flux correction of every fiber and pixel.
+
+    Python version of the main part of IDL ``apmkfluxcal.pro``.  For each
+    chip:
+
+    1. Divide each fiber by the reference spectrum.  Ratios < 0.001, the 4
+       pixels at each end and bad pixels are set to NaN.
+    2. Replace the FPI fibers (rows 75 and 225 at APO, 87 and 218 at LCO,
+       after MJD 59556, as they do not see the flat lamp) and fibers with
+       no good pixels by the mean of their two nearest good fibers (if
+       within 10 rows), otherwise by the median over all fibers.  Unlike
+       IDL the fiber itself is not counted as its own neighbor; IDL does,
+       which halves the response of the FPI fibers.
+    3. Pixels hit by the Littrow ghost are replaced by a robust quadratic
+       fit to the 50 pixels on each side.
+    4. Median filter each fiber (``median_width``), fill remaining gaps
+       with a wider median (``fill_width``) and then by interpolation, and
+       boxcar smooth (``smooth_width``).
+    5. The throughput of each fiber is the median of its ratio, divided by
+       the median over fibers.
+
+    Parameters
+    ----------
+    fluxes : sequence of 3 array-like, each shape (npix, nfiber)
+        ap1D flux of chips a, b, c, ordered (pixel, fiber).
+    masks : sequence of 3 array-like, each shape (npix, nfiber)
+        ap1D pixel masks.
+    reference : array-like, shape (npix, 3)
+        Reference spectrum of each chip (:func:`make_reference_spectra`).
+    mjd : int, keyword-only
+        MJD of the exposure, to decide whether FPI fibers exist.
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"``, for the FPI fiber rows.  Default
+        ``"apo25m"``.
+    bad_pixel_bits : int, optional, keyword-only
+        Mask bits that mark a pixel bad.  Default
+        ``PixelBitMask().badval()``.
+    littrow_bit : int, optional, keyword-only
+        Mask bit of the Littrow ghost.  Default: the LITTROW_GHOST bit.
+    median_width : int, optional, keyword-only
+        Median filter width in pixels.  Default 51.
+    fill_width : int, optional, keyword-only
+        Wider median filter for filling gaps.  Default 201.
+    smooth_width : int, optional, keyword-only
+        Boxcar width in pixels (an even value is increased by 1, as IDL
+        ``SMOOTH`` does).  Default 100.
+
+    Returns
+    -------
+    calibrations : list of 3 ndarray of float32, shape (npix, nfiber)
+        Relative flux of each fiber and pixel.  Science spectra are
+        divided by this.
+    throughputs : list of 3 ndarray of float32, shape (nfiber,)
+        Relative throughput of each fiber, median 1.
+
+    Raises
+    ------
+    ValueError
+        If the inputs do not have three chips or the shapes do not match.
+    """
     if len(fluxes) != 3 or len(masks) != 3:
         raise ValueError("fluxes and masks must each contain three arrays")
     bits = PixelBitMask().badval() if bad_pixel_bits is None else int(bad_pixel_bits)
@@ -224,7 +355,94 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
                waveid=None, littrowid=None, persistid=None, clobber=False,
                onedclobber=False, bbtemp=None, plate=None, plugid=None,
                holtz=False, temp=None, unlock=False, verbose=False):
-    """Reduce lamp exposure(s) and build three relative-flux calibrations."""
+    """Build a relative flux calibration (apFlux) from a dome or lamp flat.
+
+    Python version of IDL ``mkflux.pro``/``apmkfluxcal.pro``.
+    ``makecal("flux", fluxid)`` and ``makecal --flux <fluxid>`` call it
+    with the calibrations valid at the exposure's MJD.  The daily
+    reduction divides science spectra by the result to correct for fiber
+    throughput and fiber-to-fiber response differences.
+
+    1. Deletes any existing ap1D of the exposure and reprocesses it to
+       ap1D (``process``: no cosmic-ray detection, Fowler sampling with 1
+       read, no wavelengths).
+    2. Makes the reference lamp spectrum (:func:`make_reference_spectra`).
+       For a BLACKBODY exposure this is a Planck function, using the
+       wavelengths of ``waveid``.
+    3. Makes the relative flux of every fiber and pixel and the fiber
+       throughputs (:func:`make_flux_calibrations`) and writes them.
+    4. If ``temp`` is given, also builds the response calibration
+       (:func:`build_response`), even if the flux calibration already
+       existed.
+
+    Parameters
+    ----------
+    ims : int or sequence of int
+        Exposure number(s) of the flat.  The first is the flux ID and the
+        only one used for the calibration.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"``.  Default ``"apo25m"``.
+    cmjd : int, optional, keyword-only
+        MJD used for processing.  Default: from the exposure number.
+    darkid, flatid, littrowid, persistid : int, optional, keyword-only
+        Calibrations used for processing.
+    psfid : int, optional, keyword-only
+        PSF used for extraction.
+    modelpsf : int or str, optional, keyword-only
+        Model PSF used for extraction instead of ``psfid``.
+    waveid : int, optional, keyword-only
+        Wavelength calibration.  Only used for BLACKBODY exposures and for
+        the response.
+    clobber : bool, optional, keyword-only
+        Rebuild, and reprocess to ap2D, even if they exist.  Default
+        False.
+    onedclobber : bool, optional, keyword-only
+        Remake the ap1D even if it exists.  Default False.
+    bbtemp : float, optional, keyword-only
+        Blackbody temperature in K for BLACKBODY exposures.
+    plate, plugid : optional, keyword-only
+        Ignored.
+    holtz : bool, optional, keyword-only
+        The old "holtz" algorithm.  Not supported; must be False.
+    temp : float, optional, keyword-only
+        If given, also build the response calibration for a blackbody at
+        this temperature (K).
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``ims`` is empty, or a BLACKBODY exposure has no ``waveid``.
+    NotImplementedError
+        If ``holtz`` is True.
+    RuntimeError
+        If the product does not resolve to three chip files.
+
+    Notes
+    -----
+    Writes ``<p>Flux-<chip>-<fluxid>.fits`` for each chip in
+    ``cal/<instrument>/flux/``.  Primary HDU: the exposure's header plus
+    OBSTYPE = FLUXCORR, APRED and LAMPTYPE.  Extensions: ``RELATIVE
+    FLUX`` (float32, numpy shape (300, 2048)), ``THROUGHPUT`` (300
+    values), ``REFERENCE SPECTRUM`` (the smooth reference) and ``MEDIAN
+    REFERENCE SPECTRUM`` (the measured median), each 2048 values.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.fluxcal import build_flux
+    >>> build_flux(61000005, darkid=15640003, flatid=2410013,   # doctest: +SKIP
+    ...            modelpsf=39870034, littrowid=13400052)
+    """
     del plate, plugid
     if holtz:
         raise NotImplementedError("the obsolete holtz algorithm is not supported")
@@ -293,7 +511,67 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
 def build_response(number, *, waveid, temp, load=None, apred="daily",
                    telescope="apo25m", clobber=False, unlock=False,
                    verbose=False):
-    """Build chip-level blackbody response vectors from Flux products."""
+    """Build an absolute response calibration (apResponse) from a blackbody flux.
+
+    Python version of the response part of IDL ``mkflux.pro``.
+    ``makecal("response", number)`` and ``makecal --response <number>``
+    call it with the ``temp`` of the response row in the master
+    calibration file and the wave calibration valid at that MJD.
+
+    For each chip, response = B(lambda, temp) x norm / reference, where B
+    is the Planck function, ``reference`` is the REFERENCE SPECTRUM of the
+    apFlux file of ``number`` (the measured lamp spectrum), and ``norm``
+    makes the response equal to 1 at the middle pixel of chip b.
+    Multiplying a flux-calibrated spectrum by it corrects the overall
+    instrument response.
+
+    Parameters
+    ----------
+    number : int
+        Flux calibration ID of a blackbody (quartz lamp) exposure.  Also
+        the response ID.  Its apFlux files must exist.
+    waveid : int, keyword-only
+        Wavelength calibration; its apWave files must exist.  Required.
+    temp : float, keyword-only
+        Lamp blackbody temperature in K.  Required.
+    load : ApLoad, optional, keyword-only
+        Loader to use; then ``apred`` and ``telescope`` are ignored.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"``.  Default ``"apo25m"``.
+    clobber : bool, optional, keyword-only
+        Rebuild even if it exists.  Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``waveid`` or ``temp`` is missing, the arrays do not match, the
+        middle reference value is 0 or nonfinite, or the response has
+        nonfinite values.
+    FileNotFoundError
+        If the apFlux or apWave files are missing.
+
+    Notes
+    -----
+    Writes ``<p>Response-<chip>-<number>.fits`` for each chip in
+    ``cal/<instrument>/flux/``: 2048 float32 values in the primary HDU,
+    with APRED, BBTEMP and WAVEID in the header.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.fluxcal import build_response
+    >>> build_response(61000005, waveid=60990000, temp=3400.0)   # doctest: +SKIP
+    """
     if waveid is None or temp is None:
         raise ValueError("response calibration requires waveid and temp")
     if load is None:

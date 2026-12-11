@@ -1,9 +1,21 @@
-"""Global native LSF calibration products and legacy per-chip projections.
+"""The native LSF calibration: one Gauss-Hermite LSF model per fiber for all three chips.
 
-Each physical fiber has its own shared native-pixel polynomial, fitted to all
-three detectors. Standard per-chip pixel vectors are exact algebraic exports.
-The earlier wavelength-based model remains available as an explicit comparison
-mode, with its compatibility projection errors recorded.
+This is what :func:`apogee_drp.apred.cal.lsf.build_lsf` makes by default.
+For each fiber, the LSF (a Gauss-Hermite profile plus Gaussian wings, see
+:class:`~apogee_drp.utils.pixel_lsf.NativePixelLSF`) has parameters that
+are polynomials in detector pixel, fit jointly to emission lines on
+chips a, b and c (:class:`NativeLSFCalibration.fit`).  Fibers that cannot be
+fit are estimated from their neighbors and flagged.
+
+Products (:meth:`NativeLSFCalibration.write`): the standard apLSF-a/b/c
+files (LSFPARS, shape (nparam, 300), and the evaluated profiles), whose
+per-chip parameter vectors are exact exports of the model, plus a
+GLOBAL_LSF table with the exact model of every fiber.  The apVisit files
+carry their fiber's GLOBAL_LSF row (:func:`visit_global_lsf_hdu`).
+
+An older model in log wavelength (``coordinate="log_wavelength"``) is kept
+for comparison; its per-chip exports are approximations, and their
+errors are recorded.
 """
 
 from dataclasses import dataclass, field
@@ -33,11 +45,23 @@ from .pixel_lsf import NativePixelLSF, fit_native_pixel
 
 
 class NativeLSFUnavailable(ValueError):
-    """The calibration explicitly has no valid solution for this fiber."""
+    """Raised by :meth:`NativeLSFCalibration.model` for a fiber with no LSF."""
 
 
 def default_line_catalog():
-    """Locate the DRP airglow catalog; an explicit catalog can always be supplied."""
+    """Find the airglow line list used to fit the LSF.
+
+    Returns
+    -------
+    path : Path
+        ``data/skylines/airglow.txt`` under ``$APOGEE_DRP_DIR`` if set,
+        else under this package's checkout.
+
+    Raises
+    ------
+    FileNotFoundError
+        If neither exists.
+    """
     roots = [Path(__file__).resolve().parents[3]]
     if os.environ.get("APOGEE_DRP_DIR"):
         roots.insert(0, Path(os.environ["APOGEE_DRP_DIR"]))
@@ -91,12 +115,37 @@ def _native_profiles(model, wavelength, centers, offsets):
 
 
 def project_native_parameters(model, wavelength, degree=3, halfwidth=16):
-    """Project the shared solution into a classic native-pixel GH vector.
+    """Convert a log-wavelength LSF model to a per-chip pixel parameter vector.
 
-    Uses the local wavelength derivative to transform widths and reverses odd
-    Hermite terms on decreasing wavelength axes. This is an approximation to
-    the nonlinear coordinate transform, not another fit to calibration data.
-    Returns packed parameters and an independent dense profile error check.
+    Only for the older ``coordinate="log_wavelength"`` models.  Widths are
+    converted with the local wavelength per pixel, and odd Hermite terms
+    change sign where wavelength decreases with pixel.  This is an
+    approximation, not a new fit; its accuracy is measured by comparing
+    dense profiles.
+
+    Parameters
+    ----------
+    model : NativePolynomialLSF
+        The fiber's model.
+    wavelength : array-like, shape (npix,)
+        Wavelengths of the chip's pixels for this fiber, all positive.
+    degree : int, optional
+        Polynomial degree in pixel of the output.  Default 3.
+    halfwidth : int, optional
+        Half width in pixels of the profiles compared.  Default 16.
+
+    Returns
+    -------
+    packed : ndarray
+        Parameter vector in the apLSF layout
+        (:func:`~apogee_drp.utils.lsf_parameters.pack_parameters`).
+    max_error : float
+        Largest relative profile error of the projection.
+
+    Raises
+    ------
+    ValueError
+        If the wavelengths are invalid.
     """
     wave = np.asarray(wavelength, float)
     if wave.ndim != 1 or not np.isfinite(wave).all() or np.any(wave <= 0):
@@ -146,10 +195,32 @@ def project_native_parameters(model, wavelength, degree=3, halfwidth=16):
 
 @dataclass
 class NativeLSFCalibration:
-    """A set of per-fiber global native solutions and explicit failure records.
+    """The native LSF calibration of all fibers of one LSF exposure.
 
-    Fiber IDs are physical APOGEE IDs 1..300; array row is always 300-fiber.
-    Filled solutions retain their donor fibers, method and original failure.
+    Make one with :meth:`fit`, or read one with :meth:`read`; get a fiber's
+    model with :meth:`model`; write the apLSF products with :meth:`write`.
+    Fiber IDs are 1-300; the array row of a fiber is 300 - fiber ID.
+
+    Attributes
+    ----------
+    models : dict of int to NativePixelLSF
+        Model of each fiber that has one, measured or estimated.
+        Estimated ("filled") models have ``diagnostics["filled"]`` True
+        and record the donor fibers, method and the original failure.
+    status : dict of int to str
+        ``"OK"`` or the reason the fit failed, per fiber tried.
+    provenance : dict
+        Input files, degree, Hermite order, coordinate, per-fiber degree
+        overrides, fiber mapping.
+
+    Examples
+    --------
+    >>> cal = NativeLSFCalibration.fit(ap1d_files)            # doctest: +SKIP
+    >>> cal.filled_fibers                                    # doctest: +SKIP
+    [14, 151]
+    >>> lsf = cal.model(150)                                 # doctest: +SKIP
+    >>> cal.write(ap1d_files, lsf_files)                     # doctest: +SKIP
+    >>> cal = NativeLSFCalibration.read("apLSF-a-61377005.fits")  # doctest: +SKIP
     """
 
     models: dict
@@ -178,16 +249,77 @@ class NativeLSFCalibration:
         check_filled_peaks=True,
         sigma_options=None,
     ):
-        """Fit three wavelength-calibrated ap1D files, independently per fiber.
+        """Fit the LSF of each fiber from the ap1D files of an LSF exposure.
 
-        By default fits all 300 fibers and records failures. Use on_error='raise'
-        for an all-or-nothing fit. The DRP airglow catalog avoids any dependency
-        on an old IDL fit or .sav file. saved_fit is an optional comparison input.
-        Failed native-pixel fits are filled from measured neighboring fibers
-        by default, with explicit provenance. fill_missing=False keeps them
-        unavailable. Unrequested fibers remain NaN. The retained wavelength
-        mode defaults to leaving failed fibers unavailable. on_error='raise'
-        aborts before filling. degree_overrides selects per-fiber degrees.
+        For each fiber:
+
+        1. Find the lines of the line catalog with S/N >= ``min_snr`` on the
+           three chips and cut windows of +-``halfwidth`` pixels around them
+           (:func:`~apogee_drp.utils.calibration_lsf.load_calibration_windows`).
+        2. Fit the Gauss-Hermite model, with each parameter a polynomial in
+           pixel shared by the three chips
+           (:func:`~apogee_drp.utils.pixel_lsf.fit_native_pixel`), and check
+           it on held-out lines.
+        3. On failure, record the reason in ``status`` (or raise with
+           ``on_error="raise"``).
+
+        Then, for pixel models (unless ``fill_missing=False``), failed
+        fibers are estimated from measured neighbors (:meth:`fill_missing`)
+        and, with ``check_filled_peaks``, the estimate's sigma is refined
+        against the fiber's own lines.
+
+        Parameters
+        ----------
+        files : sequence of str
+            The three ap1D files (chips a, b, c), wavelength calibrated.
+        saved_fit : str or array, optional, keyword-only
+            IDL line-fit structure (.sav file or its ``linestr``), for
+            comparison; replaces the line catalog.
+        line_catalog : str, Path or Table, optional, keyword-only
+            Lines to use.  Default :func:`default_line_catalog`.
+        fibers : sequence of int, optional, keyword-only
+            Fiber IDs to fit (1-300).  Default all.
+        degree : int, optional, keyword-only
+            Polynomial degree in pixel of each parameter.  Default 3.
+        horder : int, optional, keyword-only
+            Highest Hermite order.  Default 5.
+        min_snr : float, optional, keyword-only
+            Minimum line S/N.  Default 15.
+        halfwidth : int, optional, keyword-only
+            Half width of the line windows in pixels.  Default 16.
+        on_error : {"record", "raise"}, optional, keyword-only
+            What to do when a fiber fails.  Default ``"record"``.
+        logger : logging.Logger, optional, keyword-only
+            Logs each fiber's status.
+        coordinate : {"pixel", "log_wavelength"}, optional, keyword-only
+            Model coordinate.  Default ``"pixel"``.
+        degree_overrides : dict of int to int, optional, keyword-only
+            Polynomial degree for particular fibers.
+        fill_missing : bool, optional, keyword-only
+            Estimate failed fibers.  Default: True for pixel models.
+        fill_method : str, optional, keyword-only
+            Estimation method, see :meth:`fill_missing`.  Default
+            ``"local_linear"``.
+        fill_neighbors : int, optional, keyword-only
+            Neighbors used for filling.  Default 5.
+        check_filled_peaks : bool, optional, keyword-only
+            Refine filled fibers' sigma against their own lines.  Default
+            True.
+        sigma_options : dict, optional, keyword-only
+            Options for that refinement
+            (:func:`~apogee_drp.utils.sigma_refinement.refine_sigma`).
+
+        Returns
+        -------
+        calibration : NativeLSFCalibration
+
+        Raises
+        ------
+        ValueError
+            If not 3 files, or an invalid argument.
+        RuntimeError
+            If no fiber could be fit, or a fiber failed with
+            ``on_error="raise"``.
         """
         if coordinate not in ("pixel", "log_wavelength"):
             raise ValueError("coordinate must be pixel or log_wavelength")
@@ -312,6 +444,42 @@ class NativeLSFCalibration:
         called. fit() passes only the failed requested fibers, so a subset fit
         does not silently create unrequested fibers. Failed fallback attempts
         raise instead of assigning an invalid profile.
+
+        Parameters
+        ----------
+        targets : sequence of int, optional
+            Fiber IDs to fill (those that already have a model are
+            skipped).  Default all 300.
+        method : {"local_linear", "linear", "nearest", "polynomial"}, optional, keyword-only
+            See above.  Default ``"local_linear"``.
+        neighbors : int, optional, keyword-only
+            Measured fibers used for ``local_linear`` and ``polynomial``.
+            Default 5.
+        degree : int, optional, keyword-only
+            Degree in fiber number for ``polynomial``.  Default 1.
+        files : sequence of str, optional, keyword-only
+            The three ap1D files: use the fiber's own chip positions and,
+            with ``check_peaks``, its lines.
+        check_peaks : bool, optional, keyword-only
+            Run :meth:`check_filled_peaks` afterwards (needs ``files``).
+            Default True.
+        sigma_options : dict, optional, keyword-only
+            Passed to :meth:`check_filled_peaks` and
+            :func:`~apogee_drp.utils.sigma_refinement.refine_sigma`.
+
+        Returns
+        -------
+        self : NativeLSFCalibration
+            Changed in place.
+
+        Raises
+        ------
+        ValueError
+            For invalid arguments or no measured fibers.
+        TypeError
+            If the models are not pixel models.
+        NativeLSFUnavailable
+            If a fiber cannot be estimated.
         """
         from .fiber_lsf import interpolate_fiber_model
 
@@ -428,6 +596,34 @@ class NativeLSFCalibration:
         check_peaks=False in fill_missing(), to retain a purely neighbor-based
         calibration. The calibration remains marked filled even after sigma is
         constrained by data, because its other LSF fields are still estimated.
+
+        Parameters
+        ----------
+        files : sequence of str
+            The three ap1D files.
+        targets : sequence of int, optional
+            Fiber IDs to check.  Default all filled fibers.
+        line_catalog : str, Path or Table, optional, keyword-only
+            Line list.  Default :func:`default_line_catalog`.
+        saved_fit : str or array, optional, keyword-only
+            IDL line-fit structure instead of the line list.
+        min_snr : float, optional, keyword-only
+            Minimum line S/N.  Default 15.
+        halfwidth : int, optional, keyword-only
+            Half width of the line windows.  Default 16.
+        force : bool, optional, keyword-only
+            Check again fibers already checked.  Default False.
+        diagnostic_directory : str or Path, optional, keyword-only
+            Write per-fiber diagnostic PDFs here.
+        **refinement_options
+            Passed to
+            :func:`~apogee_drp.utils.sigma_refinement.refine_sigma`.
+
+        Returns
+        -------
+        self : NativeLSFCalibration
+            Changed in place; results are in each model's
+            ``diagnostics``.
         """
         from copy import deepcopy
         from .calibration_lsf import BAD_BITS
@@ -486,6 +682,17 @@ class NativeLSFCalibration:
         fields versus fiber and detector position. Can be called after reading
         a saved native-pixel calibration; requires matplotlib, no raw data.
         Returns the output path and does not modify calibration models.
+
+        Parameters
+        ----------
+        output : str or Path
+            PDF file to write.
+
+        Returns
+        -------
+        output : Path
+            The PDF written (see
+            :func:`~apogee_drp.utils.lsf_diagnostics.plot_calibration`).
         """
         from .lsf_diagnostics import plot_calibration
         return plot_calibration(self, output)
@@ -499,6 +706,28 @@ class NativeLSFCalibration:
         every usable peak. Rejected candidate widths are identified separately.
         No-data fibers receive an explicit status page. Calibration models are
         not modified. Requires matplotlib only when called.
+
+        Parameters
+        ----------
+        files : sequence of str
+            The three ap1D files.
+        output_directory : str or Path
+            Directory for the PDFs.
+        targets : sequence of int, optional
+            Fiber IDs.  Default all filled fibers.
+        line_catalog : str, Path or Table, optional, keyword-only
+            Line list.  Default :func:`default_line_catalog`.
+        saved_fit : str or array, optional, keyword-only
+            IDL line-fit structure instead of the line list.
+        min_snr : float, optional, keyword-only
+            Minimum line S/N.  Default 15.
+        halfwidth : int, optional, keyword-only
+            Half width of the line windows.  Default 16.
+
+        Returns
+        -------
+        outputs : list of Path
+            The PDFs written.
         """
         from .pixel_lsf import pixel_line_windows
         from .lsf_diagnostics import plot_sigma_check
@@ -523,7 +752,23 @@ class NativeLSFCalibration:
         return outputs
 
     def model(self, fiber):
-        """Return an available measured or explicitly flagged estimated fiber model."""
+        """Return the LSF model of one fiber.
+
+        Parameters
+        ----------
+        fiber : int
+            Fiber ID, 1-300.
+
+        Returns
+        -------
+        model : NativePixelLSF or NativePolynomialLSF
+            Measured, or estimated (``model.diagnostics["filled"]`` True).
+
+        Raises
+        ------
+        NativeLSFUnavailable
+            If the fiber has no model.
+        """
         fiber = int(fiber)
         if fiber not in self.models:
             raise NativeLSFUnavailable(
@@ -532,7 +777,28 @@ class NativeLSFCalibration:
         return self.models[fiber]
 
     def global_hdu(self, fibers=None):
-        """Serialize the exact model, with a coordinate convention in the header."""
+        """Make the GLOBAL_LSF table HDU with the exact models.
+
+        Parameters
+        ----------
+        fibers : sequence of int, optional
+            Fiber IDs to include.  Default all fibers with a model.
+
+        Returns
+        -------
+        hdu : astropy.io.fits.BinTableHDU
+            One row per fiber: FIBER, HORDER, NFIELD, NCOEF, ORIGIN and
+            SCALE (pixel normalization of the polynomials), COEFFICIENTS,
+            DIAGNOSTICS (JSON, including fill provenance) and, for pixel
+            models, CHIP_OFFSETS and NPIX.  Header: LSFVER (2 pixel, 1
+            log-wavelength), LSFFILL and SIGREFIN (any fiber filled or
+            sigma-refined) and the coordinate convention.
+
+        Raises
+        ------
+        ValueError
+            If the calibration has no models.
+        """
         selected = sorted(self.models) if fibers is None else list(fibers)
         if not selected:
             if not self.models:
@@ -601,7 +867,17 @@ class NativeLSFCalibration:
 
     @classmethod
     def from_hdul(cls, hdul):
-        """Read exact global models from a calibration or apVisit HDUList."""
+        """Read the calibration from the GLOBAL_LSF extension of open FITS HDUs.
+
+        Parameters
+        ----------
+        hdul : astropy.io.fits.HDUList
+            An apLSF, combined LSF or apVisit file.
+
+        Returns
+        -------
+        calibration : NativeLSFCalibration
+        """
         h = hdul["GLOBAL_LSF"]
         pixel = (
             h.header.get("LSFVER") == 2
@@ -669,7 +945,19 @@ class NativeLSFCalibration:
 
     @classmethod
     def read(cls, filename):
-        """Read a calibration from a FITS file (checksums verified)."""
+        """Read a calibration from a FITS file with a GLOBAL_LSF extension.
+
+        Parameters
+        ----------
+        filename : str or Path
+            An apLSF file written by :meth:`write` (any chip), the combined
+            ``global_output`` file, or an apVisit file.  Checksums are
+            verified.
+
+        Returns
+        -------
+        calibration : NativeLSFCalibration
+        """
         with fits.open(filename, checksum=True) as hdul:
             return cls.from_hdul(hdul)
 
@@ -684,16 +972,43 @@ class NativeLSFCalibration:
         projection_degree=3,
         max_projection_error=0.01,
     ):
-        """Write standard apLSF-[abc] files, full profile cubes and exact models.
+        """Write the apLSF-a/b/c files (and optionally one combined file).
 
-        Primary arrays are [nparameters,300], first-extension profile cubes are
-        [2*halfwidth+1,300,npixel], as in classic apLSF files. Cubes are evaluated
-        from the exact global model. Native pixels have binsize=1; the visit
-        combiner performs its existing dither-coordinate conversion. Projection
-        errors apply only to the retained wavelength model. Native pixel
-        models export exactly, so their projection error is zero.
-        A combined global_output file is optional. Existing files are preserved
-        unless overwrite=True. Products are staged before publication.
+        Each chip file has, as classic apLSF files: the primary image
+        LSFPARS, (nparam, 300), the parameter vector of each fiber row in
+        the per-chip layout (binsize 1, native pixels; the visit
+        combination converts it to half pixels); extension 1, the profiles
+        evaluated at every pixel, (2*halfwidth+1, 300, npix); and the
+        GLOBAL_LSF table with the exact model of every fiber.  Headers have
+        LSFMETHD = 3.  For pixel models the per-chip vectors are exact; for
+        log-wavelength models they are projections
+        (:func:`project_native_parameters`) and fail if worse than
+        ``max_projection_error``.  Files are written to temporary names
+        and moved into place at the end.
+
+        Parameters
+        ----------
+        files : sequence of str
+            The three ap1D files the calibration was fit to (wavelengths).
+        outputs : sequence of str
+            The three apLSF files to write.
+        global_output : str, optional, keyword-only
+            Also write a file with just the GLOBAL_LSF table.
+        overwrite : bool, optional, keyword-only
+            Replace existing files.  Default False (raise if any exists).
+        halfwidth : int, optional, keyword-only
+            Half width of the evaluated profiles.  Default 16.
+        projection_degree : int, optional, keyword-only
+            Degree of the projected vectors (log-wavelength models).
+            Default 3.
+        max_projection_error : float, optional, keyword-only
+            Largest allowed relative projection error.  Default 0.01.
+
+        Notes
+        -----
+        The headers do not set LSFMETH, so
+        :func:`apogee_drp.apred.cal.telluric.build_telluric` currently
+        treats these files as non-Gauss-Hermite.
         """
         if len(files) != 3 or len(outputs) != 3 or halfwidth < 8:
             raise ValueError("Supply three input/output paths and halfwidth>=8")
@@ -839,10 +1154,27 @@ class NativeLSFCalibration:
 
 
 def visit_global_lsf_hdu(chip_files, fiber):
-    """Carry the exact per-fiber global model into a new apVisit product.
+    """Make the GLOBAL_LSF HDU of one fiber for its apVisit file.
 
-    Classic calibration files without GLOBAL_LSF remain supported. All chips
-    must agree on the exact shared solution; mixed calibrations are rejected.
+    Parameters
+    ----------
+    chip_files : sequence of str
+        The visit's apLSF files, chips a, b, c.
+    fiber : int
+        Fiber ID.
+
+    Returns
+    -------
+    hdu : astropy.io.fits.BinTableHDU or None
+        One-row GLOBAL_LSF table of the fiber; an empty table with
+        LSFSTAT = "NO_LSF" if the calibration has no model for it; None
+        for classic apLSF files without GLOBAL_LSF.
+
+    Raises
+    ------
+    ValueError
+        If not all three files are given, classic and global files are
+        mixed, or the chips disagree on the fiber's model.
     """
     return _visit_global_lsf_hdu(chip_files, fiber)
 

@@ -24,7 +24,26 @@ __all__ = ["ProcessRecord", "process"]
 
 @dataclass(frozen=True)
 class ProcessRecord:
-    """Result of one exposure/chip or one exposure extraction operation."""
+    """One step done by :func:`process`.
+
+    Attributes
+    ----------
+    exposure : int
+        Exposure number.
+    stage : str
+        ``"3d"`` (raw ramp to ap2D, one chip) or ``"2d"`` (ap2D to ap1D,
+        all chips).
+    chip : str or None
+        Chip for the 3d stage, None for 2d.
+    status : str
+        ``"processed"`` or ``"skipped"`` (output existed).
+    input_file : str
+        Raw file (3d) or ap2D base name (2d).
+    output_file : str or None
+        ap2D file (3d), None (2d).
+    elapsed : float
+        Seconds taken.
+    """
 
     exposure: int
     stage: str
@@ -110,12 +129,98 @@ def process(
     process_2d: Callable[..., Any] | None = None,
     **process_options: Any,
 ) -> list[ProcessRecord]:
-    """Reduce calibration exposures from raw ramps through ap1D spectra.
+    """Reduce exposures from raw ramps to ap2D images and ap1D spectra.
 
-    ``doproc`` performs both stages, while ``doap3dproc`` and
-    ``doap2dproc`` select them independently.  Legacy calibration argument
-    names are accepted because several translated calibration builders still
-    use the original IDL call spelling.
+    Python version of IDL ``process.pro``, used by the calibration builders
+    (e.g. :func:`~apogee_drp.apred.cal.flat.build_flat`) to reduce their
+    input exposures.  Nothing is done unless ``doproc``, ``doap3dproc``
+    or ``doap2dproc`` is set.
+
+    - 3d stage (``doproc`` or ``doap3dproc``): for each exposure and chip,
+      :func:`apogee_drp.apred.ap3d.process_file` turns the raw ramp
+      (apR) into an ap2D image, with the detector, BPM (keyed by the dark
+      ID), dark, flat, Littrow (chip b only) and persistence
+      calibrations given.  Skipped if the ap2D exists and not ``clobber``.
+    - 2d stage (``doproc`` or ``doap2dproc``): :func:`apogee_drp.apred.ap2d.
+      ap2dproc` extracts the three ap2D images to ap1D spectra with the
+      PSF (``psfid``; default: the night's nearest PSF, else the model
+      PSF's own) and, if given, the model PSF (extraction type 5 instead
+      of 4), flux and wave calibrations.
+
+    Each calibration can be given by its ID (``darkid`` etc.) or by the
+    IDL keyword name (``dark`` etc.); giving both with different values
+    is an error.
+
+    Parameters
+    ----------
+    nums : int or sequence of int
+        Exposure numbers.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        Telescope.  Default ``"apo25m"``.
+    load : ApLoad, optional, keyword-only
+        Loader; default ``ApLoad(apred, telescope)``.
+    cmjd : int or str, optional, keyword-only
+        MJD directory of the raw data.  Default: from the exposure number.
+    clobber : bool, optional, keyword-only
+        Redo existing ap2D (and ap1D) files.  Default False.
+    onedclobber : bool, optional, keyword-only
+        Redo existing ap1D files.  Default False (True if ``clobber``).
+    detid, darkid, flatid, psfid, fluxid, waveid, littrowid, persistid : int, optional, keyword-only
+        Calibration IDs.  None: not used.
+    traceid : int, optional, keyword-only
+        Same as ``psfid``.
+    modelpsf : int or str, optional, keyword-only
+        Model PSF name, e.g. ``"apPSFModel-..-<psfid>"`` ending in the dense
+        PSF ID.
+    detector, dark, flat, trace, psf, flux, wave, littrow, persist : int, optional, keyword-only
+        IDL names of the IDs above.
+    nocr : bool, optional, keyword-only
+        Do not detect or fix cosmic rays.  Default False.
+    jchip : int or str, optional, keyword-only
+        Only this chip (0-2 or a-c) in the 3d stage.
+    nfs : int, optional, keyword-only
+        Number of Fowler samples; 0 (default) fits up the ramp.
+    doproc : bool, optional, keyword-only
+        Do both stages.
+    doap3dproc, doap2dproc : bool, optional, keyword-only
+        Do the 3d or the 2d stage.
+    outdir : str or Path, optional, keyword-only
+        Write the ap2D files here instead of the standard directory.
+    maxread : int or sequence of 3 int, optional, keyword-only
+        Use only reads up to this number (per chip).
+    skywave : bool, optional, keyword-only
+        Refine wavelengths with sky lines in the extraction.
+    unlock : bool, optional, keyword-only
+        Remove existing lock files.  Default False.
+    verbose : bool, optional, keyword-only
+        Print more.  Default False.
+    process_3d, process_2d : callable, optional, keyword-only
+        Replacements for the two stage functions (tests).
+    **process_options
+        Passed to the 3d stage function.
+
+    Returns
+    -------
+    records : list of ProcessRecord
+        One per chip for the 3d stage and one per exposure for the 2d
+        stage.
+
+    Raises
+    ------
+    ValueError
+        If an ID is given twice with different values, ``jchip`` or
+        ``maxread`` is invalid, or no PSF is available for extraction.
+    FileNotFoundError
+        If ap2D files are missing for extraction.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.process import process
+    >>> recs = process([61377012], apred="daily", telescope="apo25m",   # doctest: +SKIP
+    ...                darkid=61370003, flatid=61370004, psfid=61377005,
+    ...                doproc=True)                      # doctest: +SKIP
     """
 
     numbers = [int(value) for value in np.atleast_1d(nums)]

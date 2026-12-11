@@ -1,4 +1,11 @@
-"""Small numerical helpers shared by calibration builders."""
+"""Helpers shared by the calibration builders: locking and small numerics.
+
+The ``*_lock`` context managers implement the build protocol used by every
+``build_*`` function: skip if the product exists, otherwise take a lock
+file (``<file>.lock``), delete partial leftovers, build, and always clear
+the lock.  A lock older than 3 hours with no change to its file is treated
+as stale and removed (see :func:`apogee_drp.utils.lock.lock`).
+"""
 
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,7 +35,29 @@ __all__ = [
 
 
 def average_calibration_frames(frames):
-    """Average compatible calibration frames without modifying the inputs."""
+    """Average several frames pixel by pixel, ignoring masked pixels.
+
+    Parameters
+    ----------
+    frames : sequence of dict
+        Frames with ``"flux"``, ``"err"``, ``"mask"`` arrays of the same
+        shape and a ``"header"``.  Pixels with nonzero mask or nonfinite
+        flux are left out of the mean.  The inputs are not changed.
+
+    Returns
+    -------
+    combined : dict
+        ``"flux"``: mean of the good values (NaN where none).
+        ``"err"``: sqrt of the mean of err**2 over all frames (the
+        historical convention; not divided by the number of frames).
+        ``"mask"``: uint16, 1 where no frame was good.  ``"header"``:
+        copy of the first header.
+
+    Raises
+    ------
+    ValueError
+        If ``frames`` is empty or the shapes differ.
+    """
     frames = list(frames)
     if not frames:
         raise ValueError("frames must contain at least one frame")
@@ -64,7 +93,28 @@ def average_calibration_frames(frames):
 
 @contextmanager
 def calibration_lock(filename, *, waittime=10, unlock=False):
-    """Acquire a calibration lock and always clear it afterward."""
+    """Context manager: hold the lock file of ``filename`` while building.
+
+    Waits until ``<filename>.lock`` does not exist (checking every
+    ``waittime`` seconds; a lock untouched for 3 hours is removed as
+    stale), creates it, runs the ``with`` block, and removes it on exit,
+    even after an error.
+
+    Parameters
+    ----------
+    filename : str or Path
+        The file being built.  The lock file is ``<filename>.lock``.
+    waittime : float, optional, keyword-only
+        Seconds between checks while waiting.  Default 10.
+    unlock : bool, optional, keyword-only
+        Remove an existing lock file instead of waiting for it.  Default
+        False.
+
+    Examples
+    --------
+    >>> with calibration_lock("/path/apWave-a-61377.fits"):   # doctest: +SKIP
+    ...     pass   # build the file here
+    """
     filename = str(filename)
 
     lock.lock(
@@ -82,7 +132,38 @@ def calibration_lock(filename, *, waittime=10, unlock=False):
 @contextmanager
 def file_build_lock(filename, *, clobber=False, unlock=False,
                     waittime=10, verbose=False):
-    """Safely prepare one non-product file for construction."""
+    """Context manager for building one file that is not a registered product.
+
+    Yields False if the file already exists and is not empty (and not
+    ``clobber``): the caller should not build it.  Otherwise it takes the
+    file's lock (see :func:`calibration_lock`), checks again in case
+    another process made the file while waiting, deletes any incomplete
+    or old file, and yields True: the caller should build it.
+
+    Parameters
+    ----------
+    filename : str or Path
+        The file to build.
+    clobber : bool, optional, keyword-only
+        Rebuild even if the file exists.  Default False.
+    unlock : bool, optional, keyword-only
+        Remove an existing lock file instead of waiting.  Default False.
+    waittime : float, optional, keyword-only
+        Seconds between lock checks.  Default 10.
+    verbose : bool, optional, keyword-only
+        Print a message if the file already exists.  Default False.
+
+    Yields
+    ------
+    build : bool
+        Whether the caller should build the file.
+
+    Examples
+    --------
+    >>> with file_build_lock(filename, clobber=False) as build:   # doctest: +SKIP
+    ...     if build:
+    ...         write_the_file(filename)
+    """
     path = Path(filename)
 
     def complete():
@@ -122,14 +203,51 @@ def file_build_lock(filename, *, clobber=False, unlock=False,
 @contextmanager
 def product_build_lock(load, product, name, *, clobber=False,
                        unlock=False, waittime=10, verbose=False):
-    """Safely prepare a logical calibration product for construction.
+    """Context manager for building one calibration product (all its files).
+
+    This is how every ``build_*`` function starts.  A product is the set
+    of files registered for it in :mod:`apogee_drp.datamodel.products`
+    (e.g. the three apDark chip files and the apDark .tab file).
+
+    1. If the whole product exists and not ``clobber``, yield
+       ``(False, files)`` without locking.
+    2. Otherwise take the lock on the first file (see
+       :func:`calibration_lock`).  If the product appeared while waiting,
+       yield ``(False, files)``.
+    3. Otherwise delete all of the product's files (old or partial) and
+       yield ``(True, files)``.  The lock is held until the ``with`` block
+       ends.
+
+    Parameters
+    ----------
+    load : ApLoad
+        Loader for the reduction version and telescope.
+    product : str
+        Product type, e.g. ``"dark"``, ``"psf"``, ``"dailywave"``.
+    name : int or str
+        Product name or ID.
+    clobber : bool, optional, keyword-only
+        Rebuild even if the product exists.  Default False.
+    unlock : bool, optional, keyword-only
+        Remove an existing lock file instead of waiting.  Default False.
+    waittime : float, optional, keyword-only
+        Seconds between lock checks.  Default 10.
+    verbose : bool, optional, keyword-only
+        Print a message if the product already exists.  Default False.
 
     Yields
     ------
     build : bool
         Whether the caller should build the product.
     filenames : list of str
-        Physical output files belonging to the product.
+        The files of the product, in registry order (e.g. chips a, b, c,
+        then any summary file).
+
+    Examples
+    --------
+    >>> with product_build_lock(load, "dark", 15640003) as (build, files):   # doctest: +SKIP
+    ...     if build:
+    ...         ...   # write files[0], files[1], ...
     """
     filenames = load.product_files(product, name)
 
@@ -162,7 +280,30 @@ def product_build_lock(load, product, name, *, clobber=False,
 
 
 def nan_uniform_filter(array, size):
-    """Boxcar-smooth an array while ignoring nonfinite pixels."""
+    """Boxcar-smooth an array, ignoring nonfinite values.
+
+    Each output value is the mean of the finite values in the box around
+    it (edges use the nearest value).  Where the box has no finite values
+    the result is NaN.
+
+    Parameters
+    ----------
+    array : array-like
+        Input array, any number of dimensions.
+    size : int or sequence of int
+        Box size, for all axes or per axis.
+
+    Returns
+    -------
+    smoothed : ndarray of float
+        Same shape as ``array``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> nan_uniform_filter(np.array([1.0, np.nan, 3.0]), 3)
+    array([1., 2., 3.])
+    """
     array = np.asarray(array, dtype=float)
     finite = np.isfinite(array)
 
@@ -183,7 +324,24 @@ def nan_uniform_filter(array, size):
 
 
 def safe_divide(numerator, denominator):
-    """Divide finite values, returning NaN for invalid divisions."""
+    """Divide two arrays, giving NaN where the division is not valid.
+
+    Parameters
+    ----------
+    numerator, denominator : array-like
+        Broadcast against each other.
+
+    Returns
+    -------
+    ratio : ndarray of float
+        numerator / denominator, NaN where either is nonfinite or the
+        denominator is 0.  No warnings are raised.
+
+    Examples
+    --------
+    >>> safe_divide([1.0, 2.0, 3.0], [2.0, 0.0, np.nan])
+    array([0.5, nan, nan])
+    """
     numerator, denominator = np.broadcast_arrays(
         np.asarray(numerator, dtype=float),
         np.asarray(denominator, dtype=float),
@@ -304,7 +462,28 @@ def interpolate_nonfinite(values, axis=0):
 
 
 def planck(wavelength, temperature):
-    """Return a Planck spectrum per unit wavelength, normalized arbitrarily."""
+    """Planck blackbody spectrum per unit wavelength, without constants.
+
+    Returns 1 / (lambda**5 * (exp(hc / (lambda k T)) - 1)), with lambda
+    in meters: proportional to B_lambda(T).  Only ratios are meaningful.
+
+    Parameters
+    ----------
+    wavelength : array-like
+        Wavelengths in Angstroms, all positive.
+    temperature : float
+        Temperature in K, positive.
+
+    Returns
+    -------
+    spectrum : ndarray of float
+        Same shape as ``wavelength``.
+
+    Raises
+    ------
+    ValueError
+        If any wavelength or the temperature is <= 0.
+    """
     wavelength = np.asarray(wavelength, float)
     if temperature <= 0 or np.any(wavelength <= 0):
         raise ValueError("wavelength and temperature must be positive")

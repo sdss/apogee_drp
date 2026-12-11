@@ -5,7 +5,23 @@ from pathlib import Path
 
 
 def darkhtml(darkdir, rows):
-    """Write ``html/darks.html`` from iterable dark-summary rows."""
+    """Write the dark calibration summary web page, ``html/darks.html``.
+
+    Parameters
+    ----------
+    darkdir : str or Path
+        Dark calibration directory; the page goes in its ``html/``
+        subdirectory and links to the plots in ``plots/``.
+    rows : iterable of dict or objects
+        One per chip, with ``num``, ``chip``, ``nreads``, ``nframes``,
+        ``medrate``, ``nsat``, ``nhot``, ``nhotneigh``, ``nbad`` and
+        ``nneg`` (the DARKLOG fields), as keys or attributes.
+
+    Returns
+    -------
+    outfile : Path
+        The page written.  It is overwritten, so it only lists ``rows``.
+    """
     columns = ("num", "chip", "nreads", "nframes", "medrate", "nsat",
                "nhot", "nhotneigh", "nbad", "nneg")
     parts = ["<html><body><table border='1'><tr>"]

@@ -1,7 +1,32 @@
-"""APOGEE visit-level reduction.
+"""APOGEE visit reduction (ap1dvisit): ap1D exposures to apCframe, apPlate and apVisit.
 
-The public API is deliberately small.  Numerical stages live in focused
-modules so they can be compared with their IDL counterparts independently.
+Python port of IDL ``ap1dvisit.pro`` and its helpers.  Entry point:
+:func:`ap1dvisit` with an :class:`ApLoadVisitBackend` (what ``apred``
+runs).  The steps live in separate modules so each can be compared with
+its IDL routine:
+
+==================  ==========================================  ======================
+Module              Does                                        IDL
+==================  ==========================================  ======================
+driver              Control flow, one plan                      ap1dvisit.pro
+apload_backend      File access via ApLoad, summary, database   (ap1dvisit.pro)
+backend             Numerical steps for a backend               -
+shift               Dither shift between exposures              apdithershift.pro
+dither              Pairing of dithered exposures               apditherpairs.pro
+combine             Interlacing and combination                 apdithercomb.pro
+flux                Approximate flux calibration                ap1dfluxing.pro
+io                  apCframe files                              apvisit_outcframe.pro
+output              apPlate and apVisit files                   apvisit_output.pro
+models              VisitFrame and ChipFrame                    -
+==================  ==========================================  ======================
+
+Sky subtraction and telluric correction are in :mod:`apogee_drp.apred.sky`.
+
+Examples
+--------
+>>> from apogee_drp.apred.visit import ap1dvisit, ApLoadVisitBackend
+>>> backend = ApLoadVisitBackend(apred="daily", telescope="apo25m")   # doctest: +SKIP
+>>> ap1dvisit("apPlan-12345-61377.yaml", backend)      # doctest: +SKIP
 """
 
 from .dither import DitherPair, dither_pairs, find_dither_pairs

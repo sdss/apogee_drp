@@ -1,4 +1,13 @@
-"""Airglow line-model components used by APSKYSUB ``SUBOPTION=2``."""
+"""Plate-wide airglow-line sky model (IDL ``apskysub`` with ``SUBOPTION=2``).
+
+Not used in production (which subtracts the nearest sky fibers, see
+:func:`~.subtract.sky_subtract`).  The OH and O2 airglow lines of a line
+list are fit in every sky fiber with the fiber's LSF
+(:func:`fit_sky_lines`); the line fluxes are modeled as a median
+spectrum times a smooth 2-D polynomial in focal-plane position for each
+species (:func:`build_airglow_model`); and a model sky is made for any
+fiber (:func:`synthesize_airglow`).
+"""
 
 from __future__ import annotations
 
@@ -17,8 +26,22 @@ from ...utils import idl
 
 @dataclass(frozen=True)
 class AirglowLine:
-    """One airglow line of the line list: id, wavelength, species (OH, O2 ...),
-    and doublet separation if any.
+    """One line of the airglow line list.
+
+    Attributes
+    ----------
+    id : int
+        Line ID.
+    wave : float
+        Wavelength in Angstroms (vacuum).
+    species : str
+        ``"OH"`` or ``"O2"``.
+    doublet : bool
+        The line is an unresolved doublet.
+    separation : float
+        Doublet separation in Angstroms.
+    emission : float
+        Tabulated strength.
     """
     id: int
     wave: float
@@ -30,8 +53,30 @@ class AirglowLine:
 
 @dataclass
 class MeasuredSkyLine:
-    """Flux of one airglow line measured in one sky fiber, with the
-    normalizations applied later.
+    """One airglow line measured in one sky fiber (:func:`fit_sky_lines`).
+
+    Attributes
+    ----------
+    skyfiber : int
+        Index of the sky fiber in the list of sky fibers.
+    fiber : int
+        Its detector row.
+    chip : int
+        Chip index (0-2).
+    model_id : int
+        ID of the line in the line list.
+    model_wave : float
+        Its listed wavelength.
+    species : str
+        ``"OH"`` or ``"O2"``.
+    flux, flux_error : float
+        Fitted line flux and error.
+    fitted_wave : float
+        Fitted wavelength.
+    status : int
+        > 0 if the fit succeeded.
+    fiber_species_norm : float
+        Normalization of this fiber and species from the model.
     """
     skyfiber: int
     fiber: int
@@ -48,8 +93,25 @@ class MeasuredSkyLine:
 
 @dataclass
 class AirglowModel:
-    """Plate-wide airglow model: per-line median fluxes and scatter, and per-
-    species 2-D spatial fits over the plate.
+    """Plate-wide airglow model (:func:`build_airglow_model`).
+
+    The flux of line l in a fiber at (zeta, eta) is
+    ``median_flux[l] * evaluate_poly2d(zeta, eta, species_coefficients[s])``.
+
+    Attributes
+    ----------
+    lines : list of AirglowLine
+        Lines in the model (measured in enough sky fibers).
+    median_flux, line_scatter : dict of int to float
+        Median flux and scatter of each line over the sky fibers.
+    line_count : dict of int to int
+        Number of fibers where each line was measured.
+    species_coefficients, species_errors : dict of str to ndarray
+        11-term spatial polynomial of each species and its errors.
+    species_scatter : dict of str to float
+        Scatter of each species' fit.
+    measurements : list of MeasuredSkyLine
+        The input measurements.
     """
     lines: list[AirglowLine]
     median_flux: dict[int, float]
@@ -62,7 +124,19 @@ class AirglowModel:
 
 
 def load_airglow_lines(source: Any) -> list[AirglowLine]:
-    """Read the APOGEE ``airglow.txt`` format or normalize line records."""
+    """Read an airglow line list.
+
+    Parameters
+    ----------
+    source : str, Path or iterable
+        The APOGEE ``airglow.txt`` file (columns id, chipnum, xpix, wave,
+        emission, doublet, dbl_wsep, name, uselsf, usewave, source), or
+        records: AirglowLine objects, dicts or tuples.
+
+    Returns
+    -------
+    lines : list of AirglowLine
+    """
 
     if isinstance(source, (str, Path)):
         rows = np.genfromtxt(
@@ -116,7 +190,19 @@ def load_airglow_lines(source: Any) -> list[AirglowLine]:
 
 
 def poly2d_basis(x: Any, y: Any) -> np.ndarray:
-    """The exact 11 terms in IDL ``FUNC_POLY2D`` ordering."""
+    """Terms of the 11-term 2-D polynomial (IDL ``func_poly2d`` order).
+
+    1, x, x**2, x**3, x*y, x**2*y, x*y**2, x**2*y**2, y, y**2, y**3.
+
+    Parameters
+    ----------
+    x, y : array-like
+        Coordinates, broadcast together.
+
+    Returns
+    -------
+    basis : ndarray, shape (..., 11)
+    """
 
     x, y = np.broadcast_arrays(
         np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
@@ -140,7 +226,24 @@ def poly2d_basis(x: Any, y: Any) -> np.ndarray:
 
 
 def evaluate_poly2d(x: Any, y: Any, coefficients: Any) -> np.ndarray:
-    """Evaluate the 11-term 2-D polynomial of :func:`poly2d_basis` at (x, y).
+    """Evaluate the 11-term 2-D polynomial of :func:`poly2d_basis`.
+
+    Parameters
+    ----------
+    x, y : array-like
+        Coordinates.
+    coefficients : array-like, shape (11,)
+        Coefficients in :func:`poly2d_basis` order.
+
+    Returns
+    -------
+    values : ndarray
+        Shape of the broadcast ``x`` and ``y``.
+
+    Examples
+    --------
+    >>> float(evaluate_poly2d(2.0, 3.0, [1, 1] + [0] * 8 + [1]))   # 1 + x + y**3
+    30.0
     """
     return poly2d_basis(x, y) @ np.asarray(coefficients, dtype=np.float64)
 
@@ -201,10 +304,30 @@ def _power_integrals(w1: np.ndarray, w2: np.ndarray, maximum: int) -> np.ndarray
 
 
 def lsf_gh(x: Any, center: float, parameters: Any) -> np.ndarray:
-    """Normalized binned Gauss–Hermite LSF translated from ``LSF_GH``.
+    """Evaluate a Gauss-Hermite LSF integrated over pixels (IDL ``lsf_gh``).
 
-    The commonly used Gaussian wing profile is supported. Other historical
-    wing types raise explicitly instead of silently changing the LSF.
+    Parameters
+    ----------
+    x : array-like
+        Pixel positions (centers).
+    center : float
+        Line center, in the same pixels.
+    parameters : array-like
+        LSF coefficients of the fiber in the apLSF layout (binning, offset,
+        Hermite order, polynomial orders, coefficients, wing parameters).
+        Only Gaussian wings are supported.
+
+    Returns
+    -------
+    profile : ndarray
+        The LSF at ``x``, integrated over each pixel and normalized to
+        unit sum.
+
+    Raises
+    ------
+    ValueError
+        If the binning or sigma is not positive or the wing type is not
+        supported.
     """
 
     x = np.asarray(x, dtype=np.float64)
@@ -292,7 +415,27 @@ def fit_sky_lines(
     lines: list[AirglowLine],
     field,
 ) -> list[MeasuredSkyLine]:
-    """Fit fixed-LSF line flux and a ±3-pixel center offset."""
+    """Measure the airglow lines in each sky fiber.
+
+    For every line on each chip, the flux and a center offset (within +-3
+    pixels) are fit with the fiber's LSF held fixed.
+
+    Parameters
+    ----------
+    chips : list
+        The three chips of the exposure (flux, err, wavelength, lsfcoef).
+    sky_rows : ndarray of int
+        Detector rows of the sky fibers.
+    lines : list of AirglowLine
+        Line list.
+    field : callable
+        ``field(chip, name)`` returns a chip array (e.g.
+        :func:`apogee_drp.utils.records.get_field`).
+
+    Returns
+    -------
+    measurements : list of MeasuredSkyLine
+    """
 
     measurements: list[MeasuredSkyLine] = []
     for sky_number, row in enumerate(sky_rows):
@@ -436,7 +579,31 @@ def build_airglow_model(
     zeta: np.ndarray,
     eta: np.ndarray,
 ) -> AirglowModel:
-    """Iterate line medians and fiber/species normalizations as in IDL."""
+    """Model the airglow over the plate from the sky-fiber measurements.
+
+    Iterates (up to 11 times, until changes < 0.01%), as IDL
+    ``apskysub_airglowmodel``: the median flux of each line over the sky
+    fibers after dividing by each fiber's normalization, and each
+    fiber's OH and O2 normalization relative to those medians.  Lines
+    measured in fewer than half of the sky fibers are dropped.  Each
+    species' normalizations are then fit with the 11-term polynomial in
+    (zeta, eta).
+
+    Parameters
+    ----------
+    measurements : list of MeasuredSkyLine
+        From :func:`fit_sky_lines`.
+    lines : list of AirglowLine
+        Line list.
+    sky_rows : ndarray of int
+        Detector rows of the sky fibers.
+    zeta, eta : ndarray
+        Focal-plane positions of the sky fibers.
+
+    Returns
+    -------
+    model : AirglowModel
+    """
 
     species = ("OH", "O2")
     nsky = len(sky_rows)
@@ -564,7 +731,30 @@ def synthesize_airglow(
     eta: float,
     model: AirglowModel,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Synthesize the fitted airglow spectrum on one fiber/chip grid."""
+    """Make the model airglow spectrum of one fiber and chip.
+
+    Each line's flux at (zeta, eta) is placed at its wavelength (two
+    components for doublets) with the fiber's LSF, within 50 pixels.
+
+    Parameters
+    ----------
+    wavelength : ndarray, shape (npix,)
+        Wavelengths of the fiber's pixels.  2048 or 4096 (dither-combined)
+        pixels.
+    lsfcoef : ndarray
+        LSF coefficients of the fiber.
+    zeta, eta : float
+        Focal-plane position of the fiber.
+    model : AirglowModel
+        From :func:`build_airglow_model`.
+
+    Returns
+    -------
+    spectrum : ndarray, shape (npix,)
+        Model sky.
+    error : ndarray, shape (npix,)
+        Its error (sum of sqrt of each line's contribution, as IDL).
+    """
 
     wavelength = np.asarray(wavelength, dtype=np.float64)
     pixel = np.arange(wavelength.size, dtype=np.float64)

@@ -1,4 +1,9 @@
-"""Telluric model calibration (apTelluric) builder wrapper (IDL MKTELLURIC)."""
+"""Telluric model calibration (apTelluric) builder wrapper (IDL MKTELLURIC).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.telluric.build_telluric`
+instead.
+"""
 
 import os
 

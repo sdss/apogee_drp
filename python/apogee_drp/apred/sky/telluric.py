@@ -1,9 +1,17 @@
-"""Telluric fitting and correction translated from APOGEE ``APTELLURIC``.
+"""Telluric absorption correction of visit exposures (IDL ``aptelluric.pro``).
 
-This module separates the numerical parts of the monolithic IDL routine:
-single-star spectral fitting, spatial fitting of species scales, and applying
-the correction.  Model arrays are expected to contain continuum-normalized
-transmissions for CH4, CO2, and H2O in their last dimension.
+The atmosphere's absorption is modeled as the product of three species,
+CH4, CO2 and H2O, each a model transmission T_s raised to a free
+strength: T = prod_s (1 + a_s (T_s - 1)).  The strengths a_s are fit to
+the hot telluric standard stars of the plate, modeled across the focal
+plane, and every star is divided by the resulting T.
+
+The model spectra come from the apTelluric calibration files
+(:func:`load_preconvolved_telluric`), already convolved with the LSF of
+each fiber.  The main entry point is :func:`telluric_correct_frame`; the
+other functions are its steps.  Model arrays have the species on the
+last-but-one axis (CH4, CO2, H2O) and, optionally, several models per
+species (e.g. different water columns) on the last axis.
 """
 
 from __future__ import annotations
@@ -44,8 +52,26 @@ def _spatial_basis(x: Any, y: Any, npars: int) -> np.ndarray:
 
 @dataclass
 class TelluricStarFit:
-    """Fit of the telluric models to one telluric star: species scales, S/N,
-    reduced chi-square, status and the best model.
+    """Fit of the telluric model to one standard star (:func:`fit_telluric_star`).
+
+    Attributes
+    ----------
+    fiber : int
+        Detector row.
+    scale : ndarray, shape (3,)
+        Fitted strengths of CH4, CO2, H2O.
+    snr : float
+        Median S/N of the star.
+    rchisq : float
+        Mean squared normalized residual of the fit.
+    status : int
+        1 if fit, 0 if not (fewer than 10 good pixels or S/N < 10).
+    best_model : ndarray of int, shape (3,)
+        Index of the model chosen for each species (-1 if not fit).
+    continuum : ndarray
+        Fitted stellar continuum.
+    transmission : ndarray
+        Fitted telluric transmission.
     """
     fiber: int
     scale: np.ndarray
@@ -59,8 +85,23 @@ class TelluricStarFit:
 
 @dataclass
 class TelluricSpatialFit:
-    """Plate-wide polynomial fit of one species' scale factors, with IDL-style
-    errors ([sig, 0, ...]), scatter and number of stars.
+    """Fit of one species' strength across the focal plane (:func:`fit_spatial_scales`).
+
+    Attributes
+    ----------
+    species : str
+        ``"CH4"``, ``"CO2"`` or ``"H2O"``.
+    coefficients : ndarray
+        Polynomial in (zeta, eta): 1 term (constant), 3 (linear) or 6
+        (quadratic).  Written to the headers as TLPR<species>_<n>.
+    errors : ndarray
+        Errors as IDL gives them: [scatter, 0, 0, ...] (TLER cards).
+    scatter : float
+        MAD of the residuals of the stars kept.
+    npoints : int
+        Number of stars before rejection.
+    status : int
+        Fit status.
     """
     species: str
     coefficients: np.ndarray
@@ -72,8 +113,16 @@ class TelluricSpatialFit:
 
 @dataclass
 class TelluricCorrection:
-    """Telluric-corrected flux and error of one fiber, with the transmission,
-    its error, and the scales used.
+    """Result of :func:`apply_telluric_correction` for one fiber.
+
+    Attributes
+    ----------
+    flux, error : ndarray
+        Corrected flux and its error (three chips joined).
+    transmission, transmission_error : ndarray
+        Telluric transmission divided out, and its error.
+    scale, scale_error : ndarray, shape (3,)
+        Species strengths at the fiber's position, and their errors.
     """
     flux: np.ndarray
     error: np.ndarray
@@ -85,8 +134,21 @@ class TelluricCorrection:
 
 @dataclass
 class TelluricFrameResult:
-    """Result of telluric-correcting a frame: the corrected frame, the
-    apTellstar summary and the individual fits.
+    """Result of :func:`telluric_correct_frame`.
+
+    Attributes
+    ----------
+    frame : VisitFrame or dict
+        Corrected exposure, with ``telluric`` and ``telluricerr`` arrays.
+    tellstar : dict
+        Summary for the apTellstar file and the apCframe TELLURIC table:
+        ``scale``, ``fitscale``, ``rchisq``, ``status``, ``zeta``, ``eta``,
+        ``mag`` per fiber row; ``sig``, ``nfit``, ``bestmod`` and
+        ``fitpars`` (3, 6) per species.
+    star_fits : list of TelluricStarFit
+        Fits of the standards.
+    spatial_fits : list of TelluricSpatialFit
+        One per species.
     """
     frame: Any
     tellstar: dict[str, Any]
@@ -95,7 +157,35 @@ class TelluricFrameResult:
 
 
 def telluric_transmission(models: Any, scales: Any) -> np.ndarray:
-    """Return the exact multiplicative model used by ``FIT_TELLURIC``."""
+    """Telluric transmission for given species strengths (IDL ``fit_telluric``).
+
+    T = prod_s (1 + scale_s * (model_s - 1)), so a strength of 1 gives the
+    model as is and 0 no absorption.
+
+    Parameters
+    ----------
+    models : array-like, shape (..., 3)
+        Transmission of CH4, CO2 and H2O (last axis).
+    scales : array-like, shape (..., 3)
+        Strengths, broadcast against ``models``.
+
+    Returns
+    -------
+    transmission : ndarray
+        Shape of ``models`` without the last axis.
+
+    Raises
+    ------
+    ValueError
+        If the last axis is not 3.
+
+    Examples
+    --------
+    >>> telluric_transmission([[0.9, 0.8, 0.5]], [1.0, 1.0, 1.0])
+    array([0.36])
+    >>> telluric_transmission([[0.9, 0.8, 0.5]], [1.0, 1.0, 0.5])
+    array([0.54])
+    """
 
     models = np.asarray(models, dtype=np.float64)
     scales = np.asarray(scales, dtype=np.float64)
@@ -125,12 +215,39 @@ def fit_telluric_star(
     continuum_width: int = 201,
     max_iterations: int = 12,
 ) -> TelluricStarFit:
-    """Fit three species scales to one standard-star spectrum.
+    """Fit the strengths of CH4, CO2 and H2O to one hot standard star.
 
-    This implements the iterative continuum removal of
-    ``APTELLURIC_SPECFIT`` option 1. Multiple models may be supplied as
-    ``(pixel, species, model)``; the lowest robust residual model is selected
-    independently for each species before the joint least-squares fit.
+    Option 1 of IDL ``aptelluric_specfit``.  The star is assumed to have
+    a smooth continuum.  If several models are given per species, the one
+    with the smallest robust residual against a rough continuum is chosen
+    for each species.  Then, iterating up to ``max_iterations`` times,
+    the continuum (running median of flux / transmission over
+    ``continuum_width`` pixels) and the three strengths (least squares)
+    are fit in turn.  Stars with fewer than 10 good pixels or S/N < 10
+    return status 0.
+
+    Parameters
+    ----------
+    flux, error : array-like, shape (npix,)
+        Spectrum of the star, chips a, b, c joined.
+    models : array-like, shape (npix, 3) or (npix, 3, nmodel)
+        Model transmissions of CH4, CO2, H2O at the star's pixels
+        (convolved with its LSF).
+    mask : array-like of int, optional, keyword-only
+        PIXMASK; pixels with any bit set are not fit.
+    sky : array-like, optional, keyword-only
+        Sky spectrum; pixels where its lines (sky minus a 51-pixel
+        running median) are strong are not fit.
+    fiber : int, optional, keyword-only
+        Detector row, stored in the result.  Default -1.
+    continuum_width : int, optional, keyword-only
+        Continuum running-median width in pixels.  Default 201.
+    max_iterations : int, optional, keyword-only
+        Most fit iterations.  Default 12.
+
+    Returns
+    -------
+    fit : TelluricStarFit
     """
 
     flux = np.asarray(flux, dtype=np.float64)
@@ -331,8 +448,21 @@ def fit_spatial_scales(
 def evaluate_spatial_scales(
     zeta: float, eta: float, fits: Sequence[TelluricSpatialFit]
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Species scale factors and their errors at plate position (zeta, eta)
-    from the spatial fits.
+    """Strengths of the three species at one focal-plane position.
+
+    Parameters
+    ----------
+    zeta, eta : float
+        Focal-plane coordinates of the fiber (plugmap ``zeta``, ``eta``).
+    fits : sequence of TelluricSpatialFit
+        CH4, CO2 and H2O fits from :func:`fit_spatial_scales`.
+
+    Returns
+    -------
+    scales : ndarray, shape (3,)
+        The fitted strengths.
+    errors : ndarray, shape (3,)
+        Their errors from the coefficient errors.
     """
     scales = np.empty(3)
     errors = np.empty(3)
@@ -353,7 +483,30 @@ def apply_telluric_correction(
     eta: float,
     spatial_fits: Sequence[TelluricSpatialFit],
 ) -> TelluricCorrection:
-    """Correct one fiber and propagate the IDL normalization uncertainty."""
+    """Divide one fiber's spectrum by the telluric transmission at its position.
+
+    The strengths come from the spatial fits at (zeta, eta)
+    (:func:`evaluate_spatial_scales`); the transmission error is
+    propagated from the strength errors.  The corrected error is
+    max(corrected, 1) x sqrt((error / max(flux, 1))**2 +
+    (transmission error / transmission)**2), as in IDL.
+
+    Parameters
+    ----------
+    flux, error : array-like, shape (npix,)
+        Spectrum and error, chips a, b, c joined.
+    models : array-like, shape (npix, 3)
+        Model transmissions of CH4, CO2, H2O at this fiber (the chosen
+        model of each species).
+    zeta, eta : float
+        Focal-plane position of the fiber.
+    spatial_fits : sequence of TelluricSpatialFit
+        From :func:`fit_spatial_scales`.
+
+    Returns
+    -------
+    correction : TelluricCorrection
+    """
 
     flux = np.asarray(flux, dtype=np.float64)
     error = np.asarray(error, dtype=np.float64)
@@ -387,11 +540,25 @@ def apply_telluric_correction(
 def normalize_preconvolved_models(
     models: Any, *, nfibers: int, npix: int
 ) -> np.ndarray:
-    """Normalize common preconvolved layouts to ``[fiber,pixel,species,model]``.
+    """Put telluric model arrays in the (fiber, pixel, species, model) layout.
 
-    Accepted layouts are the IDL concatenated form
-    ``[3*npix,nfiber,3[,nmodel]]`` and the Python chip form
-    ``[nfiber,3,npix,3[,nmodel]]``.
+    Parameters
+    ----------
+    models : array-like
+        One of: (3*npix, nfiber, 3[, nmodel]) (IDL, chips joined),
+        (nfiber, 3*npix, 3, nmodel) (already in order), or
+        (nfiber, 3, npix, 3[, nmodel]) (per chip).
+    nfibers, npix : int, keyword-only
+        Fibers and pixels per chip of the frame.
+
+    Returns
+    -------
+    models : ndarray of float64, shape (nfiber, 3*npix, 3, nmodel)
+
+    Raises
+    ------
+    ValueError
+        If the layout is none of these.
     """
 
     array = np.asarray(models, dtype=np.float64)
@@ -417,11 +584,35 @@ def load_preconvolved_telluric(
     *,
     fibers: Any | None = None,
 ) -> np.ndarray:
-    """Read three ``apTelluric`` files and sample them onto a frame.
+    """Read the apTelluric models and sample them at a frame's wavelengths.
 
-    This translates the read/interpolate half of ``APTELLURIC_CONVOLVE``:
-    select or linearly interpolate the two airmass extensions, then spline
-    each fiber/species/model spectrum onto that fiber's wavelength solution.
+    The reading half of IDL ``aptelluric_convolve``.  The apTelluric
+    files (see :func:`apogee_drp.apred.cal.telluric.build_telluric`) hold
+    the models already convolved with each fiber's LSF, on an oversampled
+    grid, for a series of airmasses.  The airmass of the exposure, 1 /
+    cos(90 - ALT) (ALT from the header; 60 deg if missing or < 5), is
+    used to interpolate linearly between the two nearest airmass
+    extensions.  Each fiber's models are then interpolated by spline onto
+    that fiber's wavelengths.
+
+    Parameters
+    ----------
+    files : sequence of str
+        apTelluric files of chips a, b, c.
+    frame : VisitFrame or dict
+        Exposure with flux, wavelength and header per chip.
+    fibers : array-like of int, optional, keyword-only
+        Detector rows to fill.  Default all; others are left at 1.
+
+    Returns
+    -------
+    models : ndarray of float64, shape (nfiber, 3*npix, 3, nmodel)
+        Model transmissions, chips joined.
+
+    Raises
+    ------
+    ValueError
+        If not 3 files, or the files do not match the frame or each other.
     """
 
     from astropy.io import fits
@@ -520,7 +711,37 @@ def select_telluric_standards(
     force: bool = False,
     chip_b_flux: Any | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return plug-map rows and zero-based detector rows used by APTELLURIC."""
+    """Choose the telluric standard stars of a plate.
+
+    Fibers on the APOGEE spectrograph with holetype OBJECT and objtype
+    HOT_STD (``starfitopt=1``) or HOT_STD or STAR (``starfitopt=2``).
+    With ``force`` and none found, stars with median chip-b counts > 100
+    (pixels 900-1100) are used.
+
+    Parameters
+    ----------
+    plugmap : dict or object
+        Plugmap with ``fiberdata``.
+    starfitopt : {1, 2}, optional, keyword-only
+        Which stars, see above.  Default 1.
+    force : bool, optional, keyword-only
+        Fall back to bright stars.  Default False.
+    chip_b_flux : array-like, shape (nfiber, npix), optional, keyword-only
+        Chip-b flux, needed for the ``force`` fallback and to drop rows
+        outside the frame.
+
+    Returns
+    -------
+    plug_rows : ndarray of int
+        Rows of the stars in ``fiberdata``.
+    detector_rows : ndarray of int
+        Their detector rows (300 - fiber ID).
+
+    Raises
+    ------
+    ValueError
+        If ``starfitopt`` is not 1 or 2.
+    """
 
     fiberdata = records.get_field(plugmap, "fiberdata")
     spectrograph = np.asarray(records.get_field(fiberdata, "spectrographid"), dtype=int)
@@ -605,7 +826,60 @@ def telluric_correct_frame(
     telescope: str = "apo25m",
     copy_frame: bool = True,
 ) -> TelluricFrameResult:
-    """Run the native preconvolved-model APTELLURIC path on a full frame."""
+    """Correct an exposure for telluric absorption (IDL ``aptelluric.pro``).
+
+    1. Choose the standards (:func:`select_telluric_standards`).  If
+       there are fewer than 2 (1 for ``single``): with ``force`` and no
+       hot standards at all, return the frame uncorrected (transmission
+       1); otherwise raise.
+    2. Fit each standard (:func:`fit_telluric_star`), take the median
+       best model of each species, and refit every standard with those
+       models.
+    3. Drop poor fits (failed, S/N <= 20, large chi-square or outlying
+       strengths; relaxed if fewer than 4 remain).  At least 4 good
+       standards are needed (1 for ``single``).
+    4. Fit each species' strength over the focal plane
+       (:func:`fit_spatial_scales`); write the coefficients to the headers
+       (TLPR/TLER cards).
+    5. Divide every non-sky fiber by its transmission
+       (:func:`apply_telluric_correction`), except the FPI fibers in FPS
+       data, and store the transmission in ``telluric``/``telluricerr``.
+
+    Parameters
+    ----------
+    frame : VisitFrame or dict
+        Sky-subtracted exposure: flux, err, mask, sky, wavelength and
+        header per chip.
+    plugmap : dict or object
+        Plugmap with ``mjd`` and ``fiberdata`` (including zeta, eta, mag).
+    preconvolved_models : array-like
+        Model transmissions at the frame's pixels, from
+        :func:`load_preconvolved_telluric` (any layout accepted by
+        :func:`normalize_preconvolved_models`).
+    starfitopt : {1, 2}, optional, keyword-only
+        Standards: hot stars only (1) or all stars (2).  Default 1.
+    force : bool, optional, keyword-only
+        Use bright stars if there are no hot standards, and pass frames
+        with no standards uncorrected.  Default False.
+    single : bool, optional, keyword-only
+        Single-object data: 1 standard is enough, constant strengths.
+        Default False.
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"`` (FPI fiber rows).  Default
+        ``"apo25m"``.
+    copy_frame : bool, optional, keyword-only
+        Work on a copy.  Default True.
+
+    Returns
+    -------
+    result : TelluricFrameResult
+
+    Raises
+    ------
+    ValueError
+        If the arrays do not match, there are not enough standards or good
+        fits.
+    """
 
     # Output frame and blank TELLURIC/TELLURIC ERROR arrays (1 and 0).
     output = copy.deepcopy(frame) if copy_frame else frame

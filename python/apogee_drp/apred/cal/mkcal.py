@@ -2,6 +2,9 @@
 
 """CAL.PY - APOGEE Calibration Software
 
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.makecal.makecal` (and :mod:`apogee_drp.apred.cal.index` for ``readcal``/``getcal``/``getnums``)
+instead.
 """
 
 from __future__ import print_function

@@ -1,4 +1,9 @@
-"""Rough visit flux calibration translated from ``ap1dfluxing.pro``."""
+"""Approximate flux calibration of visit spectra (IDL ``ap1dfluxing.pro``).
+
+``BADMASK`` (16639 = 0x40FF) are the PIXMASK bits counted as bad.
+``H_ZEROPOINT_FLAMBDA`` is the flux density (erg/s/cm^2/A) of an H = 0
+star, used to set the absolute level.
+"""
 
 from __future__ import annotations
 
@@ -213,10 +218,51 @@ def flux_calibrate(
     badmask: int = BADMASK,
     copy_frame: bool = True,
 ) -> VisitFrame:
-    """Apply the relative and absolute calibrations from ``AP1DFLUXING``.
+    """Put the visit spectra on an approximate flux scale (IDL ``ap1dfluxing``).
 
-    The returned frame gains a ``fluxcorr`` vector.  Pixels with ``BADERR``
-    retain that sentinel through both calibration stages.
+    1. Relative response (shape with wavelength): the hot telluric
+       standards (objtype HOT_STD) are assumed to follow a Rayleigh-Jeans
+       spectrum, proportional to lambda**-4.  Stars are used only if, on
+       every chip, fewer than 500 pixels have a ``badmask`` bit, all
+       wavelengths are within 15000-17100 A and at least half the pixels
+       have positive flux.  A 5th-order polynomial in (lambda - 16000 A)
+       for log10 of the response, shared by all stars, plus one offset
+       per star, is fit to every 10th pixel with outlier rejection.  All
+       fibers are divided by the response.  Skipped if there are no good
+       standards.
+    2. Absolute level: for each star, norm = 10**(-0.4 H) x
+       ``H_ZEROPOINT_FLAMBDA`` / (median chip-b counts - median sky-fiber
+       counts), if H < 30 and the counts exceed the sky by > 100.  Stars
+       without a norm, and the sky fibers, get the median norm.  Flux,
+       error and sky of each fiber are multiplied by its norm.
+
+    Errors equal to ``BADERR`` are kept as ``BADERR``.
+
+    Parameters
+    ----------
+    frame : VisitFrame
+        Combined visit spectra with wavelengths.
+    plugmap : dict or object
+        Plugmap with ``fiberdata`` (spectrographid, holetype, objtype,
+        fiberid, and mag with H as the second entry).
+    badmask : int, optional, keyword-only
+        PIXMASK bits counted as bad when choosing standards.  Default
+        ``BADMASK``.
+    copy_frame : bool, optional, keyword-only
+        Work on a copy.  Default True; False changes ``frame`` in place.
+
+    Returns
+    -------
+    calibrated : VisitFrame
+        Spectra in approximately erg/s/cm^2/A.  ``metadata["fluxcorr"]``
+        has each row's norm (0 for unused rows); the headers get FLUXNORM
+        (median norm) and the response coefficients and standards used.
+
+    Raises
+    ------
+    ValueError
+        If the plugmap columns are inconsistent, mag lacks H, there are
+        too few standard-star samples, or the response is not positive.
     """
 
     original_chips, nfibers, npix = _validate_frame(frame)

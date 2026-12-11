@@ -1,4 +1,9 @@
-"""Compatibility interface for the legacy ``apmkfluxcal.pro`` command."""
+"""Compatibility interface for the legacy ``apmkfluxcal.pro`` command.
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.fluxcal.build_flux`
+instead.
+"""
 
 from .mkflux import mkflux
 

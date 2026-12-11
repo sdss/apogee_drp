@@ -220,6 +220,28 @@ class VisitLSF:
         visits with binsize=2 use their array pixels directly; binsize=1 uses
         half the array pixel coordinate. Other conventions require an explicit
         three-element ``coordinate_scale``. No observed-flux fitting is done.
+
+        Parameters
+        ----------
+        filename : str or Path
+            apVisit file.
+        vrel : float
+            Radial velocity of the visit (km/s), to shift to rest frame.
+        nres : sequence of 3 float, optional
+            Sinc-interpolation ``nres`` of each chip, as used to make the
+            apStar.  Default (5.0, 4.25, 3.5).
+        coordinate_scale : sequence of 3 float, optional
+            Factor from array pixel to LSF polynomial coordinate per chip.
+            Default: detected from the pixel count and binsize.
+
+        Returns
+        -------
+        visit : VisitLSF
+
+        Raises
+        ------
+        ValueError
+            For an unsupported pixel convention.
         """
         with fits.open(filename) as hdul:
             wave = np.array(hdul[4].data, dtype=float, copy=True)
@@ -569,7 +591,37 @@ def fit_polynomial_profiles(
 
 @dataclass
 class ApStarLSF:
-    """One global apStar LSF coefficient set, reference profiles and provenance."""
+    """The effective LSF of an apStar spectrum (:func:`derive_apstar_lsf`).
+
+    Call it with apStar pixel positions to get the profiles there:
+    ``lsf(pixels)`` returns an array (npixel, 2*halfwidth+1) of kernels on
+    the integer apStar pixels around each position (NaN in chip gaps and
+    at edges not covered by the fit).
+
+    Attributes
+    ----------
+    wave : ndarray
+        apStar wavelength grid.
+    chips : list of ChipLSF
+        Per-chip solutions (older files); empty for a global solution.
+    profiles : dict
+        Reference profiles (from resampling the visit LSFs) and the model's
+        approximations, at the training and validation centers.
+    provenance : dict
+        Input files, velocities, coordinate scales, fit settings,
+        ``halfwidth`` and validation statistics.
+    global_model : ChipLSF
+        The single polynomial model over all chips.
+    domains : ndarray, shape (nchip, 2)
+        apStar pixel ranges where the model is valid.
+
+    Examples
+    --------
+    >>> lsf = derive_apstar_lsf(apstar_file, visit_files)    # doctest: +SKIP
+    >>> kernels = lsf([1000.0, 5000.5])                     # doctest: +SKIP
+    >>> lsf.save("apStarLSF.fits")                          # doctest: +SKIP
+    >>> lsf = ApStarLSF.read("apStarLSF.fits")              # doctest: +SKIP
+    """
 
     wave: np.ndarray
     chips: list
@@ -642,7 +694,22 @@ class ApStarLSF:
 
     @classmethod
     def read(cls, filename):
-        """Load coefficients and saved references written by :meth:`save`."""
+        """Read an apStar LSF file written by :meth:`save`.
+
+        Parameters
+        ----------
+        filename : str or Path
+            File with LSFMODE = "APSTAR-SINC" (checksums verified).
+
+        Returns
+        -------
+        lsf : ApStarLSF
+
+        Raises
+        ------
+        ValueError
+            If the file is not an apStar LSF file.
+        """
         chips, profiles = [], {}
         with fits.open(filename, checksum=True) as hdul:
             if hdul[0].header.get("LSFMODE") != "APSTAR-SINC":
@@ -724,6 +791,13 @@ class ApStarLSF:
         Original input FITS files are never changed. PARAMETERS contains one
         legacy-format polynomial vector; PROFILEn tables preserve the exact
         resampling reference and its fitted approximation at saved line centers.
+
+        Parameters
+        ----------
+        filename : str or Path
+            Output FITS file.
+        overwrite : bool, optional
+            Replace an existing file.  Default False.
         """
         primary = fits.PrimaryHDU()
         primary.header["LSFMODE"] = "APSTAR-SINC"

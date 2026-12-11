@@ -1,5 +1,9 @@
 """LSF calibration (apLSF) builder: makes the calibrations it needs, reduces
 the frames and fits the LSF (IDL MKLSF).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.lsf.build_lsf`
+instead.
 """
 
 import os

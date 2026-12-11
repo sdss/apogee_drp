@@ -1,4 +1,12 @@
-"""Sky and telluric processing shared by visit-level reductions."""
+"""Sky subtraction and telluric correction of visit exposures.
+
+- :mod:`.subtract`: :func:`sky_subtract` (IDL ``apskysub.pro``).
+- :mod:`.telluric`: :func:`telluric_correct_frame` and its steps (IDL
+  ``aptelluric.pro``).
+- :mod:`.model`: plate-wide airglow model, the alternative sky method.
+
+Used by :mod:`apogee_drp.apred.visit` for each exposure.
+"""
 
 from .model import (
     AirglowLine,

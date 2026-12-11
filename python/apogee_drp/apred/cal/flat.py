@@ -63,7 +63,38 @@ def _normalization_median(array, region, label):
 
 
 def normalize_flat_chips(flatsum):
-    """Normalize three summed detector flats across their chip boundaries."""
+    """Scale the three chips of a summed flat so they join smoothly.
+
+    Python version of the normalization in IDL ``mkflat.pro``:
+
+    1. Divide chip b (the middle chip) by its median in rows 800-1000,
+       columns 800-1200, so chip b is about 1 in the middle.
+    2. Scale chip a so that its median in columns 1950-2044 (the edge next
+       to chip b) matches chip b's median in columns 5-100.
+    3. Scale chip c so that its median in columns 5-100 matches chip b's
+       median in columns 1950-2044.
+
+    All edge medians use rows 500-1500.  Medians follow IDL ``MEDIAN``
+    (the upper middle value of an even count).
+
+    Parameters
+    ----------
+    flatsum : array-like, shape (2048, 2048, 3)
+        Summed flat counts for chips a, b and c along the last axis, as
+        returned by :func:`combine_flat_frames`.  Arrays are indexed
+        (row, column) = (y, x).  The input is not changed.
+
+    Returns
+    -------
+    flatsum : ndarray of float32, shape (2048, 2048, 3)
+        The normalized flat.
+
+    Raises
+    ------
+    ValueError
+        If ``flatsum`` has the wrong shape, or any of the medians is zero
+        or not finite (e.g. a chip with no light).
+    """
     flatsum = np.asarray(flatsum, dtype=np.float32).copy()
     if flatsum.shape != DETECTOR_SHAPE + (3,):
         raise ValueError(
@@ -104,10 +135,67 @@ def normalize_flat_chips(flatsum):
 
 
 def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None):
-    """Create the flat, spectral-flat, and mask arrays for one chip.
+    """Make the pixel flat, spectral flat and bad-pixel mask of one chip.
 
-    This function contains no APOGEE path handling or FITS I/O, making it
-    suitable for direct unit testing with synthetic arrays.
+    Python version of the per-chip part of IDL ``mkflat.pro``.  No file
+    I/O, so it can be tested on synthetic arrays.
+
+    1. Pixels flagged bad in ``flatmask`` (by default the
+       ``PixelBitMask().badval()`` bits) are set to NaN and get mask bit 1.
+    2. A local flat is made by dividing by a running median of the flat
+       (IDL ``zap``, 101 columns by 11 rows).  Pixels with local flat < 0.85 or
+       > 1.25, or flat < 0.1, get bit 2.
+    3. The mask is grown 11 times: every neighbor (8-connected) of a
+       masked pixel whose local flat is < 0.95 or > 1.05 gets bit 4.  As in
+       IDL this uses flattened indices, so it wraps across row ends.
+    4. Pixels that are exactly 0 get bit 8 and are set to NaN.
+    5. The spectral flat (the large-scale shape along the dispersion
+       direction, i.e. the lamp spectrum) is found:
+
+       - ``dithered=True``: the flat is boxcar smoothed 50 pixels along
+         each row; this is divided out of the flat, which is then
+         multiplied by the 100x100 smoothed flat normalized by its row and
+         column means.  This keeps the large-scale pixel response.
+       - ``dithered=False``: the median of each column is fit with a
+         robust quadratic in x.  This is stored as the spectral flat but,
+         as in IDL, is not divided out of the flat.
+
+    6. NaNs in the flat and spectral flat are set to 0.
+
+    Parameters
+    ----------
+    flat : array-like, shape (ny, nx)
+        Normalized summed flat of one chip (one slice of
+        :func:`normalize_flat_chips` output).
+    flatmask : array-like of int, shape (ny, nx)
+        ap2D pixel mask of the flat frames (``PixelBitMask`` bits).
+    dithered : bool, optional
+        True if the flat frames were taken at several dither positions, so
+        the fiber traces are smeared and a full 2-D flat can be made.
+        From the ``dithered`` column of the master calibration file.
+        Default False.
+    kludge : bool, optional
+        Only with ``dithered=True``: set NaN pixels in the top and bottom
+        14 rows to 1 and unmask them.  Default False.
+    bad_pixel_bits : int, optional
+        Bits of ``flatmask`` that mark a pixel bad.  Default
+        ``PixelBitMask().badval()``.
+
+    Returns
+    -------
+    flat : ndarray of float32, shape (ny, nx)
+        Pixel-to-pixel flat, about 1, with 0 for bad pixels.
+    spectral_flat : ndarray, shape (ny, nx)
+        Large-scale spectral shape (see step 5).
+    mask : ndarray of uint8, shape (ny, nx)
+        Bitmask.  1: bad in the input mask.  2: local flat < 0.85 or
+        > 1.25, or flat < 0.1.  4: grown from a masked neighbor.  8: flat
+        is exactly 0.
+
+    Raises
+    ------
+    ValueError
+        If ``flat`` and ``flatmask`` are not 2-D arrays of the same shape.
     """
     flat = np.asarray(flat, dtype=np.float32).copy()
     flatmask = np.asarray(flatmask)
@@ -182,7 +270,40 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
 
 
 def combine_flat_frames(load, images, nrep):
-    """Median groups of ap2D frames and sum the resulting groups."""
+    """Combine the ap2D images of the flat frames into one summed flat.
+
+    Frames are taken in consecutive groups of ``nrep`` (e.g. with
+    ``nrep=3``, frames 1-3, 4-6, ...).  The frames of each group are
+    median-combined pixel by pixel, which removes cosmic rays and other
+    outliers when the same flat was repeated, and the group medians are
+    summed.  With ``nrep=1`` all frames are simply summed.
+
+    Parameters
+    ----------
+    load : ApLoad
+        :class:`~apogee_drp.utils.apload.ApLoad` used to read the ap2D
+        files (``load.frame(num)``).  The ap2D files must already exist.
+    images : sequence of int
+        Exposure numbers of the flat frames, in order.
+    nrep : int
+        Number of consecutive frames per group (``nrep`` column of the
+        master calibration file).  A last group with fewer frames is
+        still used.
+
+    Returns
+    -------
+    flatsum : ndarray of float32, shape (2048, 2048, 3)
+        Summed flat for chips a, b and c along the last axis.
+    flatmasks : ndarray of uint32, shape (2048, 2048, 3)
+        ap2D pixel mask of the last frame read for each chip.
+    header : astropy.io.fits.Header
+        Header of the first frame (chip a).
+
+    Raises
+    ------
+    RuntimeError
+        If ``images`` is empty.
+    """
     flatsum = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.float32)   # IDL fltarr
     flatmasks = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.uint32)
     first_header = None
@@ -224,7 +345,96 @@ def _add_provenance(header, darkfile, flatid):
 def build_flat(images, apred="daily", telescope="apo25m", detid=None,
                darkid=None, clobber=False, process_clobber=False, kludge=False,
                nrep=1, dithered=False, unlock=False, verbose=False):
-    """Make APOGEE superflat calibration files from individual flat ramps."""
+    """Build an APOGEE superflat (apFlat) from a set of internal flat frames.
+
+    Python version of IDL ``mkflat.pro``.  ``makecal("flat", flatid)``
+    and the command line ``makecal --flat <flatid>`` call it with the
+    frames, ``nrep`` and ``dithered`` values from the flat's row in the
+    master calibration file and the dark valid at the flat's MJD.
+
+    1. Runs ap3d on every frame to make ap2D images (dark-subtracted,
+       no cosmic-ray detection, Fowler sampling with 1 read at each end),
+       unless the ap2D files already exist.
+    2. Median-combines each group of ``nrep`` frames and sums the groups
+       (:func:`combine_flat_frames`).
+    3. Normalizes the three chips to each other
+       (:func:`normalize_flat_chips`).
+    4. For each chip makes the pixel flat, spectral flat and bad-pixel mask
+       (:func:`make_flat_chip`) and writes them, with plots.
+
+    Nothing is built if the product already exists, unless ``clobber``.
+    A lock file stops two processes from building the same flat.
+
+    Parameters
+    ----------
+    images : int or array-like of int
+        Exposure numbers of the flat frames.  At least one is required.
+        The first is the flat ID, which names the output files.
+    apred : str, optional
+        Reduction version, e.g. ``"daily"``.  Default ``"daily"``.
+    telescope : str, optional
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    detid : int, optional
+        Detector calibration (apDetector) ID for ap3d (gain, read noise,
+        linearity).  Default None: no detector file is used.  ``makecal``
+        does not pass it.
+    darkid : int, optional
+        Dark calibration ID subtracted by ap3d.  Default None or 0: no
+        dark subtraction.
+    clobber : bool, optional
+        Rebuild the flat even if it exists.  Does not remake the ap2D
+        files (see ``process_clobber``).  Default False.
+    process_clobber : bool, optional
+        Remake the ap2D files of the frames even if they exist.  Default
+        False.
+    kludge : bool, optional
+        Passed to :func:`make_flat_chip`; only used with ``dithered``.
+        Default False.
+    nrep : int, optional
+        Number of consecutive frames that repeat the same flat and are
+        median-combined before summing.  Default 1.
+    dithered : bool, optional
+        True if the frames were taken at several dither positions; see
+        :func:`make_flat_chip`.  Default False.
+    unlock : bool, optional
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional
+        Print progress.  Default False.
+
+    Returns
+    -------
+    None
+        The products are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``images`` is empty, ``nrep`` < 1, or the chip normalization
+        fails.
+
+    Notes
+    -----
+    Written to ``<redux>/<apred>/cal/<instrument>/flat/`` (e.g.
+    ``cal/apogee-n/flat/``), with ``<id>`` the 8-digit flat ID and ``<p>`` the file
+    prefix (``ap`` or ``as``):
+
+    ``<p>Flat-<chip>-<id>.fits``
+        One per chip.  HDU0: header of the first frame plus provenance
+        (DARKFILE, FLATID).  ``FLAT``: pixel flat.  ``SPECTRAL FLAT``:
+        large-scale spectral shape.  ``MASK``: uint8 bitmask (see
+        :func:`make_flat_chip`).
+    ``<p>Flat-<id>.tab``
+        FLATLOG table with the file NAME, NUM (flat ID) and NFRAMES of each
+        chip.
+    ``plots/`` and ``html/``
+        Flat images and the flat summary web page.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.flat import build_flat
+    >>> build_flat(range(2410013, 2410023), apred="daily",   # doctest: +SKIP
+    ...            telescope="apo25m", darkid=15640003, verbose=True)
+    """
     images = np.atleast_1d(images).astype(np.int64)
     if images.size == 0:
         raise ValueError("images must contain at least one exposure number")

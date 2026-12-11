@@ -1,4 +1,18 @@
-"""Build single, multi-epoch, and daily APOGEE wavelength calibrations."""
+"""Build APOGEE wavelength calibrations (apWave) from arc lamp exposures.
+
+Three builders, all using the arc-line fitting in
+:func:`apogee_drp.apred.wave.wavecal`:
+
+- :func:`build_wave`: one solution from one or a few arc exposures, or
+  just the measured line positions (apLines) of each exposure.
+- :func:`build_multiwave`: a master solution fit to arcs from many nights
+  at once.  Used for the LSF and as a reference.
+- :func:`build_dailywave`: the solution for one night, fit to the arcs of
+  the 7 nearest nights.  This is what the daily reduction uses.
+
+The solution is one polynomial in pixel for all three chips, with offsets
+for each chip and each group of arcs, fit to UNe and ThAr lines.
+"""
 
 from __future__ import annotations
 
@@ -32,7 +46,39 @@ def _lines_file(load, number):
 
 
 def arc_flux_metric(image, header, *, spatial_bin=8, smooth_width=7):
-    """Return counts/read for the diagnostic line region in an ap2D image."""
+    """Measure how bright an arc exposure is, to reject failed arcs.
+
+    Python version of the flux check in IDL ``mkwave.pro``.  Looks at a
+    201-column region around a bright line of the lamp: column 1452 for
+    UNe (LAMPUNE set), 1566 for ThAr (LAMPTHAR set), otherwise 1000.  The
+    region is median filtered along rows, summed in groups of
+    ``spatial_bin`` rows (about 1 fiber pair), and the median over groups
+    of the peak value, divided by NREAD, is the metric.
+
+    Parameters
+    ----------
+    image : array-like, shape (ny, nx)
+        ap2D flux of the arc exposure (normally chip b).
+    header : dict-like
+        Its header: LAMPUNE, LAMPTHAR and NREAD are used.
+    spatial_bin : int, optional, keyword-only
+        Rows summed per group.  Default 8.
+    smooth_width : int, optional, keyword-only
+        Median filter width along rows, in columns.  Default 7.
+
+    Returns
+    -------
+    metric : float
+        Peak line counts per read.
+    threshold : float
+        The smallest acceptable metric for this lamp: 40 for UNe, 1000
+        for ThAr, 10 otherwise.
+
+    Raises
+    ------
+    ValueError
+        If the image is not 2-D, too small, or NREAD is missing or <= 0.
+    """
     data = np.asarray(image, dtype=float)
     if data.ndim != 2:
         raise ValueError("arc image must be two-dimensional")
@@ -77,7 +123,87 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
                darkid=None, flatid=None, psfid=None, modelpsf=None,
                fiberid=None, npoly=4, clobber=False, nowait=False,
                nofit=False, unlock=False, plot=False, verbose=False):
-    """Build one wavelength solution or only its line measurements."""
+    """Build a wavelength solution (apWave) from one or a few arc exposures.
+
+    Python version of IDL ``mkwave.pro``.  ``makecal("wave", waveid)``
+    and ``makecal --wave <waveid>`` call it with the frames and ``psfid``
+    of the wave row in the master calibration file (or the single
+    exposure if there is no row).  :func:`build_multiwave` also calls it
+    with ``nofit=True`` to measure the lines of each arc pair.
+
+    1. Processes the arcs to ap1D (``process``: ap3d and ap2d with the
+       given dark, flat and PSF or model PSF).
+    2. Drops arcs that are too faint (:func:`arc_flux_metric`).
+    3. Finds and fits the arc lines in all 300 fibers with
+       :func:`apogee_drp.apred.wave.wavecal`, writing an apLines file per
+       exposure.  With ``nofit`` it stops here.
+    4. Fits the wavelength solution and writes it.
+
+    Parameters
+    ----------
+    waveid : int or array-like of int
+        Exposure numbers of the arcs (usually a UNe and ThAr pair taken at
+        the same dither).
+    name : int or str, optional, keyword-only
+        Name of the output solution.  Default: the first exposure number.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    darkid, flatid : int, optional, keyword-only
+        Dark and flat calibrations used for processing.
+    psfid : int, optional, keyword-only
+        PSF calibration used for extraction.  One of ``psfid`` and
+        ``modelpsf`` is required.
+    modelpsf : int or str, optional, keyword-only
+        Model PSF used for extraction instead of ``psfid``.
+    fiberid : int, optional, keyword-only
+        Ignored; the traces come from the PSF.
+    npoly : int, optional, keyword-only
+        Order of the wavelength polynomial.  Default 4.
+    clobber : bool, optional, keyword-only
+        Remake the solution, reprocess the arcs and remeasure the lines,
+        even if they exist.  Default False.
+    nowait : bool, optional, keyword-only
+        Check the lock file continuously instead of every 10 seconds
+        (``waittime=0``).  It still waits for another process's lock.
+        Default False.
+    nofit : bool, optional, keyword-only
+        Only measure the lines (apLines files); do not fit or write
+        apWave.  Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    plot : bool, optional, keyword-only
+        Make diagnostic plots of the fit.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress and the arc flux checks.  Default False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``waveid`` is empty, neither ``psfid`` nor ``modelpsf`` is
+        given, or no arc passes the flux check.
+    RuntimeError
+        If the line or solution files were not written.
+
+    Notes
+    -----
+    Writes in ``cal/<instrument>/wave/``: ``<p>Lines-<num>.fits`` (the
+    measured lines) for each arc, ``<p>Wave-<chip>-<name>.fits`` for each
+    chip (the solution coefficients and the wavelength of every pixel of
+    every fiber), and an empty ``<p>Wave-<name>.dat`` marker file.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.wavecal import build_wave
+    >>> build_wave([1370096, 1370099], psfid=1370098, darkid=12910009,   # doctest: +SKIP
+    ...            flatid=1380106)
+    """
     del fiberid  # trace information is carried by the selected PSF product
     frames = [int(value) for value in np.atleast_1d(waveid)]
     if not frames:
@@ -136,7 +262,78 @@ def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
                     npoly=4, clobber=False, nowait=False, unlock=False,
                     plot=False, verbose=False, dependencies=False,
                     single_builder_options=None):
-    """Fit one simultaneous wavelength solution across multiple nights."""
+    """Build a multi-night wavelength solution (apWave) from many arcs.
+
+    Python version of IDL ``mkmultiwave.pro``.  Fitting arcs from many
+    nights at once (with an offset per group) gives a better-constrained
+    solution than one night.  ``makecal("multiwave", name)`` and
+    ``makecal --multiwave <name>`` call it with the frames of the
+    multiwave row in the master calibration file, after measuring the
+    lines of each arc pair (``build_wave(..., nofit=True)``).
+
+    1. If ``dependencies``, measures the lines of each consecutive pair of
+       frames with :func:`build_wave` (``nofit=True``).
+    2. Fits one solution to the apLines files of all frames with
+       :func:`apogee_drp.apred.wave.wavecal`.  Frames without an apLines
+       file are skipped.
+
+    Parameters
+    ----------
+    waveid : int or array-like of int
+        Exposure numbers of the arcs, in pairs (UNe, ThAr) of the same
+        night.
+    name : int or str, optional, keyword-only
+        Name of the output solution (the multiwave ID).  Default: the
+        first exposure number.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    npoly : int, optional, keyword-only
+        Order of the wavelength polynomial.  Default 4.
+    clobber : bool, optional, keyword-only
+        Refit even if the solution exists.  Default False.
+    nowait : bool, optional, keyword-only
+        Check the lock file continuously instead of every 10 seconds
+        (``waittime=0``).  It still waits for another process's lock.
+        Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    plot : bool, optional, keyword-only
+        Make diagnostic plots.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+    dependencies : bool, optional, keyword-only
+        Measure the lines of the arcs first (step 1).  Default False:
+        use the apLines files that exist.
+    single_builder_options : dict, optional, keyword-only
+        Extra keyword arguments for :func:`build_wave` in step 1, such
+        as ``psfid``, ``darkid`` and ``flatid``.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``waveid`` is empty or none of the frames has an apLines file.
+    RuntimeError
+        If the solution files were not written.
+
+    Notes
+    -----
+    Writes ``<p>Wave-<chip>-<name>.fits`` for each chip in
+    ``cal/<instrument>/wave/``, and the marker files
+    ``<p>Wave-<name>.multidat`` and ``<p>Wave-<name>py.dat`` (which IDL
+    ``mkmultiwave``/``makecal`` look for).
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.wavecal import build_multiwave
+    >>> build_multiwave([2390007, 2390008, 2500007, 2500008], name=2380000)   # doctest: +SKIP
+    """
     frames = [int(value) for value in np.atleast_1d(waveid)]
     if not frames:
         raise ValueError("waveid must contain at least one exposure")
@@ -177,10 +374,72 @@ def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,
                     npoly=4, clobber=False, nowait=False, nofit=False,
                     unlock=False, librarypsf=False, verbose=False,
                     dependencies=False):
-    """Build a nightly solution from available nearby arc measurements.
+    """Build the daily wavelength solution (apWave-<chip>-<mjd>) for a night.
 
-    Missing individual solutions are acceptable. They are generated only
-    when ``dependencies=True``; otherwise ``wave.dailywave`` skips them.
+    ``makecal("dailywave", mjd)`` and ``makecal --dailywave <mjd>`` call
+    it.  The daily reduction uses this solution for the night's science
+    exposures, which are then shifted to the sky lines.
+
+    :func:`apogee_drp.apred.wave.dailywave` finds the UNe and ThAr arc
+    exposures of the 7 nights nearest to ``mjd`` (within 10 days, from
+    the exposure list in the raw data directory) and fits them together
+    with :func:`~apogee_drp.apred.wave.wavecal`, reusing their apLines
+    files.  Arcs without an apLines file are skipped, unless
+    ``dependencies`` is set.
+
+    Parameters
+    ----------
+    mjd : int
+        MJD of the night.  Also the output name.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"``.  The first three letters pick the
+        observatory.  Default ``"apo25m"``.
+    darkid, flatid, psfid, modelpsf, fiberid : optional, keyword-only
+        Ignored.  Accepted because ``makecal`` passes them.
+    npoly : int, optional, keyword-only
+        Order of the wavelength polynomial.  Default 4.
+    clobber : bool, optional, keyword-only
+        Refit even if the solution exists.  Default False.
+    nowait : bool, optional, keyword-only
+        Check the lock file continuously instead of every 10 seconds
+        (``waittime=0``).  It still waits for another process's lock.
+        Default False.
+    nofit : bool, optional, keyword-only
+        Must be False; only valid for :func:`build_wave`.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    librarypsf : bool, optional, keyword-only
+        Ignored.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+    dependencies : bool, optional, keyword-only
+        Measure the lines of arcs that have no apLines file yet.  Default
+        False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``nofit`` is True.
+    RuntimeError
+        If the solution files were not written (for example, no arcs were
+        found near ``mjd``).
+
+    Notes
+    -----
+    Writes ``<p>Wave-<chip>-<mjd>.fits`` for each chip and an empty
+    ``<p>Wave-<mjd>.dat`` marker in ``cal/<instrument>/wave/``.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.wavecal import build_dailywave
+    >>> build_dailywave(61377, apred="daily", telescope="apo25m")   # doctest: +SKIP
     """
     del darkid, flatid, psfid, modelpsf, fiberid, librarypsf
     if nofit:

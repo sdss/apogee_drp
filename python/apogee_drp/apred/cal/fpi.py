@@ -1,4 +1,10 @@
-"""Build nightly APOGEE Fabry-Pérot wavelength calibrations."""
+"""Build the nightly APOGEE Fabry-Perot (FPI) wavelength calibration.
+
+The FPI gives a dense comb of lines at very stable wavelengths.  Combined
+with the daily arc solution, it gives a more precise wavelength solution
+for each fiber.  :func:`build_fpi` is the entry point; the fitting is done
+by :func:`apogee_drp.apred.fpi.dailyfpiwave`.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +21,35 @@ __all__ = ["CHIPS", "build_fpi", "fpi_exposures"]
 
 
 def fpi_exposures(rows):
-    """Return sorted, unique FPI exposure numbers from exposure metadata."""
+    """Pick the FPI exposures out of a list of exposures.
+
+    Parameters
+    ----------
+    rows : structured array, astropy Table or None
+        Exposure information with ``num`` and ``exptype`` columns, e.g.
+        from ``apogee_drp.utils.info.expinfo``.
+
+    Returns
+    -------
+    numbers : list of int
+        Exposure numbers whose EXPTYPE is ``"FPI"`` (any case and
+        spacing), sorted and without duplicates.  Empty if ``rows`` is
+        None or empty.
+
+    Raises
+    ------
+    ValueError
+        If ``rows`` has no ``num`` or ``exptype`` column.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rows = np.array([(61000012, "FPI"), (61000010, "ARCLAMP"),
+    ...                  (61000011, "fpi ")],
+    ...                 dtype=[("num", int), ("exptype", "U10")])
+    >>> fpi_exposures(rows)
+    [61000011, 61000012]
+    """
     if rows is None or len(rows) == 0:
         return []
     names = getattr(getattr(rows, "dtype", None), "names", None)
@@ -73,11 +107,83 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
               darkid=None, flatid=None, psfid=None, modelpsf=None,
               fiberid=None, librarypsf=False, clobber=False, unlock=False,
               verbose=False, night_exposures=None):
-    """Reduce a night's FPI frames and derive the requested WaveFPI product.
+    """Build the FPI wavelength solution (apWaveFPI) of one night.
 
-    Dependencies are not built here. In particular, the daily wavelength
-    solution and selected PSF product must already exist; ``makecal`` builds
-    them first only when called with ``dependencies=True``.
+    ``makecal("fpi", fpiid)`` and ``makecal --fpi <fpiid>`` call it with
+    the calibrations valid at the exposure's MJD.
+
+    1. Finds the night's FPI exposures in the exposure list (or uses
+       ``night_exposures``) and checks that ``fpiid`` is one of them.
+    2. Processes them all to ap1D (``process``) with the given dark,
+       flat and PSF, model PSF or library PSF.
+    3. Runs :func:`apogee_drp.apred.fpi.dailyfpiwave`: it measures the
+       FPI line positions in exposure ``fpiid``, gets their wavelengths
+       from the daily arc solution, and refits the wavelength solution of
+       every fiber to the FPI lines.
+
+    Prerequisites are not built here: the daily wavelength solution
+    (apWave-<mjd>) and the PSF must already exist.  ``makecal`` builds
+    them first only with ``dependencies=True``.  Nothing is built if the
+    product exists, unless ``clobber``.
+
+    Parameters
+    ----------
+    fpiid : int or array-like of int
+        FPI exposure to use.  Only the first value is used.  Also the
+        product name.
+    name : int, optional, keyword-only
+        Must equal ``fpiid`` if given.  Default None.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"``.  Default ``"apo25m"``.
+    darkid, flatid : int, optional, keyword-only
+        Dark and flat calibrations used for processing.
+    psfid : int, optional, keyword-only
+        PSF calibration used for extraction.
+    modelpsf : int or str, optional, keyword-only
+        Model PSF used for extraction instead of ``psfid``.
+    fiberid : int, optional, keyword-only
+        Ignored.
+    librarypsf : bool, optional, keyword-only
+        Pick the best-matching PSF from the PSF library
+        (:func:`~.getpsfcal.getpsfcal`).  Cannot be used with ``psfid`` or
+        ``modelpsf``.  One of the three PSF options is required.  Default
+        False.
+    clobber : bool, optional, keyword-only
+        Rebuild, and reprocess the exposures, even if they exist.
+        Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+    night_exposures : sequence of int, optional, keyword-only
+        The night's FPI exposure numbers, instead of looking them up.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``fpiid`` is empty or not an FPI exposure of its night, ``name``
+        differs from it, no FPI exposures are found, or the PSF options are
+        missing or conflict.
+    RuntimeError
+        If no library PSF matches, or the solution files were not written.
+
+    Notes
+    -----
+    Writes ``<p>WaveFPI-<chip>-<mjd>-<fpiid>.fits`` for each chip in
+    ``cal/<instrument>/wave/``.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.fpi import build_fpi
+    >>> build_fpi(61370012, darkid=15640003, flatid=2410013,   # doctest: +SKIP
+    ...           modelpsf=39870034)
     """
     requested = [int(value) for value in np.atleast_1d(fpiid)]
     if not requested:

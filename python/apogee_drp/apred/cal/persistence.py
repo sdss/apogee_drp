@@ -17,7 +17,53 @@ __all__ = ["build_persist", "make_persistence_mask"]
 def make_persistence_mask(dark_flux, flat_flux, dark_mask=None, flat_mask=None,
                           *, threshold=0.1, smooth_size=(10, 10),
                           bad_pixel_bits=None):
-    """Return the IDL-compatible severity mask and smoothed dark/flat rate."""
+    """Map detector persistence from a dark taken just after a bright flat.
+
+    Python version of the mask logic in IDL ``mkpersist.pro``.  Pixels
+    with strong persistence keep giving off charge after being exposed to
+    a lot of light.  If a dark is taken right after a bright flat, the
+    dark counts divided by the flat counts measure the fraction of the
+    light that comes back as persistence.
+
+    1. Compute ratio = dark / flat.  Pixels that are nonfinite, have
+       flat = 0, or are flagged bad in either input mask are set to 0.
+    2. Smooth the ratio with a running median (IDL ``zap``) of
+       ``smooth_size`` (10x10, which is an 11x11-pixel window).
+    3. Classify each pixel by the smoothed ratio (the persistence rate).
+
+    Parameters
+    ----------
+    dark_flux : array-like, shape (ny, nx)
+        ap2D flux of the dark exposure taken after the flat.
+    flat_flux : array-like, shape (ny, nx)
+        ap2D flux of the bright flat exposure.
+    dark_mask, flat_mask : array-like of int, shape (ny, nx), optional
+        ap2D pixel masks (PixelBitMask bits) of the two exposures.  Pixels
+        with any ``bad_pixel_bits`` set are excluded.  Default None.
+    threshold : float, optional, keyword-only
+        Persistence rate for the strongest class.  Default 0.1; the
+        master calibration file uses 0.03.
+    smooth_size : tuple of 2 int, optional, keyword-only
+        ``zap`` widths (x, y).  Default (10, 10).
+    bad_pixel_bits : int, optional, keyword-only
+        Mask bits that exclude a pixel.  Default
+        ``PixelBitMask().badval()``.
+
+    Returns
+    -------
+    severity : ndarray of int16, shape (ny, nx)
+        1: rate > threshold (strong), 2: rate > threshold/2 (medium),
+        4: rate > threshold/4 (weak), 0: below that.  These are the
+        PERSIST_HIGH, PERSIST_MED and PERSIST_LOW levels used by ap3d.
+    rate : ndarray of float32, shape (ny, nx)
+        Smoothed dark/flat ratio.
+
+    Raises
+    ------
+    ValueError
+        If the arrays are not matching 2-D arrays, ``threshold`` <= 0, or
+        ``smooth_size`` is not two positive integers.
+    """
     dark = np.asarray(dark_flux, float)
     flat = np.asarray(flat_flux, float)
     if dark.ndim != 2 or dark.shape != flat.shape:
@@ -77,7 +123,82 @@ def build_persist(persistid, dark, flat, *, apred="daily",
                   telescope="apo25m", cmjd=None, darkid=None, flatid=None,
                   sparseid=None, fiberid=None, psfid=None, threshold=0.1,
                   thresh=None, clobber=False, unlock=False, verbose=False):
-    """Build the three chip-level Persist mask/rate products."""
+    """Build an APOGEE persistence mask (apPersist) from a flat and a dark.
+
+    Python version of IDL ``mkpersist.pro``.  ``makecal("persist",
+    persistid)`` and the command line ``makecal --persist <persistid>``
+    call it with the ``darkid``, ``flatid`` and ``thresh`` columns of the
+    persist row in the master calibration file (these are the persistence
+    exposures, passed as ``dark`` and ``flat``), and with the dark and
+    flat calibrations valid at that MJD (``darkid``, ``flatid``).
+
+    1. Processes the two exposures to ap2D (``process`` with ap3dproc),
+       using the calibration dark and flat, unless the ap2D files exist.
+    2. For each chip, makes the persistence severity mask and rate with
+       :func:`make_persistence_mask` and writes them.
+
+    ap3d uses this mask to flag pixels affected by persistence in science
+    exposures.  Nothing is built if the product exists, unless
+    ``clobber``.
+
+    Parameters
+    ----------
+    persistid : int or str
+        Persistence calibration ID.  Names the output files.
+    dark : int
+        Exposure number of the dark taken right after the bright flat.
+    flat : int
+        Exposure number of the bright flat.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    cmjd : int, optional, keyword-only
+        MJD used to process the exposures.  Default: from the exposure
+        number.
+    darkid : int, optional, keyword-only
+        Dark calibration subtracted when processing the two exposures.
+    flatid : int, optional, keyword-only
+        Flat calibration used when processing the two exposures.
+    sparseid, fiberid, psfid : optional, keyword-only
+        Ignored.  Accepted because the IDL routine takes them.
+    threshold : float, optional, keyword-only
+        Persistence-rate threshold; see :func:`make_persistence_mask`.
+        Default 0.1.
+    thresh : float, optional, keyword-only
+        Same as ``threshold`` (the name in the master calibration file).
+        Overrides ``threshold`` if given.
+    clobber : bool, optional, keyword-only
+        Rebuild the product and reprocess the exposures even if they
+        exist.  Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    RuntimeError
+        If the product does not resolve to three chip files.
+
+    Notes
+    -----
+    Writes ``<p>Persist-<chip>-<persistid>.fits`` for each chip.  The
+    primary HDU (EXTNAME = PERSIST) is the int16 severity mask, with the
+    dark exposure's header plus PTHRESH (the threshold) and APRED.
+    ``PERSIST_RATE`` is the float32 smoothed rate.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.persistence import build_persist
+    >>> build_persist(13400061, 13400061, 13400060, thresh=0.03,   # doctest: +SKIP
+    ...               darkid=15640003, flatid=2410013)
+    """
     del sparseid, fiberid, psfid
     persistid = str(persistid)
     dark, flat = int(dark), int(flat)

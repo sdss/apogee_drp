@@ -4,7 +4,21 @@ from pathlib import Path
 
 
 def flathtml(flatdir, rows):
-    """Write ``html/flats.html`` from iterable flat-summary rows."""
+    """Write the flat calibration summary web page, ``html/flats.html``.
+
+    Parameters
+    ----------
+    flatdir : str or Path
+        Flat calibration directory; the page goes in its ``html/``
+        subdirectory and links to the chip images in ``plots/``.
+    rows : iterable of dict
+        One per flat, with ``num`` (flat ID) and ``nframes``.
+
+    Returns
+    -------
+    outfile : Path
+        The page written.  It is overwritten, so it only lists ``rows``.
+    """
     parts = [
         "<html><body><table border='1'>",
         "<tr><th>ID</th><th>NFRAMES</th><th>A</th><th>B</th><th>C</th></tr>",

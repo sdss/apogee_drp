@@ -1,4 +1,11 @@
-"""Nearest-fiber sky subtraction translated from ``apskysub.pro``."""
+"""Sky subtraction of visit exposures (IDL ``apskysub.pro``).
+
+The production method subtracts, from each fiber, an average of the
+nearest sky fibers with the sky lines scaled to the fiber.  An
+alternative fits a plate-wide model of the airglow lines
+(:mod:`.model`).  ``BADMASK`` (16639 = 0x40FF) are the PIXMASK bits
+treated as bad.
+"""
 
 from __future__ import annotations
 
@@ -30,8 +37,25 @@ BITS = PixelBitMask()
 
 @dataclass
 class SkyMetrics:
-    """Sky-subtraction quality numbers written to the apCframe headers (NSKIES,
-    SKYMED, SMEDABS, SLNRMS, SLNZRMS, SFULRMS).
+    """Quality of the sky subtraction, measured on the sky fibers.
+
+    Written to the headers as the cards in brackets.
+
+    Attributes
+    ----------
+    nskies : int
+        Number of sky fibers (NSKIES).
+    median_sky : float
+        Median sky level (SKYMED).
+    median_abs_residual : float
+        Median absolute residual of the sky fibers after subtraction
+        (SMEDABS).
+    line_rms : float
+        RMS of the residuals in the sky lines (SLNRMS).
+    line_zrms : float
+        Same, relative to the sky (SLNZRMS).
+    full_rms : float
+        RMS of all residuals (SFULRMS).
     """
     nskies: int
     median_sky: float
@@ -246,10 +270,83 @@ def sky_subtract(
     copy_frame: bool = True,
     return_metrics: bool = False,
 ) -> Any | tuple[Any, SkyMetrics] | tuple[Any, SkyMetrics, AirglowModel]:
-    """Subtract a weighted average of nearby sky fibers.
+    """Subtract the sky from every fiber of an exposure (IDL ``apskysub``).
 
-    ``SUBOPTION=1`` is the production nearest-fiber mode. ``SUBOPTION=2`` fits
-    the supplied APOGEE airglow line list using the Gauss-Hermite LSF.
+    Sky fibers are those on the APOGEE spectrograph with holetype OBJECT
+    and objtype SKY (or chosen by ``sky_selector``).  With ``force`` and
+    no sky fibers, the 31 faintest fibers are used.
+
+    ``suboption=1`` (production), for each fiber:
+
+    1. Candidate skies: sky fibers within 75 fiber numbers whose
+       neighbors are fainter than H = 9.5 (lowered in steps, down to 5,
+       until at least 2 qualify).  Skip the fiber if fewer than 2.  For
+       FPS data the FPI fibers (rows 75 and 225; 87 and 218 at LCO) are
+       skipped.
+    2. Take the 5 closest on the sky (a sky fiber never uses itself),
+       interpolate each to this fiber's wavelengths and average them with
+       inverse-variance weights.
+    3. Split this sky into continuum (251-pixel running median) and lines,
+       and scale the lines by the median fiber/sky ratio at the strongest
+       sky lines (> 10, 5 or 2 MAD; ratios within 0.5-1.5 when any).
+    4. Subtract.  The error is the fiber and sky errors in quadrature.
+       Pixels with no sky get flux 0, error ``BADERR`` and NOSKY; in
+       star fibers, pixels where the smoothed sky lines exceed 1.5x the
+       star's continuum (and 100 counts x EXPTIME/373 s) get SIG_SKYLINE.
+
+    ``suboption=2``: the airglow lines (``airglow`` list) are fit in the
+    sky fibers with the Gauss-Hermite LSF, their strength is modeled as a
+    2-D polynomial over the focal plane (zeta, eta), and a model sky is
+    made and subtracted for each fiber.  The model coefficients go in the
+    header as SKPR<species>_<n> and SKER<species>_<n>.
+
+    The quality metrics (:class:`SkyMetrics`) are added to the headers.
+
+    Parameters
+    ----------
+    frame : VisitFrame or dict
+        Exposure with, per chip, flux, err, mask, wavelength, lsfcoef,
+        wcoef and header, plus ``shift``.
+    plugmap : dict or object
+        Plugmap with ``mjd`` and ``fiberdata`` (fiberid, spectrographid,
+        holetype, objtype, ra, dec, mag; zeta and eta for
+        ``suboption=2``).
+    suboption : {1, 2}, optional, keyword-only
+        Method, see above.  Default 1.
+    force : bool, optional, keyword-only
+        Use the faintest fibers if there are no sky fibers.  Default
+        False.
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"`` (FPI fiber rows).  Default
+        ``"apo25m"``.
+    sky_selector : callable, optional, keyword-only
+        ``sky_selector(fiberdata) -> bool array`` choosing sky fibers
+        instead of objtype SKY.
+    airglow : str, Path or table, optional, keyword-only
+        Airglow line list for ``suboption=2``.  Default
+        ``$APOGEE_DRP_DIR/data/skylines/airglow.txt``.
+    copy_frame : bool, optional, keyword-only
+        Work on a copy.  Default True; False changes ``frame`` in place.
+    return_metrics : bool, optional, keyword-only
+        Also return the metrics (and for ``suboption=2`` the airglow
+        model).  Default False.
+
+    Returns
+    -------
+    frame : VisitFrame or dict
+        Sky-subtracted exposure; each chip also gets ``sky``, ``skyerr``
+        and ``skyscale`` (sky-line scale of the last fiber).
+    metrics : SkyMetrics
+        Only with ``return_metrics``.
+    airglow_model : AirglowModel
+        Only with ``return_metrics`` and ``suboption=2``.
+
+    Raises
+    ------
+    ValueError
+        If ``suboption`` is not 1 or 2, no airglow list is found, there
+        are no sky fibers, the frame is incomplete, or (``suboption=2``)
+        no lines could be fit.
     """
 
     # suboption 1: nearest sky fibers (APSKYSUB default); 2: plate-wide airglow

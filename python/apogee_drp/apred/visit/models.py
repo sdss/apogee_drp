@@ -1,4 +1,9 @@
-"""Canonical in-memory data models for visit reduction."""
+"""In-memory frames used by the visit reduction.
+
+A :class:`VisitFrame` is one exposure (or a combined visit) on the three
+detectors, each a :class:`ChipFrame`.  Arrays are (nfiber, npix): row i is
+fiber index i (fiber ID = 300 - i), as elsewhere in the Python pipeline.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +18,38 @@ CHIPS = ("a", "b", "c")
 
 @dataclass
 class ChipFrame:
-    """Arrays and metadata for one APOGEE detector chip."""
+    """Spectra and calibrations of one chip (a, b or c) of one frame.
+
+    Supports dict-style access (``chip["flux"]``, ``chip.get("sky")``);
+    ``error`` is an alias of ``err`` (IDL spelling).
+
+    Attributes
+    ----------
+    flux : ndarray, shape (nfiber, npix)
+        Spectra.
+    err : ndarray, shape (nfiber, npix)
+        1-sigma errors.  Bad pixels have a large value (``BADERR``).
+    mask : ndarray of int, shape (nfiber, npix)
+        PIXMASK bits.
+    header : astropy.io.fits.Header
+        Header of the chip file.
+    filename : str
+        File it was read from, if any.
+    wavelength : ndarray, shape (nfiber, npix), optional
+        Wavelengths in Angstroms (vacuum).
+    sky, skyerr : ndarray, optional
+        Sky spectrum subtracted, and its error.
+    telluric, telluricerr : ndarray, optional
+        Telluric absorption divided out, and its error.
+    wcoef : ndarray, shape (nfiber, ncoef), optional
+        Wavelength-solution coefficients per fiber.
+    lsfcoef : ndarray, shape (nfiber, ncoef), optional
+        LSF coefficients per fiber.
+    wavefile, lsffile : str, optional
+        Calibration files used.
+    wave_dir : str, optional
+        Directory of the wavelength calibration.
+    """
 
     flux: np.ndarray
     err: np.ndarray
@@ -67,7 +103,23 @@ class ChipFrame:
 
 @dataclass
 class VisitFrame:
-    """A three-chip exposure used throughout visit reduction."""
+    """One exposure, or a combined visit, on the three chips.
+
+    Index it with a chip letter or number (``frame["a"]``, ``frame[0]``,
+    ``frame["chipa"]``), a field name, or a key of ``metadata``.
+    Iterating gives the chips in order a, b, c.
+
+    Attributes
+    ----------
+    chipa, chipb, chipc : ChipFrame
+        The chips; a is the reddest, c the bluest.
+    shift : dict or astropy.table.Table
+        Dither-shift result (the SHIFT table of an apCframe).
+    tellstar : optional
+        Telluric-star fit results of the exposure.
+    metadata : dict
+        Anything else, e.g. the plugmap (``"plugmap"``).
+    """
 
     chipa: ChipFrame
     chipb: ChipFrame
@@ -129,7 +181,24 @@ class VisitFrame:
 
     @classmethod
     def from_mapping(cls, frame: Mapping[str, Any]) -> "VisitFrame":
-        """Convert a legacy visit-frame dictionary."""
+        """Build a VisitFrame from a dict (the older frame form).
+
+        Parameters
+        ----------
+        frame : Mapping
+            With the chips under ``"chipa"``/``"a"`` etc., each a
+            :class:`ChipFrame` or a dict of its fields, and optional
+            ``"shift"`` and ``"tellstar"``.  Other keys go to ``metadata``.
+
+        Returns
+        -------
+        frame : VisitFrame
+
+        Raises
+        ------
+        KeyError
+            If a chip is missing.
+        """
 
         def convert(name: str) -> ChipFrame:
             """Convert chip ``name`` of the mapping to a :class:`ChipFrame`."""

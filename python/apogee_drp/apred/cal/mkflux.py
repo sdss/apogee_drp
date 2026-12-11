@@ -1,5 +1,9 @@
 """Flux (fiber throughput) calibration (apFlux) builder from dome flats (IDL
 MKFLUX).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.fluxcal.build_flux`
+instead.
 """
 
 import os

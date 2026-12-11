@@ -1,4 +1,16 @@
-"""apPlate and apVisit products translated from ``apvisit_output.pro``."""
+"""Writing the apPlate and apVisit files (IDL ``apvisit_output.pro``).
+
+apPlate (one file per chip): the combined spectra of all 300 fibers of a
+visit, in the apCframe layout (HDUs 1-10: FLUX, ERROR, MASK,
+WAVELENGTH, SKY FLUX, SKY ERROR, TELLURIC, TELLURIC ERROR, WAVE
+COEFFICIENTS, LSF COEFFICIENTS), then PLUGMAP, PLUGMAP HEADER, SHIFT,
+PAIR and, if available, FLUX CONVERSION.
+
+apVisit (one file per star): the same arrays for one fiber, with the
+three chips as rows (shape (3, 4096)), fluxes in units of 1e-17
+erg/s/cm^2/A, and a header with the star's ID, coordinates, 2MASS
+magnitudes, S/N, VISITFLG and so on.
+"""
 
 from __future__ import annotations
 
@@ -29,7 +41,17 @@ STAR_BITS = StarBitMask()
 
 @dataclass
 class VisitProductResult:
-    """Files written by :func:`write_visit_products` and the fibers skipped."""
+    """What :func:`write_visit_products` wrote.
+
+    Attributes
+    ----------
+    plate_files : list of str
+        The apPlate files (empty for ``single``).
+    visit_files : list of str
+        The apVisit files.
+    skipped_fibers : list of int
+        Fiber IDs with no APOGEE plugmap entry.
+    """
     plate_files: list[str]
     visit_files: list[str]
     skipped_fibers: list[int]
@@ -189,7 +211,40 @@ def write_plate_products(
     software_version: str = "",
     overwrite: bool = True,
 ) -> list[str]:
-    """Write the three apPlate files and their legacy HDU sequence."""
+    """Write the combined visit spectra of all fibers as three apPlate files.
+
+    The HDU layout is in the module docstring.  Flux and error are kept
+    in the units of ``frame`` (approximately erg/s/cm^2/A after
+    :func:`~.flux.flux_calibrate`).
+
+    Parameters
+    ----------
+    frame : VisitFrame
+        Combined, flux-calibrated visit, (300, 4096) per chip when
+        dithered.  ``metadata["fluxcorr"]``, if present, is written as
+        FLUX CONVERSION.
+    plugmap : dict or object
+        Plugmap with ``fiberdata``.
+    shiftstr : sequence of ShiftRecord or table
+        Dither shifts of the exposures (SHIFT HDU).
+    pairstr : sequence of DitherPair or table, or None
+        The dither pairs (PAIR HDU).
+    files : sequence of str or Path
+        apPlate file names for chips a, b, c.
+    telescope : str, optional, keyword-only
+        Telescope written to the header.  Default ``"apo25m"``.
+    reduction_version : str, optional, keyword-only
+        Reduction version (APRED card).
+    software_version : str, optional, keyword-only
+        Pipeline version (V_APRED card).
+    overwrite : bool, optional, keyword-only
+        Overwrite existing files.  Default True.
+
+    Returns
+    -------
+    written : list of str
+        The files written.
+    """
 
     if len(files) != 3:
         raise ValueError("files must contain one apPlate filename per chip")
@@ -463,7 +518,44 @@ def build_visit_hdul(
     reduction_version: str = "",
     software_version: str = "",
 ) -> fits.HDUList:
-    """Build one in-memory apVisit file for a detector-row index."""
+    """Make the apVisit file of one fiber, in memory.
+
+    The arrays of the fiber on the three chips are stacked into (3, npix)
+    images; flux, error and sky are divided by 1e-17 (units of 1e-17
+    erg/s/cm^2/A).  The header has the target information from the
+    plugmap (OBJID, RA, DEC, J/H/KMAG, OBJTYPE), PLATE, MJD5, FIBERID,
+    TELESCOP, SNR (median S/N), HPLUS/HMINUS (H magnitude of fiber +1 / -1
+    minus this star's, 99.99 if none; for the bright-neighbor flags), RELFLUX/MTPFLUX, VISITFLG
+    (STARFLAG bits for bright neighbors, low S/N, etc.), FLUXFLAM,
+    SURVEY, APRED and V_APRED.
+
+    Parameters
+    ----------
+    frame : VisitFrame
+        Combined, flux-calibrated visit.
+    plugmap : dict or object
+        Plugmap with ``fiberdata`` and ``plateid``/``mjd``.
+    fiber_row : int
+        Detector row of the fiber (fiber ID = 300 - row).
+    survey : str, optional, keyword-only
+        SURVEY card.
+    relflux : array-like, optional, keyword-only
+        Relative fiber throughputs from the apFlux file, for RELFLUX and
+        MTPFLUX.
+    telescope : str, optional, keyword-only
+        Telescope written to the header.  Default ``"apo25m"``.
+    reduction_version : str, optional, keyword-only
+        Reduction version (APRED card).
+    software_version : str, optional, keyword-only
+        Pipeline version (V_APRED card).
+
+    Returns
+    -------
+    hdul : astropy.io.fits.HDUList
+        Primary header and FLUX, ERROR, MASK, WAVELENGTH, SKY FLUX, SKY
+        ERROR, TELLURIC, TELLURIC ERROR, WAVE COEFFICIENTS, LSF
+        COEFFICIENTS (and FLUX CONVERSION if available).
+    """
 
     chips, nfibers, _ = _validate_frame(frame)
     if not 0 <= fiber_row < nfibers:
@@ -702,7 +794,57 @@ def write_visit_products(
     software_version: str = "",
     overwrite: bool = True,
 ) -> VisitProductResult:
-    """Write plate products and all eligible STAR/HOT_STD visit spectra."""
+    """Write the apPlate files and one apVisit file per star of a visit.
+
+    apVisit files are written for fibers on the APOGEE spectrograph with
+    holetype OBJECT, objtype STAR or HOT_STD and a real 2MASS-style ID.
+
+    Parameters
+    ----------
+    frame : VisitFrame
+        Combined, flux-calibrated visit.
+    plugmap : dict or object
+        Plugmap with ``fiberdata``, ``mjd`` and ``plateid``.
+    shiftstr : sequence of ShiftRecord or table
+        Dither shifts (apPlate SHIFT HDU).
+    pairstr : sequence of DitherPair or table, or None
+        Dither pairs (apPlate PAIR HDU).
+    plate_files : sequence of str or Path, optional, keyword-only
+        apPlate file names for chips a, b, c.  Required unless ``single``.
+    visit_directory : str or Path, keyword-only
+        Directory for the apVisit files (created if needed).
+    visit_filename : callable, optional, keyword-only
+        ``visit_filename(fiber_id, object_id) -> file name``.  Default:
+        ``apVisit-<plate>-<mjd>-<fiber>.fits`` (the production backend
+        passes the ``ApLoad`` name,
+        ``apVisit-<apred>-<telescope>-<plate>-<mjd>-<fiber>.fits``).
+    single : bool, optional, keyword-only
+        1-m single-object data: no apPlate files, telescope apo1m.
+        Default False.
+    mjdfrac : float, optional, keyword-only
+        Fractional MJD for the default apVisit name (1-m data).
+    survey : str, optional, keyword-only
+        SURVEY card.
+    relflux : array-like, optional, keyword-only
+        Relative fiber throughputs (RELFLUX and MTPFLUX cards).
+    telescope : str, optional, keyword-only
+        Telescope written to the header.  Default ``"apo25m"``.
+    reduction_version : str, optional, keyword-only
+        Reduction version (APRED card).
+    software_version : str, optional, keyword-only
+        Pipeline version (V_APRED card).
+    overwrite : bool, optional, keyword-only
+        Overwrite existing files.  Default True.
+
+    Returns
+    -------
+    result : VisitProductResult
+
+    Raises
+    ------
+    ValueError
+        If ``plate_files`` is missing and not ``single``.
+    """
 
     _, nfibers, _ = _validate_frame(frame)
     plate_written: list[str] = []

@@ -27,9 +27,36 @@ __all__ = ["build_littrow", "make_littrow_mask", "subtract_scattered_light"]
 
 def subtract_scattered_light(image, *, x_range=(100, 1948),
                              bottom_rows=(5, 11), top_rows=(2038, 2043)):
-    """Subtract the constant edge background used by ``scat_remove,/scat=1``.
+    """Subtract one scattered-light level measured at the top and bottom.
 
-    Bounds follow IDL's inclusive convention. The input is not modified.
+    Python version of IDL ``scat_remove,/scat=1``.  The level is the mean
+    of the median of a band of rows at the bottom of the chip and the
+    median of a band at the top, where there are no fibers.  NaNs are
+    ignored.  All ranges are inclusive, as in IDL.
+
+    Parameters
+    ----------
+    image : array-like, shape (ny, nx)
+        2-D image (e.g. ap2D flux of chip b).  Not changed.
+    x_range : tuple of 2 int, optional, keyword-only
+        First and last column of both bands.  Default (100, 1948).
+    bottom_rows : tuple of 2 int, optional, keyword-only
+        First and last row of the bottom band.  Default (5, 11).
+    top_rows : tuple of 2 int, optional, keyword-only
+        First and last row of the top band.  Default (2038, 2043).
+
+    Returns
+    -------
+    image : ndarray of float, shape (ny, nx)
+        The image minus the level.
+    level : float
+        The subtracted level.
+
+    Raises
+    ------
+    ValueError
+        If the image is not 2-D, a band falls outside it, or a band has no
+        finite pixels.
     """
     flux = np.asarray(image, dtype=float).copy()
     if flux.ndim != 2:
@@ -69,7 +96,57 @@ def _fill_nonfinite_nearest(values):
 def make_littrow_mask(flux, model, pixel_mask=None, *, threshold=10.0,
                       median_width=20, search_columns=(1200, 1500),
                       output_columns=(1250, 1450), bad_pixel_bits=None):
-    """Detect positive residuals and place them in the Littrow mask band."""
+    """Find the Littrow ghost from the residuals of a PSF-model fit.
+
+    Python version of the detection in IDL ``mklittrow.pro``.  The Littrow
+    ghost is light reflected back through the spectrograph that shows up
+    as a broad extra feature on chip b around columns 1250-1450.  It is
+    found as positive residuals of the data about the extraction model.
+
+    1. Set bad pixels (``bad_pixel_bits`` in ``pixel_mask``) to NaN.
+    2. Within ``search_columns``, take data - model and fill NaNs with the
+       nearest finite pixel.
+    3. Median filter the residual with a ``median_width`` x
+       ``median_width`` box, and flag pixels where it is above
+       ``threshold``.
+    4. Copy the flags for ``output_columns`` only into the output mask.
+       Using a wider search region avoids edge effects in the filter.
+
+    Parameters
+    ----------
+    flux : array-like, shape (ny, nx)
+        ap2D flux of chip b after scattered light removal.
+    model : array-like, shape (ny, nx)
+        Extraction model of the same image (ap2Dmodel), i.e. the fitted
+        fiber profiles without the ghost.
+    pixel_mask : array-like of int, shape (ny, nx), optional
+        ap2D pixel mask.  Default None.
+    threshold : float, optional, keyword-only
+        Smallest smoothed residual, in counts, that is flagged.
+        Default 10.
+    median_width : int, optional, keyword-only
+        Median filter box size in pixels.  Default 20.
+    search_columns : tuple of 2 int, optional, keyword-only
+        First and last column (inclusive) used to compute residuals.
+        Default (1200, 1500).
+    output_columns : tuple of 2 int, optional, keyword-only
+        First and last column (inclusive) where flags are kept.  Must be
+        inside ``search_columns``.  Default (1250, 1450).
+    bad_pixel_bits : int, optional, keyword-only
+        Mask bits that mark a pixel bad.  Default
+        ``PixelBitMask().badval()``.
+
+    Returns
+    -------
+    mask : ndarray of int16, shape (ny, nx)
+        1 where the ghost was detected, otherwise 0.
+
+    Raises
+    ------
+    ValueError
+        If the arrays do not match, ``median_width`` < 1, the column
+        ranges are invalid, or the search region has no finite pixels.
+    """
     image = np.asarray(flux, dtype=float).copy()
     model = np.asarray(model, dtype=float)
     if image.ndim != 2 or model.shape != image.shape:
@@ -163,7 +240,70 @@ def build_littrow(frameid, *, apred="daily", telescope="apo25m",
                    fiberid=None, threshold=10.0, median_width=20,
                    clobber=False, unlock=False, verbose=False,
                    keep_auxiliary=True):
-    """Build the chip-b Littrow ghost mask from one calibration exposure."""
+    """Build the Littrow ghost mask (apLittrow) for chip b.
+
+    Python version of IDL ``mklittrow.pro``.  ``makecal("littrow",
+    frameid)`` and ``makecal --littrow <frameid>`` call it with the
+    calibrations valid at the exposure's MJD.  ap3d uses the mask to flag
+    LITTROW_GHOST pixels in later exposures.
+
+    1. Builds the PSF of the exposure itself (:func:`~.psfcal.build_psf`,
+       always remade, with 200-column smoothing).
+    2. Extracts chip b with that PSF (``ap2d.ap2dproc``, empirical PSF
+       extraction) to get the model image.
+    3. Subtracts the scattered light level from the ap2D image
+       (:func:`subtract_scattered_light`).
+    4. Detects the ghost as positive residuals about the model
+       (:func:`make_littrow_mask`) and writes the mask.
+    5. If ``keep_auxiliary``, moves the PSF, extraction and model files
+       made along the way into the littrow directory, so they do not get
+       mixed up with the regular PSF and 1D products.
+
+    Parameters
+    ----------
+    frameid : int
+        Exposure number of a dome or quartz flat in which the ghost is
+        visible.  Also the Littrow ID.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    darkid, flatid, bpmid, sparseid, fiberid : int, optional, keyword-only
+        Calibrations passed to :func:`~.psfcal.build_psf`.  ``sparseid``
+        is required there.
+    threshold : float, optional, keyword-only
+        Detection threshold in counts; see :func:`make_littrow_mask`.
+        Default 10.
+    median_width : int, optional, keyword-only
+        Median filter size; see :func:`make_littrow_mask`.  Default 20.
+    clobber : bool, optional, keyword-only
+        Rebuild even if the mask exists.  Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+    keep_auxiliary : bool, optional, keyword-only
+        Move the intermediate files into the littrow directory (True) or
+        leave them where they were written (False).  Default True.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Notes
+    -----
+    Writes ``<p>Littrow-b-<frameid>.fits`` in ``cal/<instrument>/
+    littrow/``: an int16 2048x2048 mask (1 = ghost), with EXTNAME =
+    LITTROW MASK, APRED, LITID (the exposure) and SCATLEV (the subtracted
+    scattered light level) in the header.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.littrow import build_littrow
+    >>> build_littrow(13400052, darkid=15640003, flatid=2410013,   # doctest: +SKIP
+    ...               bpmid=15640003, sparseid=2410059, fiberid=53920003)
+    """
     frameid = int(frameid)
     load = apload.ApLoad(apred=apred, telescope=telescope)
     with product_build_lock(load, "littrow", frameid, clobber=clobber,

@@ -23,8 +23,18 @@ from .models import ChipFrame, VisitFrame
 
 @dataclass
 class CombinedSpectrum:
-    """Flux, error and mask of one combined fiber, and the summed
-    normalization.
+    """Result of :func:`combine_spectra` for one fiber and chip.
+
+    Attributes
+    ----------
+    flux : ndarray, shape (npix,)
+        Combined flux, on the scale of the summed exposures.
+    error : ndarray, shape (npix,)
+        Its 1-sigma error.  ``BADERR`` where no input was good.
+    mask : ndarray of int, shape (npix,)
+        OR of the input masks, plus BADPIX where no input was good.
+    scale_sum : ndarray, shape (npix,)
+        Sum of the input continua (``scales``) the result was multiplied by.
     """
     flux: np.ndarray
     error: np.ndarray
@@ -60,10 +70,39 @@ def sinc_interlaced(
     err1: Any | None = None,
     err2: Any | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Interlaced sinc interpolation from ``sincinterlaced.pro``.
+    """Interpolate two interlaced, undersampled spectra to a new shift.
 
-    The second returned array is a variance, matching the IDL ``ERROUT``
-    keyword—not a standard deviation.
+    Python version of IDL ``sincinterlaced.pro``.  Two spectra of the
+    same source offset by ``shift`` pixels together sample it on a finer
+    grid.  The value at pixel positions shifted by ``outshift`` is found
+    by convolving each spectrum with the matching kernel of the
+    interlaced-sampling sinc formula (21 pixels, damped by a Gaussian of
+    width 3.25 pixels).  If ``outshift`` equals ``shift`` or 0, the
+    corresponding input is returned unchanged.
+
+    Parameters
+    ----------
+    arr1, arr2 : array-like, shape (npix,)
+        The two spectra.  ``arr1`` is the one at 0 when ``shift`` < 0.
+    shift : float
+        Offset between the spectra in pixels (fraction of a pixel).
+    outshift : float
+        Position of the output samples, in pixels.
+    err1, err2 : array-like, shape (npix,), optional, keyword-only
+        1-sigma errors of the spectra.  Both are needed for a variance.
+
+    Returns
+    -------
+    output : ndarray, shape (npix,)
+        Interpolated spectrum.
+    variance : ndarray or None
+        Its **variance** (not the error, as IDL ``ERROUT``), or None
+        without errors.
+
+    Raises
+    ------
+    ValueError
+        If the spectra are not 1-D of the same length.
     """
 
     first = np.asarray(arr1)
@@ -136,10 +175,44 @@ def interlace_pair(
     scale2: Any | None = None,
     npad: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Sinc-interlace one dither pair onto a half-pixel grid.
+    """Combine one dither pair into a spectrum with twice as many pixels.
 
-    Inputs are one-dimensional spectra.  `flux1` is the left spectrum and
-    `flux2` the right spectrum, matching the naming inside APDITHERCOMB.
+    The even output pixels are the pair interpolated (with
+    :func:`sinc_interlaced`) to ``-absolute_shift`` and the odd pixels to
+    ``0.5 - absolute_shift``, so the output is on a grid of half pixels
+    aligned with the reference exposure.
+
+    Parameters
+    ----------
+    flux1, flux2 : array-like, shape (npix,)
+        The two spectra (APDITHERCOMB's names: 1 is the left spectrum, 2
+        the right), normally already divided by their continua.
+    error1, error2 : array-like, shape (npix,)
+        Their 1-sigma errors.
+    shift : float, keyword-only
+        Shift of spectrum 1 relative to spectrum 2, in pixels.
+    absolute_shift : float, optional, keyword-only
+        Shift of spectrum 1 relative to the visit's reference exposure.
+        Default 0.
+    scale1, scale2 : array-like, shape (npix,), optional, keyword-only
+        Continua the spectra were divided by.  If both are given, the
+        output is multiplied by their mean (interpolated to the half
+        pixels), restoring the flux level of one exposure.
+    npad : int, optional, keyword-only
+        Pixels of edge padding added before the convolution, to reduce
+        edge effects.  Default 0.
+
+    Returns
+    -------
+    flux : ndarray, shape (2*npix,)
+        Interlaced spectrum.
+    error : ndarray, shape (2*npix,)
+        Its 1-sigma error.
+
+    Raises
+    ------
+    ValueError
+        If the inputs are not 1-D of the same length.
     """
 
     f1 = np.asarray(flux1)
@@ -207,11 +280,48 @@ def combine_spectra(
     global_weight: bool = False,
     bad_mask: int = 0,
 ) -> CombinedSpectrum:
-    """Combine fully sampled dither pairs using the IDL weighting equations.
+    """Combine several spectra of one fiber by weighted mean (APDITHERCOMB).
 
-    Arrays have shape ``(nspec, npix)``.  Flux and errors are normalized by
-    `scales`, combined, then multiplied by the *sum* of the continua because
-    APDITHERCOMB sums exposure flux rather than returning a mean exposure.
+    Each spectrum and its error are divided by its continuum (``scales``);
+    pixels that are nonfinite, have error <= 0 or a ``bad_mask`` bit are
+    left out; the rest are averaged with inverse-variance weights.  The
+    result is multiplied by the *sum* of the continua, so it is the
+    total flux of all exposures, as APDITHERCOMB returns (not a mean
+    exposure).
+
+    Parameters
+    ----------
+    flux, error : array-like, shape (nspec, npix)
+        Spectra and 1-sigma errors, one row per input.
+    mask : array-like of int, shape (nspec, npix)
+        PIXMASK of each.
+    scales : array-like, shape (nspec, npix), optional, keyword-only
+        Continuum of each spectrum.  Default: all 1 (no normalization; the
+        result is then nspec times the mean).
+    global_weight : bool, optional, keyword-only
+        Weight each spectrum by 1 / (its median normalized error)**2
+        instead of per pixel.  Default False.
+    bad_mask : int, optional, keyword-only
+        PIXMASK bits to leave out.  Default 0 (only invalid values).
+
+    Returns
+    -------
+    combined : CombinedSpectrum
+
+    Raises
+    ------
+    ValueError
+        If the shapes do not match.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> r = combine_spectra(np.array([[1.0, 2.0], [3.0, 2.0]]),
+    ...                     np.ones((2, 2)), np.zeros((2, 2), int))
+    >>> r.flux                        # 2 x mean, as scales are 1
+    array([4., 4.])
+    >>> r.error
+    array([1.41421356, 1.41421356])
     """
 
     values = np.asarray(flux)
@@ -269,7 +379,23 @@ def combine_spectra(
 
 
 def convert_wcoef_to_half_pixel(wcoef: Any) -> np.ndarray:
-    """Convert PIX2WAVE coefficients from native to dither-combined pixels."""
+    """Convert wavelength coefficients from native to half-pixel numbering.
+
+    The dither-combined spectra have twice as many pixels, so pixel x of
+    an exposure is pixel 2x of the combined spectrum.  The offsets and
+    period of the :func:`pix2wave` model are doubled and polynomial
+    coefficient k is divided by 2**k.
+
+    Parameters
+    ----------
+    wcoef : array-like, shape (..., ncoef)
+        :func:`pix2wave` coefficients (last axis), e.g. (nfiber, 14).
+
+    Returns
+    -------
+    wcoef2 : ndarray
+        Same shape, for the half-pixel grid.
+    """
 
     output = np.asarray(wcoef).copy()
     output[..., 0] *= 2
@@ -282,10 +408,25 @@ def convert_wcoef_to_half_pixel(wcoef: Any) -> np.ndarray:
 
 
 def convert_lsf_to_half_pixel(lsfcoef: Any) -> np.ndarray:
-    """Convert Gauss-Hermite LSF coefficients to half-pixel sampling.
+    """Convert Gauss-Hermite LSF coefficients to half-pixel numbering.
 
-    This implements the core GH component of the IDL conversion.  Wing
-    parameters are also converted when their encoded layout is present.
+    Same idea as :func:`convert_wcoef_to_half_pixel` for the LSF: the
+    widths and the polynomial coefficients in pixel are rescaled for
+    pixels half as wide, and the binning (first parameter) and pixel
+    offset are doubled.  Rows whose binning is not 1 (already
+    converted) are left alone.  Wing parameters are converted when
+    present.
+
+    Parameters
+    ----------
+    lsfcoef : array-like, shape (..., ncoef)
+        LSF coefficient rows in the apLSF layout (last axis), e.g.
+        (nfiber, ncoef).
+
+    Returns
+    -------
+    lsfcoef2 : ndarray
+        Same shape, for the half-pixel grid.
     """
 
     output = np.asarray(lsfcoef).copy()
@@ -331,7 +472,23 @@ def convert_lsf_to_half_pixel(lsfcoef: Any) -> np.ndarray:
 
 
 def pix2wave(pixels: Any, coefficients: Any) -> np.ndarray:
-    """Evaluate the APOGEE ``PIX2WAVE.PRO`` wavelength model."""
+    """Wavelengths of pixels from APOGEE wavelength coefficients (``pix2wave.pro``).
+
+    With xb = x + c0, the wavelength is
+    c1 * (sin((xb + c2) / c3 * pi/180) + c4) + sum_k c(6+k) * ((xb + c5)/3000)**k.
+
+    Parameters
+    ----------
+    pixels : array-like
+        Pixel positions (0-based, may be fractional).
+    coefficients : array-like, shape (ncoef,)
+        Coefficients of one fiber (a row of the WCOEF extension).
+
+    Returns
+    -------
+    wavelength : ndarray of float64
+        Wavelengths in Angstroms, same shape as ``pixels``.
+    """
 
     x = np.asarray(pixels, dtype=np.float64)
     pars = np.asarray(coefficients, dtype=np.float64)
@@ -353,12 +510,32 @@ def estimate_continuum(
     smooth_width: int = 100,
     positive: bool = True,
 ) -> np.ndarray:
-    """Approximate IDL ``SMOOTH(MEDFILT1D(...,501,EDGE=2),100,/NAN)``.
+    """Smooth continuum of a spectrum: running median then boxcar.
 
-    Masked samples are linearly filled before the edge-replicated median
-    filter.  This is deterministic and close to IDL; golden-data comparison
-    will determine whether IDL's exact NaN-window behavior needs a custom
-    implementation.
+    Like IDL ``SMOOTH(MEDFILT1D(flux,501,EDGE=2),100,/NAN)``.  Bad pixels
+    are first filled by linear interpolation; the median width is cut to
+    the (odd) spectrum length for short spectra.  IDL's exact handling of
+    NaNs inside the window may differ slightly.
+
+    Parameters
+    ----------
+    flux : array-like, shape (npix,)
+        Spectrum.
+    mask : array-like of int, optional
+        PIXMASK; pixels with a ``bad_mask`` bit are treated as bad.
+    bad_mask : int, optional, keyword-only
+        PIXMASK bits treated as bad.  Default 0.
+    median_width : int, optional, keyword-only
+        Running-median width in pixels.  Default 501.
+    smooth_width : int, optional, keyword-only
+        Boxcar width in pixels.  Default 100.
+    positive : bool, optional, keyword-only
+        Return all ones if any of the continuum is negative.  Default True.
+
+    Returns
+    -------
+    continuum : ndarray, shape (npix,)
+        All ones if every pixel is bad.
     """
 
     values = np.asarray(flux)
@@ -488,7 +665,64 @@ def interlace_frame_pair(
     bad_mask: int = 0x40FF,
     mask_thresholds: Any | None = None,
 ) -> VisitFrame:
-    """Interlace all chips and fibers for one APDITHERCOMB pair."""
+    """Combine one dither pair, all fibers and chips, onto the half-pixel grid.
+
+    The pair part of IDL ``apdithercomb.pro``.  For each fiber and chip:
+
+    1. Take the shifts from the per-chip shift fits (CHIPFIT, linear in
+       fiber): of exposure 1 relative to the reference exposure, and of
+       exposure 2 relative to exposure 1.
+    2. Find each spectrum's continuum (:func:`estimate_continuum`).  With
+       ``median_scale``, bad pixels are replaced by the smoothed flux and
+       error so they do not spread through the sinc kernel.  If either
+       continuum is negative, both are set to 1.  Non-sky fibers are
+       divided by their continua (unless ``no_scale``).
+    3. Interlace with :func:`interlace_pair`; combine the masks; give
+       pixels with a ``bad_mask`` bit 10x larger errors; flag VERY_NEGATIVE
+       where flux < -5 sigma.
+    4. Compute the wavelengths of the half pixels (mean of both
+       exposures if ``average_wave``) and refit the cubic part of the
+       wavelength coefficients.  Interlace the sky and telluric arrays.
+
+    Finally the wavelength and LSF coefficients are converted to the
+    half-pixel grid.
+
+    Parameters
+    ----------
+    frames : list of VisitFrame
+        All calibrated exposures of the visit.
+    pair : DitherPair
+        The pair; ``pair.index`` are positions in ``frames``.
+    reference_index : int, keyword-only
+        Position in ``frames`` of the reference exposure.
+    fiber_types : array-like of str, optional, keyword-only
+        Object type of each fiber row; ``"SKY"`` fibers are not
+        continuum-normalized.  Default: none are sky.
+    no_scale : bool, optional, keyword-only
+        Do not normalize by the continuum.  Default False.
+    median_scale : bool, optional, keyword-only
+        Fill bad pixels with the smoothed spectrum first (APDITHERCOMB
+        ``/median``).  Default True.
+    new_error : bool, optional, keyword-only
+        Kept for the IDL keyword; not used.
+    npad : int, optional, keyword-only
+        Edge padding for the interpolation.  Default 50.
+    average_wave : bool, optional, keyword-only
+        Average the wavelengths of the two exposures.  Default True.
+    bad_mask : int, optional, keyword-only
+        PIXMASK bits treated as bad.  Default 0x40FF: BADPIX, CRPIX,
+        SATPIX, UNFIXABLE, BADDARK, BADFLAT, BADERR, NOSKY and
+        NOT_ENOUGH_PSF.
+    mask_thresholds : array-like, shape (16,), optional, keyword-only
+        For each mask bit: the bit is interpolated onto the half-pixel
+        grid like a flux, and output pixels where it exceeds the
+        threshold get the bit.  Default 0.1 for all.
+
+    Returns
+    -------
+    combined : VisitFrame
+        The pair's spectra, (nfiber, 2*npix) per chip.
+    """
 
     frame1 = frames[int(pair.index[0])]
     frame2 = frames[int(pair.index[1])]
@@ -645,7 +879,45 @@ def combine_pair_frames(
     average_wave: bool = True,
     bad_mask: int = 0x40FF,
 ) -> VisitFrame:
-    """Combine all fully sampled pair frames into the visit frame."""
+    """Combine the interlaced pairs (or undithered exposures) of a visit.
+
+    The last part of IDL ``apdithercomb.pro``.  For each fiber and chip
+    the spectra are combined with :func:`combine_spectra`, after dividing
+    non-sky fibers by their continua (:func:`estimate_continuum`), so the
+    result is the total flux of all inputs.  Sky and errors are summed,
+    the telluric spectrum and (if ``average_wave``) wavelengths averaged,
+    and the cubic part of the wavelength coefficients refit.  A single
+    input is returned as a copy.
+
+    Parameters
+    ----------
+    pair_frames : list of VisitFrame
+        The frames to combine, all on the same pixel grid.
+    fiber_types : array-like of str, optional, keyword-only
+        Object type of each fiber row; ``"SKY"`` fibers are not
+        continuum-normalized.  Default: none are sky.
+    no_scale : bool, optional, keyword-only
+        Do not normalize by the continuum.  Default False.
+    median_scale : bool, optional, keyword-only
+        Kept for the IDL keyword; not used here.
+    global_weight : bool, optional, keyword-only
+        One weight per input (see :func:`combine_spectra`).  Default False.
+    average_wave : bool, optional, keyword-only
+        Average the wavelengths.  Default True.
+    bad_mask : int, optional, keyword-only
+        PIXMASK bits treated as bad.  Default 0x40FF: BADPIX, CRPIX,
+        SATPIX, UNFIXABLE, BADDARK, BADFLAT, BADERR, NOSKY and
+        NOT_ENOUGH_PSF.
+
+    Returns
+    -------
+    combined : VisitFrame
+
+    Raises
+    ------
+    ValueError
+        If ``pair_frames`` is empty.
+    """
 
     if not pair_frames:
         raise ValueError("no pair frames")
@@ -716,7 +988,61 @@ def dither_combine(
     average_wave: bool = True,
     bad_mask: int = 0x40FF,
 ) -> tuple[VisitFrame, list[DitherPair] | None]:
-    """High-level native Python equivalent of ``APDITHERCOMB``."""
+    """Combine the exposures of a visit into one spectrum per fiber (APDITHERCOMB).
+
+    - One exposure: returned as is, with no pairs.
+    - ``no_dither``: the exposures are combined directly with
+      :func:`combine_pair_frames`, keeping the native pixel grid.
+    - Otherwise: the exposures are paired (:func:`~.dither.find_dither_pairs`
+      with ``snsort=True``), each pair is interlaced onto the half-pixel
+      grid (:func:`interlace_frame_pair`) relative to the first exposure of
+      the first pair, and the pairs are combined
+      (:func:`combine_pair_frames`).  The output has 2 x 2048 = 4096
+      pixels per chip.
+
+    The combination is described in the header (frames, pairs, shifts).
+
+    Parameters
+    ----------
+    frames : list of VisitFrame
+        Calibrated (apCframe) exposures.
+    shifts : sequence of ShiftRecord
+        Dither shift of each frame, same order.
+    fiber_types : array-like of str, optional, keyword-only
+        Object type of each fiber row; ``"SKY"`` fibers are not
+        continuum-normalized.  Default: none are sky.
+    no_dither : bool, optional, keyword-only
+        The visit is not dithered.  Default False.
+    no_scale : bool, optional, keyword-only
+        Do not normalize by the continuum.  Default False.
+    median_scale : bool, optional, keyword-only
+        See :func:`interlace_frame_pair`.  Default True.
+    new_error : bool, optional, keyword-only
+        Kept for the IDL keyword; not used.
+    npad : int, optional, keyword-only
+        Edge padding for the interpolation.  Default 50.
+    global_weight : bool, optional, keyword-only
+        One weight per input.  Default False.
+    average_wave : bool, optional, keyword-only
+        Average the wavelengths of the inputs.  Default True.
+    bad_mask : int, optional, keyword-only
+        PIXMASK bits treated as bad.  Default 0x40FF: BADPIX, CRPIX,
+        SATPIX, UNFIXABLE, BADDARK, BADFLAT, BADERR, NOSKY and
+        NOT_ENOUGH_PSF.
+
+    Returns
+    -------
+    combined : VisitFrame
+        The visit spectra.
+    pairs : list of DitherPair or None
+        The pairs used, None if not dithered or only one exposure.
+
+    Raises
+    ------
+    ValueError
+        If ``frames`` and ``shifts`` differ in length, or no pairs can be
+        made.
+    """
 
     if len(frames) != len(shifts):
         raise ValueError("frames and shifts must have the same length")

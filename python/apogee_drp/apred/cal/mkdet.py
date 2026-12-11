@@ -1,5 +1,9 @@
 """Detector calibration (apDetector) builder: gain, read noise and linearity
 (IDL MKDET).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.detector.build_detector`
+instead.
 """
 
 import os

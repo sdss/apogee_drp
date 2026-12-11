@@ -1,5 +1,9 @@
 """Bad-pixel mask (apBPM) builder: combine the dark and flat masks and the
 known bad rows into one mask (IDL MKBPM).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.bpm.build_bpm`
+instead.
 """
 
 import os

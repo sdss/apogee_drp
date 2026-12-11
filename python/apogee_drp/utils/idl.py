@@ -104,6 +104,25 @@ def mad(values: Any, zero: bool = False, axis: int | None = None) -> Any:
 
     Note the 1.4826 factor: a plain ``median(|x - median(x)|)`` is about 0.67
     of this, so thresholds such as ``2.5 * mad`` come out much tighter.
+
+    Parameters
+    ----------
+    values : array-like
+        Data.
+    zero : bool, optional
+        Deviations about zero instead of the median.  Default False.
+    axis : int, optional
+        Axis along which to compute.  Default None (all values).
+
+    Returns
+    -------
+    sigma : float or ndarray
+        Float for ``axis=None``, else an array.
+
+    Examples
+    --------
+    >>> mad([1.0, 2.0, 3.0, 4.0, 100.0])
+    1.4826
     """
     data = np.asarray(values, dtype=np.float64)
     if data.size == 1:
@@ -225,6 +244,22 @@ def smooth(values: Any, width: int) -> np.ndarray:
     A boxcar of odd width (an even width is increased by one, as in IDL); the
     first and last ``width/2`` points are returned unchanged.  A floating
     input keeps its dtype.
+
+    Parameters
+    ----------
+    values : array-like, shape (n,)
+        Data.
+    width : int
+        Boxcar width.  Widths < 3 or longer than the data return a copy.
+
+    Returns
+    -------
+    smoothed : ndarray, shape (n,)
+
+    Examples
+    --------
+    >>> smooth([0.0, 0.0, 3.0, 0.0, 0.0], 3)
+    array([0., 1., 1., 1., 0.])
     """
     data = _float_array(values)
     width = int(width)
@@ -308,6 +343,25 @@ def convol(
     Note this is the unnormalized sum IDL returns: near the edges and around
     NaNs the kernel is truncated, not renormalized.  With ``ignore_nan=False``
     NaNs propagate (no ``/NAN``).
+
+    Parameters
+    ----------
+    values : ndarray, shape (n,)
+        Data.
+    kernel : ndarray, shape (k,)
+        Kernel, centered on element ``k // 2``.  It is not flipped (IDL
+        CONVOL is a correlation).
+    ignore_nan : bool, optional, keyword-only
+        Skip NaN values.  Default True.
+
+    Returns
+    -------
+    result : ndarray of float64, shape (n,)
+
+    Examples
+    --------
+    >>> convol([1.0, 2.0, 3.0], [1.0, 1.0, 1.0])
+    array([3., 6., 5.])
     """
 
     values = np.asarray(values, dtype=np.float64)
@@ -329,8 +383,23 @@ def convol(
     return output
 
 def round_half_away(value: float) -> int:
-    """IDL ``ROUND`` of a scalar: halves are rounded away from zero
-    (Python's ``round`` rounds halves to even)."""
+    """Round a number as IDL ``ROUND``: halves away from zero.
+
+    Python's ``round`` and ``np.round`` round halves to even.
+
+    Parameters
+    ----------
+    value : float
+
+    Returns
+    -------
+    rounded : int
+
+    Examples
+    --------
+    >>> round_half_away(2.5), round_half_away(-2.5), round(2.5)
+    (3, -3, 2)
+    """
     return int(np.sign(value) * np.floor(abs(value) + 0.5))
 
 
@@ -339,8 +408,29 @@ def mmm(sky_vector, highbad=None, minsky=20, maxiter=50):
 
     The arithmetic follows IDL's types (float32 scalars, double sums,
     single-precision TOTAL for the median window), because MMM can be
-    numerically unstable in pathological boxes. Returns ``(skymod, sigma)``;
-    ``sigma`` is -1 when MMM fails.
+    numerically unstable in pathological boxes.
+
+    MMM estimates the mode of a sky distribution with bright outliers
+    (stars): it iteratively clips the values about the median and
+    estimates the mode as 3 x median - 2 x mean.
+
+    Parameters
+    ----------
+    sky_vector : array-like
+        Sky values (any shape; flattened).
+    highbad : float, optional
+        Values at or above this are bad.  Default None.
+    minsky : int, optional
+        Fewest values needed.  Default 20.
+    maxiter : int, optional
+        Most iterations.  Default 50.
+
+    Returns
+    -------
+    skymod : float
+        Sky mode, NaN on failure.
+    sigma : float
+        Standard deviation of the sky, -1 on failure.
     """
     f4 = np.float32
     sky = np.sort(np.asarray(sky_vector, dtype=np.float32).ravel())

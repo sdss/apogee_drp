@@ -1,4 +1,9 @@
-"""Build APOGEE superdark calibration products."""
+"""Build APOGEE superdark calibration products.
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.dark.build_dark`
+instead.
+"""
 
 import os
 import tempfile

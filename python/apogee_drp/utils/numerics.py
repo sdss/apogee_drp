@@ -4,7 +4,26 @@ import numpy as np
 
 
 def median_absolute_deviation(values):
-    """Return the median absolute deviation of finite values."""
+    """Median absolute deviation of the finite values, without scaling.
+
+    Unlike :func:`apogee_drp.utils.idl.mad`, this is not multiplied by
+    1.4826 (multiply it to get a Gaussian sigma).
+
+    Parameters
+    ----------
+    values : array-like
+        Data; nonfinite values are ignored.
+
+    Returns
+    -------
+    mad : float
+        NaN if there are no finite values.
+
+    Examples
+    --------
+    >>> median_absolute_deviation([1.0, 2.0, 3.0, 4.0, 100.0])
+    1.0
+    """
     values = np.asarray(values, dtype=float)
     values = values[np.isfinite(values)]
     if values.size == 0:
@@ -14,9 +33,43 @@ def median_absolute_deviation(values):
 
 
 def robust_polyfit(x, y, degree, maxiter=5, clip=5.0):
-    """Fit a polynomial with iterative MAD clipping.
+    """Fit a polynomial, rejecting outliers by MAD clipping.
 
-    Coefficients use increasing-power ``numpy.polynomial`` ordering.
+    Fits, then drops points whose residual is more than ``clip`` times
+    the (unscaled) median absolute deviation of the residuals from their
+    median, and refits; stops after ``maxiter`` fits or when nothing
+    changes.
+
+    Parameters
+    ----------
+    x, y : array-like
+        Data, same shape (flattened).  Nonfinite pairs are ignored.
+    degree : int
+        Polynomial degree, >= 0.
+    maxiter : int, optional
+        Most clipping iterations.  Default 5.
+    clip : float, optional
+        Rejection threshold in MADs.  Default 5.
+
+    Returns
+    -------
+    coefficients : ndarray, shape (degree + 1,)
+        Constant term first (``numpy.polynomial.polynomial`` order).
+
+    Raises
+    ------
+    ValueError
+        If the shapes differ, an argument is invalid, or there are too
+        few finite points.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> x = np.arange(10.0)
+    >>> y = 1 + 2 * x
+    >>> y[3] = 50.0
+    >>> np.round(robust_polyfit(x, y, 1), 6)
+    array([1., 2.])
     """
     x = np.asarray(x, dtype=float).ravel()
     y = np.asarray(y, dtype=float).ravel()
@@ -90,7 +143,28 @@ def idl_robust_poly_fit(x, y, degree, maxiter=25):
     match it. Note IDL passes ``MEASURE_ERRORS=1/W^2``, so the effective
     least-squares weights are ``W^4``; this is reproduced. Only the
     NPTS < 10000 branch (initial plain least squares) and degree < 6
-    centring are implemented. Coefficients use increasing-power order.
+    centring are implemented.
+
+    Parameters
+    ----------
+    x, y : array-like
+        Data, same size, fewer than 10000 points.
+    degree : int
+        Polynomial degree, < 6.
+    maxiter : int, optional
+        Most reweighting iterations.  Default 25.
+
+    Returns
+    -------
+    coefficients : ndarray, shape (degree + 1,)
+        Constant term first.
+
+    Raises
+    ------
+    NotImplementedError
+        For 10000 or more points or degree >= 6.
+    ValueError
+        If too few points have weight for a fit.
     """
     eps, delta = 1.0e-20, 5.0e-7
     x = np.asarray(x, dtype=float).ravel()

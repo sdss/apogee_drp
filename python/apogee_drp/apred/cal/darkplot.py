@@ -10,7 +10,40 @@ import numpy as np
 
 
 def darkplot(dark, mask, darkfile, *, badmask=0):
-    """Create histogram, ratio, cumulative, and image diagnostics."""
+    """Make the diagnostic plots of a dark calibration (IDL ``darkplot``).
+
+    Writes a 2x2 figure: histograms of the dark counts at the middle
+    read and the last read (both minus read 1); the same on log axes; a
+    histogram of last/middle for pixels with > 100 counts at the middle
+    read (2 for a constant dark current); and the cumulative
+    distributions.  Also writes a grayscale image of the full dark,
+    clipped to -20..100 counts.
+
+    Parameters
+    ----------
+    dark : array-like, shape (ny, nx, nread)
+        Dark cube with reads on the last axis (``np.moveaxis(dark, 0, -1)``
+        of the DARK extension).
+    mask : array-like of int, shape (ny, nx)
+        Dark MASK.  Pixels with any ``badmask`` bit set are left out of
+        the ratio histogram.
+    darkfile : str or Path
+        Output base name, normally ``plots/<p>Dark-<chip>-<id>``.
+    badmask : int, optional, keyword-only
+        Mask bits to leave out of the ratio histogram.  Default 0 (none).
+
+    Returns
+    -------
+    plot_file : Path
+        ``<darkfile>.png``, the figure.
+    image_file : Path
+        ``<darkfile>2.jpg``, the image.
+
+    Raises
+    ------
+    ValueError
+        If ``dark`` is not 3-D or ``mask`` does not match it.
+    """
     cube = np.asarray(dark, dtype=float)
     mask = np.asarray(mask)
     if cube.ndim != 3 or mask.shape != cube.shape[:2]:

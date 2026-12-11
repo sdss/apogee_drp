@@ -1,4 +1,8 @@
 """Detector linearity calibration from an internal flat ramp (IDL MKLINEARITY).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.detector.measure_linearity`
+instead.
 """
 
 import os

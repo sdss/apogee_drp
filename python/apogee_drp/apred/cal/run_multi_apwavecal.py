@@ -1,4 +1,4 @@
-"""Construct multi-night wavelength-calibration index lines."""
+"""Group arc solutions into multi-night wavelength groups (IDL ``run_multi_apwavecal.pro``)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,44 @@ def build_multiwave_lines(wave_ids, mjds, psf_by_wave, *,
                           shutdown_mjds=(55800, 56130, 56512, 56876,
                                          57230, 57600, 57966, 58335),
                           max_solutions=10, max_days=15):
-    """Group wave solutions using the rules in ``run_multi_apwavecal.pro``."""
+    """Group arc wave solutions into multi-night sets and format calibration lines.
+
+    Same rules as IDL ``run_multi_apwavecal.pro``.  Arcs are sorted by
+    MJD and split at the instrument shutdowns (warm-ups, after which the
+    wavelengths change).  Within each period, consecutive groups are
+    made of up to ``max_solutions`` arcs within ``max_days`` of the
+    group's first arc.  A group is written only if its first arc has a
+    PSF in ``psf_by_wave``.
+
+    Parameters
+    ----------
+    wave_ids : array-like of int
+        Exposure numbers of the arc wave solutions.
+    mjds : array-like of int
+        MJD of each.
+    psf_by_wave : dict of int to int
+        PSF calibration ID to use for each wave ID.
+    shutdown_mjds : sequence of int, optional, keyword-only
+        MJDs of the shutdowns that bound the periods.  Default: the
+        APOGEE-N shutdowns from 55800 to 58335.
+    max_solutions : int, optional, keyword-only
+        Most arcs per group.  Default 10.
+    max_days : int, optional, keyword-only
+        Longest time span of a group, in days.  Default 15.
+
+    Returns
+    -------
+    lines : list of str
+        One master-calibration-file line per group:
+        ``"wave <mjd1> <mjd2> <name> <frames> <psfid>"``, where name is the
+        first 4 digits of the first arc followed by ``0000``.
+
+    Examples
+    --------
+    >>> build_multiwave_lines([2390007, 2390008], [55810, 55811],
+    ...                       {2390007: 2390006})
+    ['wave   55810 55811 02390000 02390007,02390008 2390006']
+    """
     ids = np.asarray(wave_ids, dtype=int)
     dates = np.asarray(mjds, dtype=int)
     order = np.argsort(dates)
@@ -39,7 +76,20 @@ def build_multiwave_lines(wave_ids, mjds, psf_by_wave, *,
 
 
 def run_multi_apwavecal(*args, outfile="mwave.par", **kwargs):
-    """Build groups and write them to a calibration parameter file."""
+    """Make the multi-night wave groups and write them to a file.
+
+    Parameters
+    ----------
+    *args, **kwargs
+        Passed to :func:`build_multiwave_lines`.
+    outfile : str or Path, optional, keyword-only
+        File to write, one line per group.  Default ``"mwave.par"``.
+
+    Returns
+    -------
+    lines : list of str
+        The lines written.
+    """
     from pathlib import Path
 
     lines = build_multiwave_lines(*args, **kwargs)

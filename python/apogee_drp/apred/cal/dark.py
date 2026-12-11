@@ -25,7 +25,33 @@ __all__ = ["CHIPS", "build_dark", "combine_dark_ramps", "dark_variance"]
 
 
 def dark_variance(data, nread=1, gain=1.9, readnoise=18.0):
-    """Return the IDL APOGEE Poisson-plus-readnoise variance."""
+    """Return the expected variance of APOGEE counts (IDL ``apvariance``).
+
+    variance = max(data / gain, 0) + nread * (readnoise / gain)**2,
+    in counts**2: Poisson noise of the signal plus the read noise of
+    ``nread`` reads.  Used for the dark chi-squared.
+
+    Parameters
+    ----------
+    data : array-like
+        Counts (DN).
+    nread : int, optional
+        Number of reads whose read noise is included.  Default 1.
+    gain : float, optional
+        Gain in electrons/DN.  Default 1.9.
+    readnoise : float, optional
+        Read noise in electrons.  Default 18.0.
+
+    Returns
+    -------
+    variance : ndarray of float
+        Same shape as ``data``, in DN**2.
+
+    Examples
+    --------
+    >>> dark_variance([0.0, 19.0])
+    array([89.75069252, 99.75069252])
+    """
     variance = np.maximum(np.asarray(data, dtype=float) / gain, 0.0)
     variance += nread * (readnoise / gain) ** 2
     return variance
@@ -43,30 +69,96 @@ def _idl_apvariance_float(data, nread=1, gain=1.9, readnoise=18.0):
 
 def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
                        row_block=32, read_masks=None):
-    """Combine corrected dark ramps and construct calibration arrays.
+    """Median-combine dark ramps into a superdark cube, chi-squared and mask.
+
+    This is the array part of :func:`build_dark` (no file I/O), so it can
+    be run on ramps that are already in memory.  It follows IDL
+    ``mkdark.pro`` closely, including single-precision arithmetic:
+
+    1. For each read, take the median over frames at every pixel.  This
+       is the dark cube.
+    2. For each read, compute a reduced chi-squared of the frames about
+       the median, using the Poisson + read-noise variance of the median
+       (:func:`dark_variance`).
+    3. Compute the dark rate, (dark[-1] - dark[1]) / (nread - 2), in
+       counts/read, and build the bitmask from it (see Returns).
+    4. Set nonfinite dark and chi-squared values to 0, then median-filter
+       the dark cube along the read axis with a 7-read window.
+    5. Set dark values below -10 counts to 0.
+
+    To limit memory, steps 1-2 work on ``row_block`` detector rows at a
+    time, so ``ramps`` can be a disk-backed memmap.
 
     Parameters
     ----------
     ramps : array-like, shape (nframe, nread, ny, nx)
-        Reference-corrected ramps with read 1 subtracted from reads 1 onward.
-        A NumPy memmap is accepted, allowing the wrapper to avoid holding all
-        input ramps in memory.
-    gain, readnoise : float, optional
-        Values used by the historical apvariance calculation.
+        Reference-corrected ramps for one chip, in counts, with read 1
+        subtracted from every read from 1 onward (read 0 is left as
+        is).  Needs at least one frame and three reads.  A NumPy memmap
+        is accepted, and it is only read, never changed.
+    gain : float, optional
+        Detector gain in electrons/count, used in the variance for
+        chi-squared.  Default 1.9, the value hard-wired in IDL.
+    readnoise : float, optional
+        Read noise in electrons, used in the variance for chi-squared.
+        Default 18.0, as in IDL.
     maxrate : float, optional
-        Pixels accumulating faster than this many counts/read are hot.
+        Hot-pixel threshold in counts/read.  Pixels with rate > maxrate
+        get mask bit 2.  Neighbors with rate > maxrate/4 get bit 4.
+        Default 10.0.
     row_block : int, optional
-        Number of detector rows processed at once.
+        Number of detector rows combined at a time.  Larger values are
+        faster but use more memory (about nframe*nread*row_block*nx*4
+        bytes per block).  It does not change the result.  Default 32.
     read_masks : array-like of bool, shape (nframe, nread), optional
-        Rejected reads returned by ap3d.reference_correct. During
-        combination, rejected samples receive IDL's invalid LONG value.
-        They are counted in NNEG and zeroed in the returned dark cube.
+        True for reads that ``ap3d.reference_correct`` rejected (for
+        example, a bad reference correction).  As in IDL, those samples
+        are set to the minimum 32-bit integer before the median rather
+        than being left out of it.  Where enough frames are rejected that
+        the median lands on that value, step 5 counts it in ``nneg`` and
+        sets it to 0.
+        Default None (no rejected reads).
 
     Returns
     -------
-    dark, chi2, mask, rate, statistics
-        dark and chi2 have shape (nread, ny, nx). mask and rate have shape
-        (ny, nx).
+    dark : ndarray of float32, shape (nread, ny, nx)
+        Median dark counts accumulated at each read, relative to read 1,
+        after the 7-read median filter and clipping.
+    chi2 : ndarray of float32, shape (nread, ny, nx)
+        Mean over frames of (ramp - median)**2 / variance.  0 where no
+        frame had a finite value.
+    mask : ndarray of uint8, shape (ny, nx)
+        Bitmask.  1: dark rate is nonfinite (saturated or bad pixel).
+        2: hot pixel, rate > ``maxrate``.  4: left/right/up/down neighbor
+        of a bit-1 or bit-2 pixel, with rate > ``maxrate``/4.  The
+        neighbor search reproduces IDL, which works on the flattened
+        array, so it wraps across row ends.
+    rate : ndarray of float32, shape (ny, nx)
+        Dark rate in counts/read, (dark[-1] - dark[1]) / (nread - 2),
+        before filtering.  Nonfinite values are set to 0.
+    statistics : dict
+        Values for the DARKLOG table: ``nframes``, ``nreads``, ``nsat``
+        (number of bit-1 pixels), ``nhot`` (bit-2 pixels), ``nhotneigh``
+        (8*nhot, as IDL reports it, not the real neighbor count),
+        ``nbad`` (nonfinite dark values set to 0), ``medrate`` (median
+        rate, counts/read) and ``nneg`` (dark values < -10 set to 0).
+
+    Raises
+    ------
+    ValueError
+        If ``ramps`` is not 4-D, has no frames or fewer than three reads,
+        if ``row_block`` < 1, ``gain`` <= 0, ``readnoise`` < 0 or
+        ``maxrate`` <= 0, or if ``read_masks`` has the wrong shape.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rng = np.random.default_rng(1)
+    >>> ramps = rng.normal(0.0, 5.0, size=(5, 10, 64, 64)).astype(np.float32)
+    >>> ramps += 0.5 * np.arange(10)[None, :, None, None]   # 0.5 counts/read
+    >>> dark, chi2, mask, rate, stats = combine_dark_ramps(ramps)
+    >>> dark.shape, mask.shape
+    ((10, 64, 64), (64, 64))
     """
     if np.ndim(ramps) != 4:
         raise ValueError("ramps must have shape (nframe, nread, ny, nx)")
@@ -247,10 +339,106 @@ def _add_provenance(header, darkid, load):
 
 def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
                clobber=False, unlock=False, verbose=False):
-    """Create three APOGEE Dark products from raw dark exposures.
+    """Build an APOGEE superdark (apDark) from a set of raw dark exposures.
 
-    Thermal-trace subtraction remains explicitly unavailable until the EPSF
-    extraction path has been validated against the IDL implementation.
+    This is the Python version of IDL ``mkdark.pro``.  ``makecal("dark",
+    darkid, ...)`` and the command line ``makecal --dark <darkid>`` call it
+    with the frames listed for that dark in the master calibration file.
+    For each detector chip (a, b, c) it:
+
+    1. Reads every raw dark ramp (apR, decompressing .apz if needed),
+       applies the reference-pixel correction (``ap3d.reference_correct``)
+       and subtracts read 1 from all later reads, so each ramp starts at
+       zero counts.  The corrected ramps are kept in a disk-backed memmap
+       under ``$APOGEE_LOCALDIR/<apred>/`` so that many long ramps do not
+       have to fit in memory at once.
+    2. Combines the ramps read by read with a median
+       (:func:`combine_dark_ramps`) to get the mean dark current
+       accumulated at each read, and a reduced chi-squared of the ramps
+       about that median.
+    3. Measures the dark rate of each pixel (counts/read between read 2
+       and the last read) and flags saturated/nonfinite pixels, hot pixels
+       (rate > 10 counts/read) and their neighbors in a bitmask.
+    4. Median-filters the dark cube along the read axis (7 reads) and zeroes
+       values below -10 counts.
+    5. Writes the products and diagnostic plots.
+
+    Nothing is built if all products already exist, unless ``clobber`` is
+    set.  The build is protected by a lock file so two processes do not
+    write the same dark at the same time.
+
+    Parameters
+    ----------
+    ims : int or array-like of int
+        Exposure numbers of the raw dark frames to combine (e.g.
+        ``[40740001, 40740002, ...]``).  At least one is required, and all
+        ramps must have the same number of reads.  The first number is
+        used as the dark ID, so it names every output file.
+    apred : str, optional
+        Reduction version (e.g. ``"daily"``, ``"1.3"``).  Picks the redux
+        directory the products are written to.  Default ``"daily"``.
+    telescope : str, optional
+        Telescope/instrument: ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.
+        Picks the raw-data directory and the file prefix (``ap`` for APO,
+        ``as`` for LCO).  Default ``"apo25m"``.
+    psfid : int, optional
+        PSF calibration ID for subtracting fiber traces lit by thermal
+        emission.  Not yet ported from IDL: any value other than None
+        raises NotImplementedError.  ``makecal`` never passes it.
+    clobber : bool, optional
+        If True, delete and rebuild the products even if they all exist.
+        Default False.
+    unlock : bool, optional
+        If True, remove an existing lock file before starting, e.g. one
+        left behind by a job that crashed.  Use with care: if another
+        process really is building this dark, both will write the same
+        files.  Default False.
+    verbose : bool, optional
+        If True, print progress (each ramp as it is read, the time taken
+        per chip, and whether the product already exists).
+        Default False.
+
+    Returns
+    -------
+    None
+        The results are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``ims`` is empty or the ramps do not all have the same shape.
+    NotImplementedError
+        If ``psfid`` is given.
+
+    Notes
+    -----
+    Files written to ``<redux>/<apred>/cal/<instrument>/dark/`` (e.g.
+    ``cal/apogee-n/dark/``), with
+    ``<id>`` the 8-digit dark ID and ``<p>`` the prefix (``ap`` or ``as``):
+
+    ``<p>Dark-<chip>-<id>.fits``
+        One per chip.  HDU0 is the raw-frame header with provenance cards
+        added (APMKDARK, DARKID).  ``DARK`` is the median-combined dark
+        cube, shape (nread, 2048, 2048), in counts relative to read 1.
+        ``CHI-SQUARED`` has the same shape: the mean of
+        (ramp - dark)**2 / variance over the input frames.  ``MASK`` is a
+        2048x2048 uint8 bitmask: 1 = nonfinite rate (saturated or bad),
+        2 = hot (rate > 10 counts/read), 4 = neighbor of a hot or bad pixel
+        with rate > 2.5 counts/read.
+    ``<p>Dark-<id>.tab``
+        DARKLOG binary table, one row per chip: NUM, NFRAMES, NREADS,
+        NSAT, NHOT, NHOTNEIGH, NBAD, MEDRATE, PSFID, NNEG.
+    ``<p>DarkRate-<chip>-<id>.fits``
+        Diagnostic 2048x2048 float32 image of the dark rate.  It is not
+        part of the registered product and is deleted on every rebuild.
+    ``plots/`` and ``html/``
+        Per-chip dark and mask images and an updated summary web page.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.dark import build_dark
+    >>> build_dark([40740001, 40740002, 40740003], apred="daily",   # doctest: +SKIP
+    ...            telescope="apo25m", verbose=True)
     """
     images = np.atleast_1d(ims).astype(np.int64)
     if images.size == 0:

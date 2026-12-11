@@ -51,7 +51,24 @@ def _canonical_name(value) -> str:
 
 
 def apload_exists(load, node: "CalibrationNode") -> bool:
-    """Check whether every registered file for a graph node exists."""
+    """Return True if all files of a calibration product are on disk.
+
+    The default ``exists`` test for :class:`CalibrationDependencyResolver`.
+
+    Parameters
+    ----------
+    load : ApLoad
+        Loader for the reduction version and telescope.
+    node : CalibrationNode
+        The product to check.
+
+    Returns
+    -------
+    exists : bool
+        ``load.product_exists(node.caltype, node.name)``: True only if
+        every file registered for the product in
+        :mod:`apogee_drp.datamodel.products` exists.
+    """
 
     return bool(load.product_exists(node.caltype, node.name))
 
@@ -69,50 +86,107 @@ def calibration_dependency_tree(
     print_tree: bool = True,
     logger=None,
 ) -> "CalibrationGraph":
-    """Plan every calibration needed for an inclusive MJD range.
+    """List every calibration product needed for a range of MJDs.
 
-    This is the public convenience interface for this module.  It selects
-    master calibrations whose validity intervals overlap the requested MJDs,
-    recursively adds prerequisites outside that range, optionally checks the
-    reduction tree for products that already exist, and returns a dependency
-    graph whose topological levels can be submitted in parallel.
+    Nothing is built.  This is the planning step that ``mkmastercals``
+    runs before submitting Slurm jobs, and it is useful on its own to see
+    which calibrations a set of nights needs and which are missing.
+
+    1. Reads the master calibration file and picks every master
+       calibration of the types in ``caltypes`` whose ``mjd1``-``mjd2``
+       range overlaps ``mjdstart``-``mjdstop``.  These are the roots.
+    2. Adds the prerequisites of each root recursively, even if they fall
+       outside the MJD range.  For example, a flat needs the dark valid at
+       the flat's MJD, and a BPM needs the dark and flat in its row.  An
+       LSF needs its multiwave and PSF, which need the dark, flat, sparse
+       and fiber calibrations valid at their MJDs.
+    3. If ``check_exists``, a product whose files are all on disk is
+       marked as existing and its own prerequisites are not followed, so
+       old calibrations are never rebuilt just because a new product
+       refers to them.
 
     Parameters
     ----------
-    mjdstart, mjdstop
-        Inclusive MJD range.  If ``mjdstop`` is omitted, plan one MJD.
-    apred, telescope
-        Reduction version and telescope.  Required unless ``load`` is given.
-    load
-        Existing :class:`~apogee_drp.utils.apload.ApLoad` instance.
-    caltypes
-        Root master-calibration types.  The default matches
-        :func:`mkmastercals`.
-    calfile
-        Master calibration index.  The instrument index under
-        ``$APOGEE_DRP_DIR/data/cal`` is used by default.
-    check_exists
-        Mark complete products already present in the reduction tree and
-        exclude them from ``graph.missing``.
-    print_tree
-        Print the resolved tree before returning it.
-    logger : logging.Logger, optional
-        Logger used for dependency-tree output. If not supplied, output is
-        printed to the terminal.
-
+    mjdstart : int
+        First MJD of the range.
+    mjdstop : int, optional
+        Last MJD of the range (inclusive).  Default ``mjdstart``, i.e. one
+        night.
+    apred : str, optional, keyword-only
+        Reduction version, e.g. ``"daily"``.  Required unless ``load`` is
+        given.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Required unless
+        ``load`` is given.
+    load : ApLoad, optional, keyword-only
+        Existing :class:`~apogee_drp.utils.apload.ApLoad` instance, used
+        instead of ``apred`` and ``telescope``.
+    caltypes : sequence of str, optional, keyword-only
+        Calibration types to use as roots.  Default
+        ``DEFAULT_MASTER_CALTYPES``: detector, dark, flat, bpm, fiber,
+        sparse, littrow, response, modelpsf, multiwave and lsf (the master
+        calibrations made by ``mkmastercals``).  Prerequisites of other
+        types are still included.
+    calfile : str, optional, keyword-only
+        Path of the master calibration file.  Default
+        ``$APOGEE_DRP_DIR/data/cal/<instrument>.par``.
+    check_exists : bool, optional, keyword-only
+        Check the reduction directory for each product and mark the ones
+        that exist (see step 3).  Set False to list everything regardless
+        of what is on disk.  Default True.
+    print_tree : bool, optional, keyword-only
+        Print the dependency tree and a one-line summary.  Default True.
+    logger : logging.Logger, optional, keyword-only
+        Send the printed tree to this logger (at INFO) instead of stdout.
 
     Returns
     -------
     graph : CalibrationGraph
-        Complete dependency graph.  Use
-        ``graph.topological_levels(missing_only=True)`` for execution groups.
+        ``graph.roots`` are the products picked in step 1,
+        ``graph.dependencies`` maps each product to its direct
+        prerequisites, ``graph.existing`` holds the products already on
+        disk and ``graph.missing`` the ones to build.  Use
+        ``graph.topological_levels(missing_only=True)`` to get groups of
+        products that can be built in parallel, prerequisites first.
+
+    Raises
+    ------
+    ValueError
+        If ``mjdstop < mjdstart``, if neither ``load`` nor both ``apred``
+        and ``telescope`` are given, or if the dependencies form a cycle.
+    EnvironmentError
+        If ``calfile`` is not given and ``APOGEE_DRP_DIR`` is not set.
+
+    See Also
+    --------
+    apogee_drp.apred.cal.makecal.makecal : Build a product, with
+        ``dependencies=True`` to build its missing prerequisites.
 
     Examples
     --------
-    >>> graph = calibration_dependency_tree(
-    ...     60000, 60100, apred="1.6", telescope="apo25m"
-    ... )
-    >>> levels = graph.topological_levels(missing_only=True)
+    >>> from apogee_drp.apred.cal.dependencies import calibration_dependency_tree
+    >>> graph = calibration_dependency_tree(   # doctest: +SKIP
+    ...     61370, 61377, apred="daily", telescope="apo25m")
+    Calibration dependency tree:
+    bpm:53540002 [exists]
+    <BLANKLINE>
+    dark:53540002 [exists]
+    ...
+    lsf:53780015 [missing]
+    |   multiwave:53640000 [missing]
+    |   |   wave:53640005 [exists]
+    ...
+    |       wave:53830005 [exists]
+        psf:53780002 [exists]
+    ...
+    11 requested products; 26 including dependencies; 2 missing.
+    >>> for level in graph.topological_levels(missing_only=True):   # doctest: +SKIP
+    ...     print([str(node) for node in level])
+    ['multiwave:53640000']
+    ['lsf:53780015']
+
+    (Output from the daily reduction on 2026-12-11.  Levels are in build
+    order: the multiwave solution must be made before the LSF.)
     """
 
     if mjdstop is None:
@@ -169,7 +243,23 @@ def calibration_dependency_tree(
 
 @dataclass(frozen=True, order=True)
 class CalibrationNode:
-    """One calibration product, uniquely identified by type and name."""
+    """One calibration product, identified by type and name.
+
+    Parameters
+    ----------
+    caltype : str
+        Calibration type in lower case, as used by ``makecal`` (e.g.
+        ``"dark"``, ``"detector"``, ``"dailywave"``).
+    name : str
+        Calibration name or ID.  Numeric IDs are stored without leading
+        zeros (``"2410013"``, not ``"02410013"``), so the same product
+        always gives the same node.  Use
+        :meth:`CalibrationDependencyResolver.node` to build one with this
+        normalization.
+
+    Nodes are frozen (hashable) and sort by (caltype, name).
+    ``str(node)`` gives ``"caltype:name"``.
+    """
 
     caltype: str
     name: str
@@ -181,7 +271,28 @@ class CalibrationNode:
 
 @dataclass
 class CalibrationGraph:
-    """Dependency graph returned by :class:`CalibrationDependencyResolver`."""
+    """Calibration products and their prerequisites.
+
+    Returned by :meth:`CalibrationDependencyResolver.resolve` and
+    :func:`calibration_dependency_tree`, and by
+    ``makecal(..., return_graph=True)``.
+
+    Attributes
+    ----------
+    roots : set of CalibrationNode
+        The products that were asked for.
+    dependencies : dict of CalibrationNode to set of CalibrationNode
+        Direct prerequisites of every product in the graph.  Products that
+        already exist have an empty set, because their prerequisites are
+        not followed.
+    existing : set of CalibrationNode
+        Products whose files were all found on disk.
+    nodes : set of CalibrationNode
+        Every product in the graph (read-only property).
+    missing : set of CalibrationNode
+        ``nodes - existing``: the products that still need building
+        (read-only property).
+    """
 
     roots: set[CalibrationNode] = field(default_factory=set)
     dependencies: dict[CalibrationNode, set[CalibrationNode]] = field(
@@ -230,7 +341,29 @@ class CalibrationGraph:
         )
 
     def topological_levels(self, missing_only: bool = False) -> list[list[CalibrationNode]]:
-        """Return parallelizable levels, with prerequisites first."""
+        """Group the products into levels that can be built in parallel.
+
+        Every product in a level depends only on products in earlier
+        levels (or on products left out by ``missing_only``), so the levels
+        can be run in order, with the products of one level run at the
+        same time.
+
+        Parameters
+        ----------
+        missing_only : bool, optional
+            Include only the products that do not exist yet.  Default
+            False (all products).
+
+        Returns
+        -------
+        levels : list of list of CalibrationNode
+            The levels in build order.  Each level is sorted.
+
+        Raises
+        ------
+        ValueError
+            If the dependencies contain a cycle.
+        """
 
         selected = self.missing if missing_only else self.nodes
         remaining = set(selected)
@@ -248,7 +381,23 @@ class CalibrationGraph:
         return levels
 
     def format_tree(self, show_existing: bool = True) -> str:
-        """Format roots and their recursive prerequisites as readable text."""
+        """Return the graph as an indented text tree, one product per line.
+
+        Each root is followed by its prerequisites, indented, recursively.
+        A product needed by several others appears under each of them.
+
+        Parameters
+        ----------
+        show_existing : bool, optional
+            Add ``[exists]`` or ``[missing]`` after each product.  Default
+            True.
+
+        Returns
+        -------
+        tree : str
+            The tree, with roots separated by blank lines.  A dependency
+            loop is marked ``[cycle]``.
+        """
 
         lines: list[str] = []
 
@@ -274,18 +423,31 @@ class CalibrationGraph:
 
 
 class CalibrationDependencyResolver:
-    """Resolve dependencies encoded by the APOGEE calibration builders.
+    """Work out which calibrations each calibration product needs.
+
+    The rules here mirror what each builder in
+    :mod:`apogee_drp.apred.cal.makecal` looks up, so that the whole graph
+    can be known before anything is built.  For each product, the
+    prerequisites are either named in its master calibration row (e.g. a
+    BPM's ``darkid`` and ``flatid``) or are the calibrations valid at the
+    product's MJD (e.g. the dark used by a flat).
 
     Parameters
     ----------
-    caldict
-        Dictionary returned by :func:`apogee_drp.apred.mkcal.readcal`.
-    load
+    caldict : dict of str to numpy structured array or None
+        Master calibration tables, as returned by
+        :func:`apogee_drp.apred.cal.index.readcal`.
+    load : ApLoad
         :class:`~apogee_drp.utils.apload.ApLoad` instance.  Its ``cmjd``
-        method is used to obtain the observing MJD of exposure IDs.
-    exists
-        Optional ``exists(node)`` callback.  It should return ``True`` only
-        when the complete calibration product is already available.
+        method gives the MJD of an exposure number.
+    exists : callable, optional
+        ``exists(node) -> bool``.  Should return True only when all files
+        of the product are on disk.  Existing products become leaves of
+        the graph.  Default None: treat everything as missing.
+    options : dict, optional
+        ``makecal`` options that change which PSF a product uses
+        (``psfid``, ``modelpsf``, ``librarypsf``) and so change its
+        prerequisites.  Default None.
     """
 
     def __init__(
@@ -309,8 +471,21 @@ class CalibrationDependencyResolver:
 
     @staticmethod
     def node(caltype: str, name) -> CalibrationNode | None:
-        """Node for (caltype, name), or None for an empty or zero name; ``det``
-        is normalized to ``detector``.
+        """Make the graph node of one calibration product.
+
+        Parameters
+        ----------
+        caltype : str
+            Calibration type, any case.  ``"det"`` (the name in the master
+            calibration file) becomes ``"detector"``.
+        name : int or str
+            Calibration name or ID.  Numeric names lose leading zeros.
+
+        Returns
+        -------
+        node : CalibrationNode or None
+            None if ``name`` is None, empty, ``"0"`` or ``"None"`` (the
+            calibration file's way of saying "no calibration").
         """
         if name is None:
             return None
@@ -380,7 +555,33 @@ class CalibrationDependencyResolver:
         return {node for node in nodes if node is not None}
 
     def direct_dependencies(self, node: CalibrationNode) -> set[CalibrationNode]:
-        """Return the immediate prerequisites of one calibration product."""
+        """Return the calibrations one product needs directly (not recursively).
+
+        The rules follow the ``makecal`` builders.  For example: a dark
+        needs the detector calibration valid at its MJD; a flat needs the
+        dark; a BPM needs the dark and flat in its row; a PSF needs the
+        dark, flat, sparse, fiber and littrow valid at its MJD; an
+        LSF needs its multiwave and PSF.  The detector has no
+        prerequisites.
+
+        Parameters
+        ----------
+        node : CalibrationNode
+            The product.
+
+        Returns
+        -------
+        dependencies : set of CalibrationNode
+            Its direct prerequisites.  Calibrations named 0 or blank in
+            the calibration file are left out.
+
+        Raises
+        ------
+        KeyError
+            If the product's row is not in the calibration file.
+        ValueError
+            If the row has no frames, or the type has no rule.
+        """
 
         kind, name = node.caltype, node.name
         if kind == "detector":
@@ -533,7 +734,23 @@ class CalibrationDependencyResolver:
     def roots_for_mjds(
         self, mjds: Sequence[int], caltypes: Sequence[str]
     ) -> set[CalibrationNode]:
-        """Select the products whose validity ranges overlap input MJDs."""
+        """Pick the master calibrations valid on any of the given MJDs.
+
+        Parameters
+        ----------
+        mjds : sequence of int
+            MJDs to cover.
+        caltypes : sequence of str
+            Calibration types to look in, e.g. ``["dark", "flat"]``.
+            Types without a table in the calibration file are skipped.
+
+        Returns
+        -------
+        roots : set of CalibrationNode
+            Every row of those types whose ``mjd1``-``mjd2`` range contains
+            at least one of ``mjds``.  Rows named ``0`` or blank are left
+            out.
+        """
 
         values = np.asarray(mjds, dtype=int)
         roots: set[CalibrationNode] = set()
@@ -554,7 +771,32 @@ class CalibrationDependencyResolver:
     def resolve(
         self, roots: Iterable[CalibrationNode | tuple[str, object]]
     ) -> CalibrationGraph:
-        """Recursively resolve all prerequisites, checking for cycles."""
+        """Build the dependency graph of the given products.
+
+        Follows :meth:`direct_dependencies` recursively, depth first.  A
+        product for which ``exists`` returns True is recorded as existing
+        and its prerequisites are not followed.
+
+        Parameters
+        ----------
+        roots : iterable of CalibrationNode or (str, object) tuples
+            The products to resolve, as nodes or ``(caltype, name)``
+            pairs, e.g. ``[("lsf", 61000004)]``.  Names are normalized as
+            in :meth:`node`, and empty or zero names are dropped.
+
+        Returns
+        -------
+        graph : CalibrationGraph
+            The roots, all their prerequisites, and which exist.
+
+        Raises
+        ------
+        ValueError
+            If the dependencies contain a cycle.
+        KeyError
+            If a product refers to a master calibration row that is not in
+            the calibration file.
+        """
 
         normalized = set()
         for item in roots:

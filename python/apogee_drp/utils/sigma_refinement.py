@@ -9,7 +9,23 @@ from .pixel_lsf import NativePixelLSF
 
 
 def validation_statistics(model, lines):
-    """Assess held-out pixels after fitting only line-specific nuisance values."""
+    """Summarize how well an LSF model fits the held-out lines.
+
+    Parameters
+    ----------
+    model : NativePixelLSF
+    lines : LineWindows
+
+    Returns
+    -------
+    stats : dict
+        ``lines`` (number), ``degrees_of_freedom``, ``chi_square``,
+        ``pooled_reduced_chisq``, ``median_rms_peak_relative`` and
+        ``per_line`` (from
+        :func:`~apogee_drp.utils.calibration_lsf.evaluate_held_out`).
+        With no held-out lines only the first four, with
+        ``pooled_reduced_chisq`` None.
+    """
     rows, _, _ = evaluate_held_out(model, lines)
     if not rows:
         return dict(
@@ -59,6 +75,46 @@ def refine_sigma(
     Rejection
     returns an unchanged model copy with explicit diagnostics. No input model
     or line arrays are modified.
+
+    Parameters
+    ----------
+    model : NativePixelLSF
+        Estimated (filled) model of the fiber.
+    lines : LineWindows
+        The fiber's own lines, in pixel coordinates.
+    degree : int, optional, keyword-only
+        Degree of the sigma polynomial.  Default: the model's.
+    prior_fraction : float, optional, keyword-only
+        Width of the prior toward the neighbor estimate, as a fraction of
+        sigma.  Default 0.10.
+    max_fractional_change : float, optional, keyword-only
+        Largest allowed change of sigma anywhere on the detectors.
+        Default 0.30.
+    validation_tolerance : float, optional, keyword-only
+        Allowed fractional increase of held-out chi-square.  Default 0.02.
+    validation_noise_sigma : float, optional, keyword-only
+        Allowed increase in units of sqrt(2 dof).  Default 1.
+    max_nfev : int, optional, keyword-only
+        Most function evaluations.  Default 200.
+
+    Returns
+    -------
+    model : NativePixelLSF
+        Refined model if accepted, else an unchanged copy.  Its
+        ``diagnostics["sigma_refinement"]`` holds ``info`` and
+        ``diagnostics["sigma_data_constrained"]`` whether it was accepted.
+    info : dict
+        ``status`` (ACCEPTED, INSUFFICIENT_PEAKS,
+        INSUFFICIENT_PIXEL_COVERAGE, INVALID_INITIAL_SIGMA, FIT_FAILED,
+        REJECTED_PHYSICAL_BOUNDS or REJECTED_VALIDATION), ``accepted``,
+        sigma curves before and after, and fit statistics.
+
+    Raises
+    ------
+    TypeError
+        If ``model`` is not a pixel model.
+    ValueError
+        For invalid settings.
     """
     if not isinstance(model, NativePixelLSF):
         raise TypeError("Native pixel LSF required")

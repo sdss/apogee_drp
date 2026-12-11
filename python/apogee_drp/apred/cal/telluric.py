@@ -1,4 +1,12 @@
-"""Build LSF-convolved APOGEE telluric-model calibrations."""
+"""Build APOGEE telluric model calibrations (apTelluric).
+
+Python version of IDL ``mktelluric.pro``/``aptelluric_convolve.pro``.  The
+telluric correction of science spectra fits a combination of CH4, CO2 and
+H2O absorption models, each on a grid of airmass and scale (column
+amount).  These models are high resolution, so this module puts them on
+each fiber's wavelength grid and convolves them with the fiber's LSF ahead
+of time.  :func:`build_telluric` is the entry point.
+"""
 
 from __future__ import annotations
 
@@ -25,7 +33,32 @@ __all__ = [
 
 
 def parse_telluric_id(tellid):
-    """Return integer ``(waveid, lsfid)`` from ``WAVEID-LSFID``."""
+    """Split a telluric calibration ID into its wave and LSF IDs.
+
+    Parameters
+    ----------
+    tellid : str or int
+        Telluric ID of the form ``"<waveid>-<lsfid>"``, e.g.
+        ``"61381-40030031"``.  The wave ID is an MJD (a daily wavelength
+        solution) or an exposure number (a wave or multiwave solution).
+
+    Returns
+    -------
+    waveid : int
+        Wavelength calibration ID.
+    lsfid : int
+        LSF calibration ID.
+
+    Raises
+    ------
+    ValueError
+        If ``tellid`` is not two positive integers separated by ``-``.
+
+    Examples
+    --------
+    >>> parse_telluric_id("61381-40030031")
+    (61381, 40030031)
+    """
     name = str(tellid).strip()
     parts = name.split("-")
     if len(parts) != 2 or not all(part.isdigit() for part in parts):
@@ -50,7 +83,37 @@ def _default_model_directory():
 
 
 def load_telluric_models(model_directory=None):
-    """Load CH4, CO2, and H2O grids as ``[species,air,scale,wave]``."""
+    """Read the high-resolution CH4, CO2 and H2O telluric model grids.
+
+    Each species is a FITS file ``<species>.fits`` holding a 3-D grid,
+    numpy shape (nscale, nair, nwave), with a linear wavelength axis
+    (CRVAL1, CDELT1, in Angstroms), airmass axis (CRVAL2, CDELT2) and
+    scale axis (CRVAL3, CDELT3).  All three must use the same grids.
+
+    Parameters
+    ----------
+    model_directory : str or Path, optional
+        Directory of the files.  Default ``$APOGEE_DRP_DIR/data/telluric``
+        if it exists, otherwise ``data/telluric`` in the package checkout.
+
+    Returns
+    -------
+    wavelength : ndarray, shape (nwave,)
+        Model wavelengths in Angstroms.
+    models : ndarray, shape (3, nair, nscale, nwave)
+        Transmission of CH4, CO2 and H2O (in that order) at each airmass
+        and scale.
+    metadata : dict
+        ``air0``, ``dair``, ``nair`` (airmass grid) and ``scale0``,
+        ``dscale``, ``nscale`` (scale grid).
+
+    Raises
+    ------
+    FileNotFoundError
+        If a species file is missing.
+    ValueError
+        If a grid is not 3-D or the species use different grids.
+    """
     directory = (_default_model_directory() if model_directory is None
                  else Path(model_directory))
     grids, wavelength, metadata = [], None, None
@@ -83,7 +146,45 @@ def load_telluric_models(model_directory=None):
 
 
 def oversampled_wavelength(pixel_wavelength, *, oversample=2, extend=20):
-    """Evaluate a detector wavelength solution on the IDL half-pixel grid."""
+    """Sample a fiber's wavelength solution on a finer pixel grid.
+
+    As in IDL ``aptelluric_convolve``, the telluric models are stored at
+    ``oversample`` points per detector pixel, extended ``extend`` pixels
+    past each end of the detector so that later shifts do not run off the
+    edge.  Wavelengths are linearly interpolated between pixels and
+    extrapolated past the ends.
+
+    Parameters
+    ----------
+    pixel_wavelength : array-like, shape (npix,)
+        Wavelength of each detector pixel of one fiber (finite).
+    oversample : int, optional, keyword-only
+        Samples per pixel.  Default 2.
+    extend : int, optional, keyword-only
+        Pixels added at each end.  Default 20.
+
+    Returns
+    -------
+    fine_pixel : ndarray, shape (oversample*(npix+2*extend),)
+        Pixel coordinate of each sample: -extend, -extend+1/oversample,
+        ..., npix+extend-1/oversample.
+    fine_wavelength : ndarray, same shape
+        Wavelength at each sample.
+
+    Raises
+    ------
+    ValueError
+        If the input is not a finite 1-D array of at least 2 values, or
+        ``oversample`` / ``extend`` are invalid.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> pix, wave = oversampled_wavelength(np.array([15000.0, 15000.2, 15000.4]),
+    ...                                    extend=1)
+    >>> pix
+    array([-1. , -0.5,  0. ,  0.5,  1. ,  1.5,  2. ,  2.5,  3. ,  3.5])
+    """
     values = np.asarray(pixel_wavelength, dtype=float)
     if values.ndim != 1 or values.size < 2 or not np.all(np.isfinite(values)):
         raise ValueError("pixel_wavelength must be a finite one-dimensional array")
@@ -122,11 +223,40 @@ def _lsf_sigmas(lsf_array):
 
 def convolve_telluric_models(model_wave, models, target_wave, lsf_array,
                               *, oversample=2):
-    """Interpolate and LSF-convolve all telluric models for every fiber.
+    """Convolve the telluric models with a Gaussian LSF for every fiber.
 
-    Returns an array with dimensions ``[air,scale,species,fiber,wavelength]``.
-    The current LSF products vary slowly with detector position; the median
-    second-moment width for each fiber is used, matching their Gaussian model.
+    The simple method, used by :func:`build_telluric` when the LSF is not
+    a Gauss-Hermite LSF.  Each fiber's LSF is reduced to one Gaussian
+    sigma: the median over pixels of the second moment of its LSF ARRAY.
+    The models are interpolated onto the fiber's wavelengths and smoothed
+    with that Gaussian.
+
+    Parameters
+    ----------
+    model_wave : array-like, shape (nwave,)
+        Model wavelengths (:func:`load_telluric_models`).
+    models : array-like, shape (3, nair, nscale, nwave)
+        Model grids (:func:`load_telluric_models`).
+    target_wave : array-like, shape (nsample,) or (nfiber, nsample)
+        Wavelengths to put the models on, e.g. from
+        :func:`oversampled_wavelength`; one row per fiber, or one row
+        shared by all fibers.
+    lsf_array : array-like, shape (noffset, nfiber, npix)
+        LSF ARRAY of an apLSF file.  Each fiber/pixel must have positive
+        total.
+    oversample : int, optional, keyword-only
+        Samples per pixel in ``target_wave``, to convert the sigma from
+        pixels to samples.  Default 2.
+
+    Returns
+    -------
+    convolved : ndarray of float32, shape (nair, nscale, 3, nfiber, nsample)
+        Convolved transmission of each species.
+
+    Raises
+    ------
+    ValueError
+        If the shapes are inconsistent or the LSF widths cannot be found.
     """
     model_wave = np.asarray(model_wave, float)
     models = np.asarray(models, float)
@@ -260,21 +390,55 @@ def _apply_position_dependent_lsf(spectra, profiles):
 def convolve_gauss_hermite_models(
         model_wave, models, target_wave, fine_pixel, lsf_parameters, *,
         oversample=2, kernel_half_width=7, compute_oversample=10):
-    """Convolve telluric grids with the full APOGEE Gauss-Hermite LSF.
+    """Convolve the telluric models with the full Gauss-Hermite LSF.
 
-    The model is interpolated and convolved on a grid ``compute_oversample``
-    samples per detector pixel, then sampled at the output grid
-    (``oversample`` per pixel, given by ``fine_pixel``/``target_wave``).
-    IDL aptelluric_convolve computes on the 0.5 px output grid itself
-    (``compute_oversample=oversample``), which point-samples the 0.1 A model
-    every ~0.15 A and changes deep-line depths by ~1% (median) / 2.5% (p99).
-    After convolution the spectrum is smooth (LSF FWHM ~2 px), so sampling
-    it at 0.5 px loses nothing.
+    Unlike :func:`convolve_telluric_models`, this keeps the Hermite terms,
+    the wings and the change of the LSF along the detector.
 
-    The Doppler evaluator retains the Hermite terms, extended wings, and
-    detector-position dependence that are lost when an LSF is replaced by a
-    single Gaussian width.  The result has dimensions
-    ``[air,scale,species,fiber,wavelength]``.
+    For each fiber, the models are interpolated onto a grid of
+    ``compute_oversample`` samples per pixel, convolved with the LSF
+    evaluated at each output sample (:func:`~.lsf.evaluate_gauss_hermite_lsf`,
+    out to ``kernel_half_width`` pixels), and then sampled at the output
+    grid (``oversample`` per pixel).
+
+    IDL ``aptelluric_convolve`` computes on the 0.5-pixel output grid
+    itself (``compute_oversample=oversample``).  That point-samples the
+    0.1 A model every ~0.15 A and changes the depths of deep lines by ~1%
+    (median) and 2.5% (99th percentile).  After convolution the spectrum
+    is smooth (LSF FWHM ~2 pixels), so sampling it at 0.5 pixel loses
+    nothing.
+
+    Parameters
+    ----------
+    model_wave : array-like, shape (nwave,)
+        Model wavelengths (:func:`load_telluric_models`).
+    models : array-like, shape (3, nair, nscale, nwave)
+        Model grids (:func:`load_telluric_models`).
+    target_wave : array-like, shape (nsample,) or (nfiber, nsample)
+        Output wavelengths, from :func:`oversampled_wavelength`.
+    fine_pixel : array-like, same shape as ``target_wave`` or (nsample,)
+        Detector pixel coordinate of each output sample, from
+        :func:`oversampled_wavelength`.
+    lsf_parameters : array-like, shape (nfiber, nparam) or (nparam, nfiber)
+        ``LSF_GH`` parameter vectors of the fibers (LSFPARS of an apLSF
+        file, either orientation).
+    oversample : int, optional, keyword-only
+        Output samples per pixel.  Default 2.
+    kernel_half_width : int, optional, keyword-only
+        Half-width of the LSF kernel in pixels.  Default 7.
+    compute_oversample : int, optional, keyword-only
+        Samples per pixel used for the convolution.  Must be a multiple
+        of ``oversample``.  Default 10.
+
+    Returns
+    -------
+    convolved : ndarray of float32, shape (nair, nscale, 3, nfiber, nsample)
+        Convolved transmission of each species.
+
+    Raises
+    ------
+    ValueError
+        If the inputs are inconsistent or an option is invalid.
     """
     from .lsf import evaluate_gauss_hermite_lsf
 
@@ -435,7 +599,95 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
                    model_directory=None, oversample=2, extend=20,
                    full=True, kernel_half_width=7, compute_oversample=10,
                    clobber=False, nowait=False, unlock=False, verbose=False):
-    """Build three ``Telluric-WAVEID-LSFID`` calibration files."""
+    """Build the telluric model calibration (apTelluric) for a wave and LSF.
+
+    Python version of IDL ``mktelluric.pro``.  ``makecal("telluric",
+    "<waveid>-<lsfid>")`` and ``makecal --telluric <waveid>-<lsfid>``
+    call it.  The telluric correction of the night's science exposures
+    uses the result.
+
+    1. Reads the telluric model grids (:func:`load_telluric_models`).
+    2. For each chip, reads the wavelengths of every fiber from the wave
+       calibration (a daily solution if ``waveid`` is an MJD, otherwise a
+       wave or multiwave solution) and samples them at ``oversample``
+       points per pixel, extended by ``extend`` pixels
+       (:func:`oversampled_wavelength`).
+    3. Convolves the models with each fiber's LSF.  If ``full`` and the
+       LSF file's LSFMETH is GAUSS-HERMITE (or it is an IDL-format file),
+       the full LSF is used (:func:`convolve_gauss_hermite_models`).
+       Otherwise each fiber's LSF is approximated by one Gaussian
+       (:func:`convolve_telluric_models`).  Note: the files from the
+       default native LSF fit (:func:`~.lsf.build_lsf` with
+       ``global_fit=True``) do not set LSFMETH, so they currently get the
+       Gaussian approximation.
+    4. Writes one file per chip and an empty marker file.
+
+    Nothing is built if the product exists, unless ``clobber``.
+
+    Parameters
+    ----------
+    tellid : str
+        ``"<waveid>-<lsfid>"`` (see :func:`parse_telluric_id`).  The wave
+        and LSF calibrations must already exist.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"`` or ``"lco25m"``.  Default ``"apo25m"``.
+    model_directory : str or Path, optional, keyword-only
+        Directory of the model grids.  Default: see
+        :func:`load_telluric_models`.
+    oversample : int, optional, keyword-only
+        Output samples per pixel.  Default 2.
+    extend : int, optional, keyword-only
+        Pixels added past each end of the detector.  Default 20.
+    full : bool, optional, keyword-only
+        Use the full Gauss-Hermite LSF when the LSF file has one (step 3).
+        Default True.
+    kernel_half_width, compute_oversample : int, optional, keyword-only
+        Full-LSF convolution settings; see
+        :func:`convolve_gauss_hermite_models`.  Defaults 7 and 10.
+    clobber : bool, optional, keyword-only
+        Rebuild even if the files exist.  Default False.
+    nowait : bool, optional, keyword-only
+        Check the lock file continuously instead of every 10 seconds
+        (``waittime=0``).  It still waits for another process's lock.
+        Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print the files written.  Default False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``tellid`` is malformed, the wave and LSF fiber counts differ,
+        or an LSF file has no LSF ARRAY when one is needed.
+    FileNotFoundError
+        If the wave, LSF or model files are missing.
+    RuntimeError
+        If not all chip files were written.
+
+    Notes
+    -----
+    Writes ``<p>Telluric-<chip>-<waveid>-<lsfid>.fits`` for each chip and
+    ``<p>Telluric-<waveid>-<lsfid>.dat`` in ``cal/<instrument>/
+    telluric/``.  Primary HDU (EXTNAME = WAVELENGTH): wavelength of each
+    sample of each fiber, shape (300, nsample), with AIR0, DAIR, NSPECIES,
+    NSCALE, APRED, WAVEID, LSFID, LSFMETH (GAUSS-HERMITE or GAUSSIAN) and
+    CONVSAMP.  Then one ``TELLURIC`` extension per airmass (AIRMASS card),
+    shape (nscale, 3, 300, nsample), species CH4, CO2, H2O, with the scale
+    grid in CRVAL4/CDELT4.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.telluric import build_telluric
+    >>> build_telluric("61381-40030031", apred="daily", telescope="apo25m")   # doctest: +SKIP
+    """
     waveid, lsfid = parse_telluric_id(tellid)
     name = f"{waveid}-{lsfid}"
     load = apload.ApLoad(apred=apred, telescope=telescope)

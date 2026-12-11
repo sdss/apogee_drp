@@ -7,6 +7,12 @@
 # @Copyright: Jon Holtzman
 
 # general routines for APOGEE calibration
+"""Older calibration helpers by J. Holtzman (multiwave .par files, dark and flat plots).
+
+Legacy module, kept for reference; the calibration builders are now in
+:mod:`apogee_drp.apred.cal` (e.g. :mod:`~apogee_drp.apred.cal.run_multi_apwavecal`,
+:mod:`~apogee_drp.apred.cal.darkplot`, :mod:`~apogee_drp.apred.cal.makehist`).
+"""
 
 from __future__ import division
 from __future__ import print_function

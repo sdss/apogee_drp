@@ -1,5 +1,9 @@
 """Multi-night wavelength calibration builder, a wrapper around apmultiwavecal
 (IDL MKMULTIWAVE).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.wavecal.build_multiwave`
+instead.
 """
 
 import os

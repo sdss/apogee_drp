@@ -1,4 +1,9 @@
-"""Build APOGEE superflat calibration products."""
+"""Build APOGEE superflat calibration products.
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.flat.build_flat`
+instead.
+"""
 
 import os
 

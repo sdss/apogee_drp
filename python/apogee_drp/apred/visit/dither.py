@@ -1,4 +1,9 @@
-"""Dither pairing utilities for APOGEE visit reduction."""
+"""Pairing of dithered exposures (IDL ``apditherpairs.pro``).
+
+APOGEE undersamples its spectra, so visits are taken in pairs of
+exposures shifted by about half a pixel ("dithers").  Each pair is later
+interlaced into one spectrum on a twice-finer pixel grid.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +15,32 @@ import numpy as np
 
 @dataclass
 class DitherPair:
-    """Python representation of the IDL ``pairstr`` record."""
+    """One pair of dithered exposures to combine (IDL ``pairstr``).
+
+    Attributes
+    ----------
+    framename : ndarray of str, shape (2,)
+        Exposure numbers as strings, ordered by increasing ``shift``
+        (i.e. the larger measured shift first).
+    framenum : ndarray of int, shape (2,)
+        Same, as integers.
+    oldshift : ndarray of float32, shape (2,)
+        Measured dither shifts (pixels, relative to the reference
+        exposure).
+    shift : ndarray of float32, shape (2,)
+        Shifts relative to the largest shift of the reference pair
+        (the first pair).
+    sn : ndarray of float32, shape (2,)
+        Ranking statistic of each exposure (see ShiftRecord.sn).
+    refshift : float32
+        ``shift[0]``.
+    relshift : float32
+        Shift of the second exposure relative to the first.
+    nused : ndarray of int, shape (2,)
+        Number of pairs each exposure appears in.
+    index : ndarray of int, shape (2,)
+        Positions of the exposures in the input list.
+    """
 
     framename: np.ndarray
     framenum: np.ndarray
@@ -32,10 +62,57 @@ def find_dither_pairs(
     minsn: float = 3.0,
     verbose: bool = False,
 ) -> list[DitherPair]:
-    """Pair dithered frames as ``apditherpairs.pro`` does.
+    """Pair the dithered exposures of a visit (IDL ``apditherpairs.pro``).
 
-    In particular, fractional shifts use truncation toward zero (IDL ``FIX``),
-    not modulo or floor.  This matters for negative shifts.
+    Two exposures can be paired if the fractional part of their
+    relative shift (truncated toward zero, as IDL ``FIX``; this matters
+    for negative shifts) is at least ``minshift`` pixels.  Each exposure
+    is used at most once.
+
+    - Default order: going through the exposures in order, each unused
+      exposure is paired with the next later unused one that is shifted
+      enough, else an earlier one.
+    - ``snsort``: exposures are taken from highest ``sn`` down, and the
+      partner must also have fractional shift <= ``maxshift`` and
+      ``sn > minsn``.
+
+    The pair containing the largest shift is moved to the front and
+    becomes the reference; all shifts are then made relative to it.
+    Within a pair, the exposures are ordered by increasing ``shift``,
+    which is decreasing measured shift.
+
+    Parameters
+    ----------
+    shifts : sequence of ShiftRecord
+        One per exposure, with ``framenum``, ``shift`` and ``sn``.
+    snsort : bool, optional, keyword-only
+        Pair the best exposures first (see above).  Default False.
+    minshift : float, optional, keyword-only
+        Smallest fractional shift to pair, in pixels.  Default 0.2.
+    maxshift : float, optional, keyword-only
+        Largest fractional shift (``snsort`` only).  Default 0.8.
+    minsn : float, optional, keyword-only
+        Lowest ``sn`` of a partner (``snsort`` only).  Default 3.
+    verbose : bool, optional, keyword-only
+        Print the pairing.  Default False.
+
+    Returns
+    -------
+    pairs : list of DitherPair
+        Reference pair first.
+
+    Raises
+    ------
+    ValueError
+        If there are fewer than 2 exposures or no pair can be made.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.visit.driver import ShiftRecord
+    >>> recs = [ShiftRecord(framenum=f"{61000010 + i}", shift=s, sn=50.0)
+    ...         for i, s in enumerate([0.0, 0.5, 0.0, 0.5])]
+    >>> [list(p.framenum) for p in find_dither_pairs(recs)]
+    [[61000011, 61000010], [61000013, 61000012]]
     """
 
     nframes = len(shifts)

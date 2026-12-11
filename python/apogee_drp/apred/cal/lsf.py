@@ -1,9 +1,21 @@
-"""Measure and build APOGEE line-spread-function calibrations.
+"""Build APOGEE line-spread-function (apLSF) calibrations.
 
-The implementation replaces the ``mklsf.pro``/``aplsf.pro`` orchestration
-with a NumPy-native Gaussian line-width fit.  The output parameter vectors
-retain the historical ``LSF_GH`` layout and are therefore compatible with
-the existing APOGEE LSF readers.
+Python replacement for IDL ``mklsf.pro``/``aplsf.pro``.  The LSF is the
+shape of an unresolved emission line on the detector, as a function of
+fiber and pixel.  It is measured from sky (airglow) or lamp exposures and
+used by the visit combination, Doppler and ASPCAP.
+
+:func:`build_lsf` is the entry point.  By default it fits each fiber with
+one Gauss-Hermite model across all three chips using
+:class:`apogee_drp.utils.native_lsf.NativeLSFCalibration`.  The per-chip
+fitters in this module are the older alternatives:
+
+- :func:`fit_lsf_chip`: Gaussian width as a polynomial in pixel.
+- :func:`fit_gauss_hermite_chip`: Gauss-Hermite core plus wings, per chip.
+
+All write the historical ``LSF_GH`` parameter layout
+(:func:`pack_ghlsf_parameters`), so the files work with the existing APOGEE
+and Doppler LSF readers.  Spectra here are ordered (fiber, pixel).
 """
 
 from __future__ import annotations
@@ -50,7 +62,30 @@ def _sanitize_frame(frame):
 
 
 def combine_frames(frames):
-    """Add same-dither spectra and propagate their independent errors."""
+    """Sum several extracted exposures taken at the same dither position.
+
+    Parameters
+    ----------
+    frames : list of dict
+        One chip of each exposure, with ``"flux"``, ``"err"`` and
+        ``"mask"`` arrays of shape (nfiber, npix) and optionally a
+        ``"header"``.  Pixels with nonfinite flux or error, or error
+        <= 0, are set to flux 0 and error ``BADERR`` (1e10) first.
+
+    Returns
+    -------
+    combined : dict
+        ``"flux"``: sum of the fluxes.  ``"err"``: errors added in
+        quadrature.  ``"mask"``: bitwise OR of the masks.  ``"header"``:
+        copy of the first header.
+
+    Raises
+    ------
+    ValueError
+        If ``frames`` is empty or the shapes differ.
+    NotImplementedError
+        If the DITHPIX header values differ by 0.01 pixel or more.
+    """
     if not frames:
         raise ValueError("at least one frame is required")
     clean = [_sanitize_frame(frame) for frame in frames]
@@ -70,7 +105,26 @@ def combine_frames(frames):
 
 
 def remove_continuum(flux, width=101):
-    """Subtract a running-median continuum of odd ``width`` from each row."""
+    """Remove the continuum from each spectrum with a running median.
+
+    Parameters
+    ----------
+    flux : array-like, shape (nfiber, npix)
+        Spectra, one per row.
+    width : int, optional
+        Running-median width in pixels along each row.  Must be odd and at
+        least 3.  It should be much wider than the lines.  Default 101.
+
+    Returns
+    -------
+    residual : ndarray of float, shape (nfiber, npix)
+        ``flux`` minus its running median, i.e. the emission lines.
+
+    Raises
+    ------
+    ValueError
+        If ``width`` is even or < 3.
+    """
     if int(width) < 3 or int(width) % 2 == 0:
         raise ValueError("continuum width must be an odd integer of at least 3")
     values = np.asarray(flux, dtype=float)
@@ -79,7 +133,45 @@ def remove_continuum(flux, width=101):
 
 def measure_line_widths(flux, err, mask=None, *, threshold_sigma=10.0,
                         half_width=4, minimum_distance=5):
-    """Measure emission-line centers and Gaussian-equivalent widths."""
+    """Find emission lines in one spectrum and measure their Gaussian widths.
+
+    1. Pixels that are masked, nonfinite or have error <= 0 are set to 0.
+    2. Peaks higher than ``threshold_sigma`` times the median error, and at
+       least ``minimum_distance`` pixels apart, are found.
+    3. A Gaussian plus constant is fit to the ``2*half_width+1`` pixels
+       around each peak, starting from the flux-weighted center and width.
+       If the fit fails, those starting values are used.  Lines with sigma
+       outside 0.3-8 pixels are dropped.
+
+    Parameters
+    ----------
+    flux : array-like, shape (npix,)
+        Continuum-subtracted spectrum of one fiber (see
+        :func:`remove_continuum`).
+    err : array-like, shape (npix,)
+        Its 1-sigma errors.
+    mask : array-like, shape (npix,), optional
+        Pixel mask; nonzero pixels are not used.  Default None.
+    threshold_sigma : float, optional, keyword-only
+        Detection threshold in units of the median error.  Default 10.
+    half_width : int, optional, keyword-only
+        Half-width in pixels of the fitting window.  Default 4.
+    minimum_distance : int, optional, keyword-only
+        Smallest separation between peaks, in pixels.  Default 5.
+
+    Returns
+    -------
+    lines : ndarray of float, shape (nline, 4)
+        Columns: center (pixel), sigma (pixels), peak height and summed
+        flux in the window.  Empty (0, 4) if there are no good pixels or
+        lines.
+
+    Raises
+    ------
+    ValueError
+        If ``flux`` and ``err`` are not matching 1-D arrays, or ``mask``
+        does not match.
+    """
     values = np.asarray(flux, dtype=float)
     errors = np.asarray(err, dtype=float)
     if values.ndim != 1 or errors.shape != values.shape:
@@ -128,7 +220,41 @@ def measure_line_widths(flux, err, mask=None, *, threshold_sigma=10.0,
 
 def fit_sigma_model(measurements, *, npix=2048, order=1,
                     rejection_sigma=4.0):
-    """Robustly fit LSF sigma as a polynomial in detector position."""
+    """Fit the LSF width as a polynomial in pixel, rejecting outliers.
+
+    The pixel coordinate is centered on the detector, x = center -
+    (npix-1)/2, to keep the coefficients well conditioned.  For a linear
+    fit the first pass uses the Theil-Sen estimator, which ignores
+    outliers.  Up to three passes then reject lines more than
+    ``rejection_sigma`` robust standard deviations (1.4826 x the median
+    absolute deviation) from the fit and refit.
+
+    Parameters
+    ----------
+    measurements : array-like, shape (nline, >=2)
+        Line measurements; column 0 is the center (pixel) and column 1
+        the sigma (pixels), as from :func:`measure_line_widths`.
+    npix : int, optional, keyword-only
+        Number of detector pixels, for the centering.  Default 2048.
+    order : int, optional, keyword-only
+        Polynomial order.  Default 1.
+    rejection_sigma : float, optional, keyword-only
+        Outlier rejection threshold.  Default 4.
+
+    Returns
+    -------
+    coefficient : ndarray, shape (order+1,)
+        Polynomial coefficients, constant first, in the centered x.
+    good : ndarray of bool, shape (nline,)
+        Lines used in the final fit.
+    xoffset : float
+        Offset added to pixel to get x: -(npix-1)/2.
+
+    Raises
+    ------
+    ValueError
+        If ``measurements`` has the wrong shape or too few valid lines.
+    """
     lines = np.asarray(measurements, dtype=float)
     if lines.ndim != 2 or lines.shape[1] < 2:
         raise ValueError("measurements must have columns center and sigma")
@@ -167,7 +293,27 @@ def _parameter_vector(coefficient, xoffset):
 
 
 def gaussian_lsf_array(parameters, npix, *, nlsfpix=None):
-    """Evaluate normalized binned-pixel Gaussian LSFs across a detector."""
+    """Evaluate a Gaussian LSF at every pixel of one fiber.
+
+    Parameters
+    ----------
+    parameters : array-like
+        LSF parameter vector of one fiber in the Gaussian layout written
+        by :func:`fit_lsf_chip`: [binsize, xoffset, 0, order, c0, c1,
+        ...].  The width at pixel p is sigma = polyval(p + xoffset, c),
+        clipped at 0.3 pixels.
+    npix : int
+        Number of pixels.
+    nlsfpix : int, optional, keyword-only
+        Number of LSF samples per pixel, made odd and at least 3.
+        Default: about 10 x the largest sigma.
+
+    Returns
+    -------
+    lsf : ndarray of float32, shape (nlsfpix, npix)
+        The LSF at offsets -nlsfpix//2 ... +nlsfpix//2 from each pixel,
+        each column summing to 1.
+    """
     parameters = np.asarray(parameters, dtype=float)
     order = int(parameters[3])
     coefficient = parameters[4:5 + order]
@@ -186,7 +332,56 @@ def gaussian_lsf_array(parameters, npix, *, nlsfpix=None):
 def pack_ghlsf_parameters(binsize, xoffset, porder, ghcoefs, *,
                           wproftype=1, wporder=(0, 0),
                           wcoefs=(0.03, 3.5)):
-    """Pack coefficients into the historical APOGEE LSF_GH layout."""
+    """Pack Gauss-Hermite LSF coefficients into the APOGEE ``LSF_GH`` vector.
+
+    This is the parameter layout of apLSF files, read by
+    ``doppler.lsf.unpack_ghlsf_params`` and the IDL ``lsf_gh`` routines.
+    The vector is::
+
+        [binsize, xoffset, Horder,
+         Porder[0..Horder],              # polynomial order of each GH term
+         GHcoefs (sum(Porder+1) values), # sigma, H1, H2, ... polynomials
+         Wproftype, nWpar,
+         WPorder[0..nWpar-1],            # polynomial order of each wing term
+         Wcoefs (sum(WPorder+1) values)] # wing fraction, wing width, ...
+
+    Each coefficient is a polynomial in (pixel + xoffset), constant term
+    first.
+
+    Parameters
+    ----------
+    binsize : float
+        Pixel bin size the profile is integrated over (1 for native
+        pixels).
+    xoffset : float
+        Offset added to the pixel number before evaluating the
+        polynomials, usually -(npix-1)/2.
+    porder : sequence of int
+        Polynomial order of each Gauss-Hermite term: sigma, then H1,
+        H2, ...  Its length is Horder + 1.
+    ghcoefs : array-like
+        The coefficients, either flat (sum(porder+1) values) or 2-D with
+        one row per term (extra columns ignored).
+    wproftype : int, optional, keyword-only
+        Wing profile type (1 = Gaussian, 2 = Lorentzian, ... as in
+        ``doppler.lsf.ghwingsbin``).  Default 1.
+    wporder : sequence of 2 int, optional, keyword-only
+        Polynomial orders of the two wing parameters.  Default (0, 0).
+    wcoefs : array-like, optional, keyword-only
+        Wing coefficients (fraction of light in the wings, wing width in
+        pixels), flat or one row per parameter.  Default (0.03, 3.5).
+
+    Returns
+    -------
+    parameters : ndarray of float
+        The packed vector.
+
+    Raises
+    ------
+    ValueError
+        If the orders are not non-negative integers, ``wporder`` does not
+        have 2 entries, or the number of coefficients does not match.
+    """
     porder = np.asarray(porder)
     wporder = np.asarray(wporder)
     if (porder.ndim != 1 or porder.size == 0 or
@@ -281,15 +476,43 @@ def _gausshermitebin(x, par, binsize=1.0):
 
 def evaluate_gauss_hermite_lsf(parameters, centers, offsets, *,
                                 positive=False, normalize=False):
-    """Evaluate an APOGEE Gauss-Hermite LSF exactly as IDL ``lsf_gh``/``apgprofile``.
+    """Evaluate an APOGEE Gauss-Hermite LSF, as IDL ``lsf_gh``/``apgprofile``.
 
-    ``offsets`` are pixel offsets from each center.  The Gauss-Hermite core gets
-    height ``1 - W0`` (W0 = wing fraction), H0 = 1 and the stored H1..Hn
-    coefficients unchanged; ``gausshermitebin`` applies the Hermite-function
-    normalization itself.  Two bugs in doppler 1.0.10 make ``doppler.lsf.ghlsf``
-    unusable here: it divides the coefficients by sqrt(2*pi*n!) before calling
-    ``gausshermitebin``, normalizing twice (the core is ~2.5x too weak against
-    the wings), and its ``gausshermitebin`` drops the highest-order term.
+    The profile at each center is a pixel-integrated Gauss-Hermite core
+    with height 1 - W0 (W0 = wing fraction), H0 = 1 and the stored
+    H1..Hn, plus the wing profile with height W0.  The coefficients are
+    evaluated at (center + xoffset).
+
+    Do not use ``doppler.lsf.ghlsf`` (doppler 1.0.10) for this: it divides
+    the coefficients by sqrt(2*pi*n!) before calling ``gausshermitebin``,
+    normalizing twice (the core comes out ~2.5x too weak against the
+    wings), and its ``gausshermitebin`` drops the highest-order term.
+
+    Parameters
+    ----------
+    parameters : array-like or dict
+        ``LSF_GH`` parameter vector of one fiber (see
+        :func:`pack_ghlsf_parameters`), or the dict from
+        ``doppler.lsf.unpack_ghlsf_params``.
+    centers : float or array-like, shape (ncen,)
+        Pixel positions of the line centers.
+    offsets : array-like, shape (noff,)
+        Pixel offsets from each center at which to evaluate.
+    positive : bool, optional, keyword-only
+        Set negative values (from the Hermite terms) to 0.  Default False.
+    normalize : bool, optional, keyword-only
+        Scale each profile to sum to 1 over ``offsets``.  Default False.
+
+    Returns
+    -------
+    lsf : ndarray, shape (ncen, noff), or (noff,) for one center
+        The LSF values.
+
+    Raises
+    ------
+    ValueError
+        If ``centers`` or ``offsets`` are not finite 1-D arrays, or
+        ``normalize`` is set and a profile sums to <= 0.
     """
     from doppler.lsf import ghwingsbin, unpack_ghlsf_params
 
@@ -343,7 +566,47 @@ def evaluate_gauss_hermite_lsf(parameters, centers, offsets, *,
 
 def fit_lsf_chip(frame, *, fibers=None, threshold_sigma=10.0,
                  continuum_width=101, polynomial_order=1, nlsfpix=None):
-    """Fit Gaussian LSF parameters and arrays for one detector chip."""
+    """Fit a Gaussian LSF to every fiber of one chip (the simple method).
+
+    For each fiber: remove the continuum, measure the emission lines
+    (:func:`measure_line_widths`) and fit their sigma as a polynomial in
+    pixel (:func:`fit_sigma_model`).  Used by :func:`build_lsf` with
+    ``global_fit=False`` and ``full=False``.
+
+    Parameters
+    ----------
+    frame : dict
+        One chip of combined spectra (:func:`combine_frames`): ``"flux"``,
+        ``"err"``, ``"mask"`` of shape (nfiber, npix).
+    fibers : array-like of int, optional, keyword-only
+        Row indices (0-based) of the fibers to fit.  Default: all.
+    threshold_sigma : float, optional, keyword-only
+        Line detection threshold; see :func:`measure_line_widths`.
+        Default 10.
+    continuum_width : int, optional, keyword-only
+        See :func:`remove_continuum`.  Default 101.
+    polynomial_order : int, optional, keyword-only
+        Order of the sigma polynomial.  Default 1.
+    nlsfpix : int, optional, keyword-only
+        Number of LSF samples per pixel in the output array.  Default:
+        about 10 x the largest sigma.
+
+    Returns
+    -------
+    parameters : ndarray, shape (nfiber, 5+polynomial_order)
+        Gaussian parameter vector of each fiber (see
+        :func:`gaussian_lsf_array`).  NaN for fibers not fit.
+    arrays : ndarray of float32, shape (nlsfpix, nfiber, npix)
+        The LSF of each fiber at each pixel.
+    diagnostics : structured ndarray
+        One row per line: fiber, center, sigma, height, flux and whether
+        it was used in the fit (accepted).
+
+    Raises
+    ------
+    ValueError
+        If ``fibers`` has an index out of range.
+    """
     clean = _sanitize_frame(frame)
     residual = remove_continuum(clean["flux"], continuum_width)
     nfiber, npix = residual.shape
@@ -538,7 +801,65 @@ def fit_gauss_hermite_chip(
         continuum_width=101, porder=(1, 1, 1, 1, 1, 0),
         wporder=(0, 0), wproftype=1, binsize=1.0, nsigfit=8.0,
         nlsfpix=None, max_nfev=2000):
-    """Fit Doppler-compatible Gauss-Hermite LSFs for one detector chip."""
+    """Fit a Gauss-Hermite LSF with wings to every fiber of one chip.
+
+    Python version of the per-chip IDL ``aplsf.pro`` fit.  Used by
+    :func:`build_lsf` with ``global_fit=False`` and ``full=True``.  For
+    each fiber, the emission lines are found (:func:`measure_line_widths`)
+    and then all lines are fit together (``scipy.optimize.least_squares``)
+    with their own heights and centers and one shared LSF whose
+    Gauss-Hermite and wing parameters are polynomials in pixel.  Each fit
+    starts from the previous fiber's solution.  Fibers with too few lines
+    take the parameters of the nearest fitted fiber, and a fiber whose
+    LSF at the middle pixel differs from its neighbor's by more than 0.03
+    is replaced by its neighbor's.
+
+    Parameters
+    ----------
+    frame : dict
+        One chip of combined spectra (:func:`combine_frames`): ``"flux"``,
+        ``"err"``, ``"mask"`` of shape (nfiber, npix).
+    fibers : array-like of int, optional, keyword-only
+        Row indices (0-based) of the fibers to fit.  Default: all.
+    threshold_sigma : float, optional, keyword-only
+        Line detection threshold.  Default 10.
+    continuum_width : int, optional, keyword-only
+        See :func:`remove_continuum`.  Default 101.
+    porder : sequence of int, optional, keyword-only
+        Polynomial order of each Gauss-Hermite term (sigma, H1, ...).
+        Default (1, 1, 1, 1, 1, 0): linear sigma and H1-H4, constant H5.
+    wporder : sequence of 2 int, optional, keyword-only
+        Polynomial orders of the wing fraction and wing width.
+        Default (0, 0).
+    wproftype : int, optional, keyword-only
+        Wing profile type, 1-5 (see :func:`pack_ghlsf_parameters`).
+        Default 1.
+    binsize : float, optional, keyword-only
+        Pixel bin size.  Default 1.
+    nsigfit : float, optional, keyword-only
+        Half-width of each line's fitting window, in units of its sigma.
+        Default 8.
+    nlsfpix : int, optional, keyword-only
+        Number of LSF samples per pixel in the output array.  Default:
+        about 10 x the largest sigma.
+    max_nfev : int, optional, keyword-only
+        Maximum function evaluations per fiber fit.  Default 2000.
+
+    Returns
+    -------
+    parameters : ndarray, shape (nfiber, nparam)
+        ``LSF_GH`` vector of each fiber (:func:`pack_ghlsf_parameters`).
+    arrays : ndarray of float32, shape (nlsfpix, nfiber, npix)
+        The LSF of each fiber at each pixel, positive and normalized.
+    diagnostics : structured ndarray
+        One row per line: fiber, center, sigma, height, flux and whether
+        the fiber's fit converged (accepted).
+
+    Raises
+    ------
+    ValueError
+        If an option is invalid, or no fiber has enough lines.
+    """
     from doppler.lsf import unpack_ghlsf_params
 
     clean = _sanitize_frame(frame)
@@ -667,16 +988,156 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
               native_fill_missing=None, native_fill_method="local_linear",
               native_fill_neighbors=5, native_check_filled_peaks=True,
               native_sigma_options=None):
-    """Process lamp frames and build three APOGEE LSF calibration files.
+    """Build an APOGEE LSF calibration (apLSF) from sky or lamp exposures.
 
-    The default (global_fit=True) fits one native-pixel Gauss-Hermite model
-    per fiber across all three chips with ``utils.native_lsf`` from the
-    airglow catalog, and writes the three standard apLSF chip files (LSFPARS,
-    LSF ARRAY) plus the global apLSF-ID file. On the LSF sky frame 40030031
-    this fits isolated airglow lines about as well as the IDL LSF, while the
-    per-chip fits below (global_fit=False: Gaussian, or Gauss-Hermite with
-    full=True) are much worse. fibers are physical IDs 1..300 in global mode.
-    on_error='record' fills failed fibers from their neighbors (flagged).
+    Python replacement for IDL ``mklsf.pro``.  ``makecal("lsf", lsfid)``
+    and ``makecal --lsf <lsfid>`` call it with the frames and ``psfid`` of
+    the lsf row in the master calibration file and the multiwave solution
+    valid at that MJD (made first if missing).
+
+    1. Processes the exposures through ap3d, ap2d and wavelength
+       calibration (``process``), shifting the multiwave solution to the
+       sky lines (``skywave=True``), as IDL ``mklsf`` does.
+    2. Sums the exposures for each chip (:func:`combine_frames`).
+    3. Fits the LSF:
+
+       - ``global_fit=True`` (default): for each fiber, one Gauss-Hermite
+         model in native pixels across all three chips, fit to isolated
+         airglow lines from the DRP catalog
+         (``data/skylines/airglow.txt``) with
+         :class:`~apogee_drp.utils.native_lsf.NativeLSFCalibration`.  On
+         the LSF sky frame 40030031 this fits isolated airglow lines about
+         as well as the IDL LSF.  Fibers that fail are filled from their
+         neighbors and flagged (see ``on_error``), and a PDF of
+         diagnostic plots is written.
+       - ``global_fit=False``: an independent fit per chip, either a
+         Gaussian (:func:`fit_lsf_chip`) or, with ``full=True``, a
+         Gauss-Hermite with wings (:func:`fit_gauss_hermite_chip`).  These
+         fit the airglow lines much worse and are kept for comparison.
+
+    4. Writes one file per chip plus a fourth combined/diagnostic file.
+
+    Nothing is built if the product exists, unless ``clobber``.
+
+    Parameters
+    ----------
+    lsfid : int or array-like of int
+        Exposure numbers of the sky or lamp frames (all at the same dither
+        position).  The first is the LSF ID.
+    waveid : int
+        Wavelength (multiwave) calibration used for the wavelengths.
+        Required.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    darkid, flatid : int, optional, keyword-only
+        Dark and flat calibrations used for processing.
+    psfid : int, keyword-only
+        PSF calibration used for extraction.  Required.
+    fiberid : int, optional, keyword-only
+        Ignored (kept for the IDL interface).
+    fibers : array-like of int, optional, keyword-only
+        Fibers to fit.  With ``global_fit`` these are fiber IDs 1-300;
+        otherwise 0-based row indices.  Default: all.
+    threshold_sigma, continuum_width : optional, keyword-only
+        Per-chip fits only; see :func:`fit_lsf_chip`.  Defaults 10, 101.
+    polynomial_order : int, optional, keyword-only
+        Per-chip Gaussian fit only.  Default 1.
+    clobber : bool, optional, keyword-only
+        Rebuild, and reprocess the exposures, even if they exist.
+        Default False.
+    full : bool, optional, keyword-only
+        Per-chip fits only: use the Gauss-Hermite fit instead of the
+        Gaussian.  Default False.
+    porder, wporder, wproftype, binsize, nsigfit, max_nfev : optional, keyword-only
+        Per-chip Gauss-Hermite fit only; see
+        :func:`fit_gauss_hermite_chip`.
+    nlsfpix : int, optional, keyword-only
+        Number of LSF samples per pixel in the LSF ARRAY.  Default: 33
+        (half-width 16) for the global fit, about 10 x the largest sigma
+        for the per-chip fits.
+    newwave, plot : bool, optional, keyword-only
+        Ignored (kept for the IDL interface).
+    nowait : bool, optional, keyword-only
+        Check the lock file continuously instead of every 10 seconds
+        (``waittime=0``).  It still waits for another process's lock.
+        Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+    global_fit : bool, optional, keyword-only
+        Use the native three-chip fit (see step 3).  Default True.
+    native_degree : int, optional, keyword-only
+        Global fit: polynomial degree in pixel of each LSF parameter.
+        Default 3.
+    native_horder : int, optional, keyword-only
+        Global fit: highest Hermite order.  Default 5.
+    line_catalog : str, Path or Table, optional, keyword-only
+        Global fit: airglow line catalog.  Default: the DRP catalog.
+    on_error : {"record", "raise"}, optional, keyword-only
+        Global fit: ``"record"`` notes fibers that fail and fills them;
+        ``"raise"`` stops at the first failure.  Default ``"record"``.
+    native_min_snr : float, optional, keyword-only
+        Global fit: smallest S/N of a line to use.  Default 15.
+    native_coordinate : {"pixel", "log_wavelength"}, optional, keyword-only
+        Global fit: coordinate the LSF is modeled in.  Default
+        ``"pixel"``.
+    native_degree_overrides : dict of int to int, optional, keyword-only
+        Global fit: polynomial degree for particular fiber IDs.
+    native_fill_missing : bool, optional, keyword-only
+        Global fit: fill failed fibers from their neighbors.  Default
+        None: fill in ``"pixel"`` mode, not in ``"log_wavelength"`` mode.
+    native_fill_method : str, optional, keyword-only
+        Global fit: how to fill; see
+        ``NativeLSFCalibration.fill_missing``.  Default
+        ``"local_linear"``.
+    native_fill_neighbors : int, optional, keyword-only
+        Global fit: number of neighboring fibers used to fill.  Default 5.
+    native_check_filled_peaks : bool, optional, keyword-only
+        Global fit: check each filled fiber against its own lines and
+        refine its sigma.  Default True.
+    native_sigma_options : dict, optional, keyword-only
+        Global fit: extra options for that check.
+
+    Returns
+    -------
+    calibration : NativeLSFCalibration or None
+        With ``global_fit``, the fitted calibration (per-fiber models,
+        status and provenance).  None for the per-chip fits or if the
+        product already existed.
+
+    Raises
+    ------
+    ValueError
+        If ``lsfid`` is empty, or ``psfid`` or ``waveid`` is missing.
+    RuntimeError
+        If the ap1D files have no wavelengths or not all products were
+        written.
+    NotImplementedError
+        If the exposures are at different dither positions.
+
+    Notes
+    -----
+    Writes in ``cal/<instrument>/lsf/``:
+
+    ``<p>LSF-<chip>-<id>.fits``
+        Per chip.  Primary HDU (EXTNAME = LSFPARS): the LSF_GH parameters,
+        numpy shape (nparam, 300), i.e. [300, nparam] in IDL.
+        ``LSF ARRAY``: the LSF of every fiber at every pixel, shape
+        (nlsfpix, 300, 2048).
+    ``<p>LSF-<id>-diagnostics.fits``
+        The global model (global fit) or the line tables per chip
+        (per-chip fits), and with the global fit a ``.pdf`` of
+        diagnostic plots next to it.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.lsf import build_lsf
+    >>> cal = build_lsf([40030031], 39990000, psfid=40030035,   # doctest: +SKIP
+    ...                 darkid=15640003, flatid=2410013)
+    >>> cal.filled_fibers      # fibers estimated from their neighbors   # doctest: +SKIP
     """
     del fiberid, newwave, plot  # retained for API compatibility
     frames = [int(value) for value in np.atleast_1d(lsfid)]

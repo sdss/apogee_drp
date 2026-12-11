@@ -12,22 +12,46 @@ import numpy as np
 
 
 def aplincorr(slice_in, lindata, *, legacy=False):
-    """Apply an APOGEE polynomial linearity correction.
+    """Correct one row of a ramp for detector non-linearity (IDL ``aplincorr``).
+
+    For each of the 4 readout channels (512 columns each), the counts
+    since reset are estimated for every read r >= 2 as
+    (read r - read 1) x (r+1)/(r-1), the same estimate used to measure
+    the linearity (:func:`~.detector.sample_linearity`).  The correction
+    factor is c0 + c1*counts + c2*counts**2 + ..., using that channel's
+    coefficients; reads 0 and 1 use the factor of read 2.  Every read is
+    divided by its factor.
 
     Parameters
     ----------
-    slice_in : array-like
-        Detector slice with shape ``(2048, nreads)``.
-    lindata : array-like
-        Coefficients with shape ``(4, ncoeff)``; one polynomial per
-        512-column detector output.
-    legacy : bool, optional
-        Reproduce the IDL assignment bug and correct only read zero.
+    slice_in : array-like, shape (2048, nreads)
+        One detector row (2048 columns) of the raw ramp, reads along the
+        second axis.  At least 3 reads.
+    lindata : array-like, shape (4, ncoeff)
+        Linearity coefficients for each channel, constant first (the
+        LINEARITY CORRECTION extension of an apDetector file, transposed).
+    legacy : bool, optional, keyword-only
+        Reproduce the IDL bug that only corrects read 0 (``slice_out
+        [0:2047]`` addresses the first column in IDL).  Default False:
+        correct every read.
 
     Returns
     -------
-    numpy.ndarray
-        Corrected slice, with floating-point dtype.
+    corrected : ndarray of float, shape (2048, nreads)
+        The corrected row.
+
+    Raises
+    ------
+    ValueError
+        If the shapes are wrong or there are fewer than 3 reads.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> ramp = np.tile(np.arange(5.0) * 1000, (2048, 1))
+    >>> lin = np.tile([1.0, 0.0, 0.0], (4, 1))       # no correction
+    >>> np.allclose(aplincorr(ramp, lin), ramp)
+    True
     """
     data = np.asarray(slice_in)
     coef = np.asarray(lindata)

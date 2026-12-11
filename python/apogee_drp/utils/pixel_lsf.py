@@ -189,13 +189,34 @@ class NativePixelLSF(NativePolynomialLSF):
 
 
 def pixel_line_windows(lines, files, fiber, chip_offsets=None):
-    """Put identical selected measurements and doublets on native pixel axes.
+    """Convert line windows from wavelength to detector pixel coordinates.
 
     Wavelength is used only for identifying catalog lines and their doublet
     separation. The fitted GH profile and coefficient variations use pixels.
     Measured chip offsets come from the first wavelength-solution coefficient,
     matching the historical APLSF global-pixel fit. Explicit offsets can be
     supplied for alternate input formats; offsets are never guessed from gaps.
+
+    Parameters
+    ----------
+    lines : LineWindows
+        From :func:`~apogee_drp.utils.calibration_lsf.load_calibration_windows`.
+    files : sequence of str
+        The three ap1D files.
+    fiber : int
+        Fiber ID.
+    chip_offsets : array-like, shape (3,), optional
+        Pixel offsets of chips a, b, c in the common coordinate
+        X = pixel + offset.  Default: from the wavelength solutions.
+
+    Returns
+    -------
+    pixel_lines : LineWindows
+        Same lines in pixel coordinates.
+    offsets : ndarray, shape (3,)
+        Chip offsets used.
+    npix : int
+        Pixels per chip.
     """
     wave = []
     offsets = []
@@ -273,7 +294,40 @@ def pixel_line_windows(lines, files, fiber, chip_offsets=None):
 def fit_native_pixel(
     lines, files, fiber, degree=3, horder=5, chip_offsets=None, max_nfev=160
 ):
-    """Fit one standard pixel-based GH model to all three detectors jointly."""
+    """Fit the LSF of one fiber in pixel coordinates on all three chips at once.
+
+    The fields of the Gauss-Hermite model are Chebyshev polynomials of
+    X = pixel + chip offset, shared by the three chips (as IDL APLSF
+    ``fitmethod=3``).
+
+    Parameters
+    ----------
+    lines : LineWindows
+        Lines in wavelength coordinates.
+    files : sequence of str
+        The three ap1D files.
+    fiber : int
+        Fiber ID.
+    degree : int, optional
+        Polynomial degree of each field.  Default 3.
+    horder : int, optional
+        Highest Hermite order.  Default 5.
+    chip_offsets : array-like, shape (3,), optional
+        Chip offsets; default from the wavelength solutions.
+    max_nfev : int, optional
+        Most function evaluations.  Default 160.
+
+    Returns
+    -------
+    model : NativePixelLSF
+    pixel_lines : LineWindows
+        The lines in pixel coordinates.
+
+    Raises
+    ------
+    RuntimeError
+        If the fit does not converge.
+    """
     pixel, offsets, npix = pixel_line_windows(lines, files, fiber, chip_offsets)
     factory = lambda *args: NativePixelLSF(*args, chip_offsets=offsets, npix=npix)
     model = fit_native_polynomial(

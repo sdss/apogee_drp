@@ -1,4 +1,9 @@
-"""Littrow ghost mask (apLittrow) builder (IDL MKLITTROW)."""
+"""Littrow ghost mask (apLittrow) builder (IDL MKLITTROW).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.littrow.build_littrow`
+instead.
+"""
 
 import os
 import numpy as np

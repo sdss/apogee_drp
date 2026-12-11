@@ -1,4 +1,4 @@
-"""Large-scale flat-field smoothing translated from ``flatsmooth.pro``."""
+"""Large-scale flat-field smoothing (IDL ``flatsmooth.pro``)."""
 
 from __future__ import annotations
 
@@ -18,10 +18,43 @@ def flatsmooth(
     lobad=0.1,
     hibad=1.5,
 ):
-    """Fit local planes and interpolate their centers across an image.
+    """Make a smooth version of a flat by fitting planes in boxes.
 
-    Array axes follow NumPy convention ``(y, x)``.  Edge regions are allowed
-    to shrink, fixing an implicit fixed-size assumption in the IDL code.
+    Python version of IDL ``flatsmooth.pro``.
+
+    1. Lay a grid of box centers every ``xstep`` columns and ``ystep``
+       rows.  At each center take an ``xbin`` x ``ybin`` box (smaller at
+       the image edges, unlike IDL which assumed full boxes).
+    2. In each box, use pixels with ``lobad`` < value < ``hibad``, find a
+       robust plane (:func:`robust_slope` in x and y, median intercept),
+       reject pixels more than 3 robust sigma from it, refit by least
+       squares and evaluate the plane at the box center.  Boxes with fewer
+       than 4 good pixels are skipped.
+    3. Interpolate the box-center values linearly (Delaunay triangulation)
+       to every pixel.  Outside the triangulation, a single plane fit to
+       all the box centers is used, as IDL ``TRIGRID,/EXTRAPOLATE`` does.
+
+    Parameters
+    ----------
+    image : array-like, shape (ny, nx)
+        Flat field, about 1.
+    xstep, ystep : int, optional, keyword-only
+        Spacing of the box centers in columns and rows.  Default 32.
+    xbin, ybin : int, optional, keyword-only
+        Box width and height in pixels.  Default 101.
+    lobad, hibad : float, optional, keyword-only
+        Only pixels between these values are fit.  Defaults 0.1 and 1.5.
+
+    Returns
+    -------
+    smooth : ndarray of float, shape (ny, nx)
+        The smoothed flat.
+
+    Raises
+    ------
+    ValueError
+        If the image is not 2-D, a step or bin is < 1, or fewer than 3
+        boxes could be fit.
     """
     im = np.asarray(image, dtype=float)
     if im.ndim != 2:

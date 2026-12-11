@@ -14,6 +14,19 @@ def plot_sigma_check(model, lines, output):
     Training/validation labels retain the split used for the sigma correction.
     ``lines=None`` writes an explicit no-data status page. Returns the PDF path.
     Matplotlib is imported only when plotting is requested; models are unchanged.
+
+    Parameters
+    ----------
+    model : NativePixelLSF
+        A filled model after :func:`~apogee_drp.utils.sigma_refinement.refine_sigma`.
+    lines : LineWindows or None
+        The fiber's lines in pixel coordinates.
+    output : str or Path
+        PDF file to write.
+
+    Returns
+    -------
+    output : Path
     """
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_pdf import PdfPages
@@ -129,6 +142,16 @@ def plot_calibration(calibration, output):
     their own peak-check statistics, not donor-fiber diagnostics. Metrics are
     descriptive, not an automatic science-quality certification. No raw spectra
     are needed; this also works on a saved native-pixel calibration.
+
+    Parameters
+    ----------
+    calibration : NativeLSFCalibration
+    output : str or Path
+        PDF file to write.
+
+    Returns
+    -------
+    output : Path
     """
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_pdf import PdfPages

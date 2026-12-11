@@ -1,5 +1,9 @@
 """Daily wavelength solution builder from the arcs of nearby nights, a wrapper
 around apmultiwavecal (IDL MKDAILYWAVE).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.wavecal.build_dailywave`
+instead.
 """
 
 import os

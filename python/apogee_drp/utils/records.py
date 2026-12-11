@@ -111,13 +111,39 @@ def _missing(name: str, default: Any) -> Any:
 
 
 def optional_field(value: Any, name: str, default: Any = None) -> Any:
-    """``get_field`` that returns ``default`` (None) instead of raising."""
+    """Like :func:`get_field`, but return ``default`` if the field is missing.
+
+    Parameters
+    ----------
+    value : dict, record, Table row or object
+        Where to look.
+    name : str
+        Field name (case-insensitive).
+    default : optional
+        Returned if the field is missing.  Default None.
+
+    Returns
+    -------
+    field
+    """
     return get_field(value, name, default)
 
 
 def set_field(value: Any, name: str, data: Any) -> None:
-    """Set field ``name`` of a dict (matching an existing key ignoring case,
-    else adding ``name``) or an attribute of any other object."""
+    """Set a field of a dict, or an attribute of any other object.
+
+    For a dict an existing key matching ``name`` regardless of case is
+    replaced; otherwise ``name`` is added.
+
+    Parameters
+    ----------
+    value : dict or object
+        Where to set it.
+    name : str
+        Field name.
+    data
+        New value.
+    """
     if isinstance(value, dict):
         for key in value:
             if str(key).lower() == name.lower():
@@ -129,10 +155,24 @@ def set_field(value: Any, name: str, data: Any) -> None:
 
 
 def chip(frame: Any, index: int) -> Any:
-    """Chip ``index`` (0, 1, 2 for a, b, c) of a three-chip frame.
+    """Return one chip of a three-chip frame.
 
-    Accepts IDL-style frames with ``chipa/chipb/chipc`` fields (any case) and
-    sequences of three chips.
+    Parameters
+    ----------
+    frame : VisitFrame, dict, record or sequence
+        A frame with ``chipa``/``chipb``/``chipc`` fields (any case), or a
+        sequence of three chips.
+    index : int
+        0, 1 or 2 for chip a, b or c.
+
+    Returns
+    -------
+    chip
+
+    Raises
+    ------
+    MissingFieldError
+        If the frame has no such chip.
     """
     letter = "abc"[index]
     found = get_field(frame, f"chip{letter}", None)
@@ -145,5 +185,15 @@ def chip(frame: Any, index: int) -> Any:
 
 
 def chips(frame: Any) -> list[Any]:
-    """The three chips of a frame, in a, b, c order."""
+    """Return the three chips of a frame, in a, b, c order.
+
+    Parameters
+    ----------
+    frame : VisitFrame, dict, record or sequence
+        See :func:`chip`.
+
+    Returns
+    -------
+    chips : list
+    """
     return [chip(frame, index) for index in range(3)]

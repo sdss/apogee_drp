@@ -26,16 +26,34 @@ from .shift import dither_shift as native_dither_shift
 
 
 class NativeVisitBackendMixin:
-    """Concrete implementations of the translated visit numerical stages.
+    """The numerical steps of the visit reduction, for a backend to inherit.
 
-    Required plan keys for the native wrappers are:
+    Implements the :class:`~.driver.VisitBackend` methods that do not
+    depend on where files live, using the Python ports:
 
-    - ``telluric_files``: three preconvolved calibration filenames, unless
-      ``telluric_models`` already contains the sampled model array;
-    - ``plate_files`` and ``visit_directory`` for product writing.
+    ===========================  =========================================
+    Method                       Uses
+    ===========================  =========================================
+    ``dither_shift``             :func:`~.shift.dither_shift` (xcorr)
+    ``sky_subtract``             :mod:`apogee_drp.apred.sky`
+    ``telluric_correct``         :mod:`apogee_drp.apred.sky.telluric`
+    ``combine_dithers``          :func:`~.combine.dither_combine`
+    ``flux_calibrate``           :func:`~.flux.flux_calibrate`
+    ``write_cframes``            :func:`~.io.write_cframes`
+    ``write_visit_products``     :func:`~.output.write_visit_products`
+    ``load_frame``               :func:`~.io.read_cframes`
+    ===========================  =========================================
 
-    A subclass may override :meth:`resolve_telluric_files` and
-    :meth:`visit_product_options` to use the standard SDSS tree instead.
+    plus header and array helpers.  A subclass supplies the file-system
+    part (plans, file names, calibrations, plugmaps, summaries); see
+    :class:`~.apload_backend.ApLoadVisitBackend`.
+
+    Without overriding, these plan keys are needed: ``telluric_files``
+    (three preconvolved apTelluric files, unless ``telluric_models``
+    holds the models), and ``plate_files`` and ``visit_directory`` for
+    the products.  A subclass may override :meth:`resolve_telluric_files`
+    and :meth:`visit_product_options` to find them in the SDSS tree, as
+    ApLoadVisitBackend does.
     """
 
     def load_frame(self, files: Sequence[str], *, kind: str) -> Any:

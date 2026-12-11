@@ -9,7 +9,35 @@ import numpy as np
 
 
 def unpack_parameters(values):
-    """Decode one packed parameter vector, validating counts and polynomial orders."""
+    """Unpack one fiber's Gauss-Hermite LSF parameter vector into a dict.
+
+    The packed layout (apLSF files, ``LSFPARS``; Doppler
+    ``unpack_ghlsf_params``) is: binsize, Xoffset, Horder, Porder[Horder+1],
+    the polynomial coefficients of each GH term (Porder[i]+1 each),
+    Wproftype, nWpar, WPorder[nWpar], and the wing coefficients.  Zero
+    padding at the end is allowed.
+
+    Parameters
+    ----------
+    values : array-like, shape (n,)
+        Packed vector, all finite.
+
+    Returns
+    -------
+    params : dict
+        ``binsize`` (pixel binning), ``Xoffset`` (pixel offset of the
+        polynomials), ``Horder`` (highest Hermite order), ``Porder``
+        (polynomial order of each GH term; term 0 is sigma),
+        ``GHcoefs`` (array (Horder+1, max order+1), constant first),
+        ``Wproftype``, ``nWpar``, ``WPorder`` and ``Wcoefs`` (same for the
+        wings).
+
+    Raises
+    ------
+    ValueError
+        If the vector is not 1-D finite, is truncated, has invalid
+        counts or orders, no wing parameters, or nonzero trailing values.
+    """
     a = np.asarray(values, float)
     if a.ndim != 1 or len(a) < 6 or not np.isfinite(a).all():
         raise ValueError("Expected a finite one-dimensional packed LSF array")
@@ -67,7 +95,34 @@ def unpack_parameters(values):
 
 
 def pack_parameters(p):
-    """Encode ascending-power GH and wing polynomial coefficient arrays."""
+    """Pack an LSF parameter dict into the flat vector layout.
+
+    The inverse of :func:`unpack_parameters`; the result is checked by
+    unpacking it again.
+
+    Parameters
+    ----------
+    p : dict
+        Keys as returned by :func:`unpack_parameters`.
+
+    Returns
+    -------
+    values : ndarray of float
+
+    Raises
+    ------
+    ValueError
+        If the packed result is invalid.
+
+    Examples
+    --------
+    >>> v = [1, 0, 0, 1, 1.0, 0.001, 0, 1, 0, 0.0]
+    >>> p = unpack_parameters(v)
+    >>> p["Porder"], p["GHcoefs"]
+    (array([1]), array([[1.   , 0.001]]))
+    >>> pack_parameters(p).tolist() == v
+    True
+    """
     values = [p["binsize"], p["Xoffset"], p["Horder"], *p["Porder"]]
     for row, order in zip(p["GHcoefs"], p["Porder"]):
         values.extend(row[: order + 1])

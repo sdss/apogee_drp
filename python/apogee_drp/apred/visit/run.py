@@ -1,4 +1,13 @@
-"""Command-line entry point for the Python ap1dvisit translation."""
+"""Command line for the visit reduction (ap1dvisit).
+
+Usage::
+
+    python -m apogee_drp.apred.visit.run apPlan-12345-61377.yaml \
+        --apred daily --telescope apo25m [--clobber] [--verbose]
+
+Normally the reduction runs through ``apred``, which also loads the
+visits into the database; this runner does not (``ingest`` is off).
+"""
 
 from __future__ import annotations
 
@@ -11,7 +20,16 @@ from .driver import ap1dvisit
 
 
 def parser() -> argparse.ArgumentParser:
-    """Command-line parser of the native visit-reduction runner."""
+    """Make the argument parser of the visit-reduction command.
+
+    Returns
+    -------
+    parser : argparse.ArgumentParser
+        Arguments: ``planfiles`` (one or more apPlan files), ``--apred``
+        and ``--telescope`` (required), and the flags ``--clobber``,
+        ``--test``, ``--halt``, ``--dithonly`` and ``--verbose`` (see
+        :func:`~.driver.ap1dvisit`).
+    """
     result = argparse.ArgumentParser(prog="python -m apogee_drp.apred.visit.run")
     result.add_argument("planfiles", nargs="+")
     result.add_argument("--apred", required=True)
@@ -25,8 +43,18 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the visit reduction (AP1DVISIT) on one or more apPlan files; returns
-    the exit status.
+    """Run :func:`~.driver.ap1dvisit` on the given apPlan files.
+
+    Parameters
+    ----------
+    argv : sequence of str, optional
+        Command-line arguments (see :func:`parser`).  Default:
+        ``sys.argv[1:]``.
+
+    Returns
+    -------
+    status : int
+        0 if every plan succeeded, else 1.
     """
     args = parser().parse_args(argv)
     logging.basicConfig(

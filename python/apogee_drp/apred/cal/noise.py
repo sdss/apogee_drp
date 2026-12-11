@@ -1,4 +1,4 @@
-"""Photon-transfer/noise analysis utilities translated from ``noise.pro``."""
+"""Photon-transfer (noise vs. signal) analysis (IDL ``noise.pro``)."""
 
 from __future__ import annotations
 
@@ -6,24 +6,43 @@ import numpy as np
 
 
 def noise(stack, error=None, *, bad=None, bins=40):
-    """Measure empirical variance as a function of mean signal.
+    """Measure the pixel variance as a function of signal (photon transfer).
+
+    From repeated exposures of the same scene (e.g. flats), the mean and
+    variance of each pixel are computed across exposures.  Pixels are
+    then binned by mean signal and the median variance in each bin is
+    found.  For a Poisson-limited detector, variance = signal / gain +
+    read noise**2, so the slope gives the gain.  Optionally the pipeline
+    errors are binned the same way, to check them.
 
     Parameters
     ----------
-    stack : array-like
-        Repeated images with shape ``(nimage, ny, nx)``.
-    error : array-like, optional
-        Pipeline errors with the same shape.
-    bad : array-like, optional
-        Two-dimensional bad-pixel mask.
-    bins : int or array-like
-        Logarithmic bin count or explicit signal edges.
+    stack : array-like, shape (nimage, ny, nx)
+        Repeated images, at least 2.
+    error : array-like, shape (nimage, ny, nx), optional
+        Pipeline 1-sigma errors of the images.  Default None.
+    bad : array-like of bool, shape (ny, nx), optional, keyword-only
+        True for pixels to leave out.  Default None.
+    bins : int or array-like, optional, keyword-only
+        Number of logarithmic bins between the 1st and 99th percentile of
+        the mean signal, or the bin edges.  Default 40.
 
     Returns
     -------
-    dict
-        Binned signal, variance, difference variance, pixel counts, and
-        optional median pipeline variance.
+    result : dict
+        Arrays with one value per bin: ``"signal"`` (median mean signal),
+        ``"variance"`` (median variance across images),
+        ``"difference_variance"`` (median of (image0 - image1)**2 / 2,
+        which is insensitive to fixed patterns), ``"npix"`` (pixels in
+        the bin) and, if ``error`` is given, ``"model_variance"``
+        (median of the pipeline error**2).  Also ``"edges"``, the bin
+        edges.  Empty bins are NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``stack`` is not 3-D with at least 2 images, or ``error`` has a
+        different shape.
     """
     data = np.asarray(stack, dtype=float)
     if data.ndim != 3 or data.shape[0] < 2:

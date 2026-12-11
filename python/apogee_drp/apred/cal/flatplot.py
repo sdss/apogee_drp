@@ -10,7 +10,20 @@ import numpy as np
 
 
 def flatplot(flat, file):
-    """Save a clipped 0.5--1.5 flat-field image as JPEG."""
+    """Save a grayscale image of a flat field (IDL ``flatplot``).
+
+    Parameters
+    ----------
+    flat : array-like, shape (ny, nx)
+        The flat, about 1.  Shown clipped to 0.5-1.5.
+    file : str or Path
+        Output name; the suffix is replaced by ``.jpg``.
+
+    Returns
+    -------
+    output : Path
+        The JPEG written.
+    """
     output = Path(file).with_suffix(".jpg")
     output.parent.mkdir(parents=True, exist_ok=True)
     plt.imsave(output, np.clip(np.asarray(flat), 0.5, 1.5), cmap="gray",

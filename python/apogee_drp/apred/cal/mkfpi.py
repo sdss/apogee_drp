@@ -1,5 +1,9 @@
 """FPI wavelength calibration (apWaveFPI) builder, a wrapper around
 apmultiwavecal (IDL MKFPI).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.fpi.build_fpi`
+instead.
 """
 
 import os

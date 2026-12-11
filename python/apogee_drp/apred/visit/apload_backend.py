@@ -120,13 +120,56 @@ def _pixel_image(data, shape, name):
 
 
 class ApLoadVisitBackend(NativeVisitBackendMixin):
-    """Connect the translated visit reducer to a normal APOGEE reduction tree.
+    """The production backend of :func:`~apogee_drp.apred.visit.driver.ap1dvisit`.
 
-    Parameters other than ``apred`` and ``telescope`` are dependency-injection
-    hooks used by tests and site deployments.  Normal users do not need them.
-    Database ingestion is disabled unless ``ingest=True`` (rows go to the
-    apogee_drp.visit table, as IDL DBINGEST_VISIT does) or an explicit
-    ``visit_ingester`` is supplied.
+    It reads and writes files in the normal APOGEE reduction tree through
+    :class:`~apogee_drp.utils.apload.ApLoad` (apPlan, plugmap/platedata,
+    ap1D, apWave, apLSF, apFlux, apTelluric, apCframe, apPlate, apVisit,
+    apVisitSum), and does the numerical steps (dither shift, sky,
+    telluric, combination, flux calibration) with the methods inherited
+    from :class:`~apogee_drp.apred.visit.backend.NativeVisitBackendMixin`.
+    It is what ``apred`` uses.
+
+    Parameters
+    ----------
+    apred : str
+        Reduction version, e.g. ``"daily"``.
+    telescope : str
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.
+    verbose : bool, optional, keyword-only
+        Print more detail.  Default False.
+    ingest : bool, optional, keyword-only
+        Load the apVisitSum rows into the ``apogee_drp.visit`` database
+        table (as IDL ``dbingest_visit``).  Default False, so test runs
+        do not touch the database.
+    load : ApLoad, optional, keyword-only
+        Loader to use.  Default: ``ApLoad(apred, telescope)``.
+    plan_loader : callable, optional, keyword-only
+        Replacement for :func:`apogee_drp.utils.plan.load` (tests).
+    platedata_loader : callable, optional, keyword-only
+        Replacement for the plugmap/platedata reader (tests).
+    lsf_builder : callable, optional, keyword-only
+        Called by ``make_lsf`` to build a missing LSF.
+    visit_ingester : callable, optional, keyword-only
+        Function given the visit rows to load them into the database;
+        setting it enables ingestion even without ``ingest``.
+
+    Attributes
+    ----------
+    load : ApLoad
+        The loader used for every file name.
+    apred, telescope : str
+        As given.
+    ingest : bool
+        Whether visit rows are loaded into the database.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.visit import ap1dvisit, ApLoadVisitBackend
+    >>> backend = ApLoadVisitBackend("daily", "apo25m", ingest=False)   # doctest: +SKIP
+    >>> backend.filename("Plate", mjd=61377, plate=12345, chip="a",
+    ...                  field="mwm_galactic", directory=True)   # doctest: +SKIP
+    >>> ap1dvisit(planfile, backend)                            # doctest: +SKIP
     """
 
     def __init__(

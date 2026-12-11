@@ -1,5 +1,9 @@
 """Model PSF calibration builder, a wrapper around the mkmodelpsf program (IDL
 MKMODELPSF).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.psfcal.build_modelpsf`
+instead.
 """
 
 import os

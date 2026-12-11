@@ -1,5 +1,9 @@
 """Persistence calibration (apPersist) builder: map detector persistence from a
 dark following a bright flat (IDL MKPERSIST).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.persistence.build_persist`
+instead.
 """
 
 import os

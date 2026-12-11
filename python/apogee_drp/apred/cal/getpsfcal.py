@@ -1,4 +1,4 @@
-"""Select or build the closest PSF calibration."""
+"""Pick the PSF calibration to use for an exposure (IDL ``getpsfcal``)."""
 
 from __future__ import annotations
 
@@ -40,11 +40,54 @@ def getpsfcal(
     verify_files_func=None,
     unlock=False,
 ):
-    """Return the best PSF calibration ID for an exposure.
+    """Choose the PSF calibration to extract an exposure with.
 
-    Database discovery and path construction are supplied by the caller.  This
-    keeps the selection algorithm testable while allowing the production DRP
-    to connect its configured database and ``ApLoad`` instance.
+    Python version of IDL ``getpsfcal.pro``.  Since the FPS era (MJD >=
+    59556) the fiber positions change from field to field, so the PSF
+    has to match the exposure.  The choice is made in this order:
+
+    1. If ``psflibrary`` (by default, for MJD >= 59556): run the
+       ``psflibrary <observatory> --ims <num>`` command, which picks the
+       library dome flat whose traces best match the exposure, and return
+       the ID from its "PSF FLAT RESULTS:" output.
+    2. Otherwise, or if that fails: of the existing PSF files in
+       ``psf_files``, the one whose ID is closest to ``num``.
+    3. Otherwise: the QUARTZFLAT exposure in ``exposure_rows`` closest to
+       ``num``.  Its PSF is built with ``makecal_func`` and checked with
+       ``verify_files_func``.
+
+    The caller supplies the file list, exposure list and functions, so
+    this function does no database or path lookups itself and can be
+    tested on its own.
+
+    Parameters
+    ----------
+    num : int or array-like of int
+        Exposure number; only the first value is used.
+    mjd : int, keyword-only
+        MJD of the exposure.
+    telescope : str, keyword-only
+        ``"apo25m"`` or ``"lco25m"``; the first three letters are passed
+        to ``psflibrary``.
+    psf_files : sequence of str, optional, keyword-only
+        Paths of existing apPSF files to choose from (step 2).
+    psflibrary : bool, optional, keyword-only
+        Use the PSF library (step 1).  Default None: True for MJD >=
+        59556.
+    exposure_rows : sequence of mapping, optional, keyword-only
+        The night's exposures, with ``num`` and ``exptype`` (step 3).
+    makecal_func : callable, optional, keyword-only
+        ``makecal_func(psf=id, unlock=unlock)`` to build the chosen PSF in
+        step 3.  Without it step 3 returns -1.
+    verify_files_func : callable, optional, keyword-only
+        ``verify_files_func(id) -> bool``: check the PSF was built.
+    unlock : bool, optional, keyword-only
+        Passed to ``makecal_func``.  Default False.
+
+    Returns
+    -------
+    psfid : int
+        The chosen PSF calibration ID, or -1 if none was found or built.
     """
     num = int(np.atleast_1d(num)[0])
     fps = int(mjd) >= 59556

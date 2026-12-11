@@ -1,4 +1,4 @@
-"""Read-noise measurements translated from ``getrn.pro``."""
+"""Measure detector read noise from pairs of dark exposures (IDL ``getrn.pro``)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,34 @@ from ...utils import idl
 
 
 def fowler_sample(cube, nfowler):
-    """Collapse a ``(ny, nx, nread)`` cube using UTR or Fowler sampling."""
+    """Turn a ramp into one image of total counts.
+
+    Parameters
+    ----------
+    cube : array-like, shape (ny, nx, nread)
+        The ramp, reads along the last axis.
+    nfowler : int
+        0: up-the-ramp, the least-squares slope through all reads times
+        (nread - 1).  m >= 1: Fowler sampling, the mean of the last m
+        reads minus the mean of the first m reads.
+
+    Returns
+    -------
+    image : ndarray of float, shape (ny, nx)
+        Total counts over the ramp.
+
+    Raises
+    ------
+    ValueError
+        If ``cube`` is not 3-D or ``2*nfowler > nread``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> cube = np.broadcast_to(np.arange(10.0), (2, 2, 10))
+    >>> fowler_sample(cube, 0)[0, 0], fowler_sample(cube, 2)[0, 0]
+    (9.0, 8.0)
+    """
     cube = np.asarray(cube, dtype=float)
     if cube.ndim != 3:
         raise ValueError("cube must have shape (ny, nx, nread)")
@@ -27,20 +54,43 @@ def fowler_sample(cube, nfowler):
 
 
 def getrn(cubes1, cubes2, *, max_reads=47):
-    """Measure read noise for three chip cube pairs.
+    """Measure the read noise of each chip and readout channel from two darks.
+
+    Python version of IDL ``getrn.pro``.  For each chip, each of 6
+    sampling modes (up-the-ramp, then Fowler 1-5) and each of the 4
+    readout channels (512 columns, using columns 5-507 of the channel and
+    rows 10-2040), it measures:
+
+    - rn1: robust scatter (MAD-based) of the second exposure's image.
+    - rn2: robust scatter of the difference of the two images / sqrt(2),
+      which removes fixed patterns.  This is the usual read noise.
+    - rn1corr, rn2corr: rn1 and rn2 times sqrt(m*n*(n+1) / (12*(n-1))),
+      the factor that converts the noise of the sampled image to the
+      single-read noise for m samples at each of n points.
+    - rn3 (Fowler 1 only): robust scatter of read-to-read differences
+      / sqrt(2).
 
     Parameters
     ----------
-    cubes1, cubes2 : sequence of array-like
-        Two exposures for chips a, b, and c.  Each cube uses NumPy order
-        ``(ny, nx, nread)``.
-    max_reads : int
-        Match the IDL routine's standard 47-read truncation.
+    cubes1, cubes2 : sequence of 3 array-like
+        Two dark exposures, each chips a, b, c, as ramps of shape
+        (ny, nx, nread).
+    max_reads : int, optional, keyword-only
+        Use only the first ``max_reads`` reads, as IDL does.  Default 47.
 
     Returns
     -------
-    numpy.ndarray
-        Three-row structured array containing the IDL ``rnlog`` fields.
+    rnlog : structured ndarray, 3 rows (one per chip)
+        Fields ``n`` and ``m`` (6,): the sampling points and samples per
+        point of each mode; ``rn1``, ``rn1corr``, ``rn2``, ``rn2corr``,
+        ``rn3``, ``rn4`` (4, 6): noise in DN per channel and mode.
+        ``rn4`` is not filled (0), as in IDL.
+
+    Raises
+    ------
+    ValueError
+        If there are not three chips per exposure or a pair of cubes does
+        not have the same 3-D shape.
     """
     if len(cubes1) != 3 or len(cubes2) != 3:
         raise ValueError("cubes1 and cubes2 must each contain three chips")
@@ -94,7 +144,22 @@ def getrn(cubes1, cubes2, *, max_reads=47):
 
 
 def rnhtml(rn_tables, outfile):
-    """Write the compact HTML summary formerly produced by ``RNHTML``."""
+    """Write a web page table of read-noise measurements (IDL ``rnhtml``).
+
+    Parameters
+    ----------
+    rn_tables : iterable of (str, structured ndarray)
+        Pairs of a label (e.g. the exposure pair) and the :func:`getrn`
+        result.  One table row per label and chip, with the ``rn2`` value
+        of every sampling mode and channel.
+    outfile : str or Path
+        HTML file to write.  Its directory is created if needed.
+
+    Returns
+    -------
+    outfile : Path
+        The file written.
+    """
     from pathlib import Path
 
     rows = [

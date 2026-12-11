@@ -89,8 +89,34 @@ def edge_profile(lo, hi, center, fields, horder, derivatives=False):
 
 @dataclass
 class LineWindows:
-    """Pixel windows around the calibration lines used to fit the LSF: edges,
-    flux, error, validity, line centres, doublet separation and chip.
+    """The lines used to fit one fiber's LSF, as pixel windows around each line.
+
+    One row per line; per-pixel arrays have shape (nline, nwin) with
+    nwin = 2 * halfwidth + 1.
+
+    Attributes
+    ----------
+    lo, hi : ndarray, shape (nline, nwin)
+        Edges of each pixel in the model coordinate.
+    flux, error : ndarray, shape (nline, nwin)
+        Data.
+    valid : ndarray of bool, shape (nline, nwin)
+        Pixels used (not masked, not near another line).
+    centers : ndarray, shape (nline,)
+        Line centers in the model coordinate.
+    separation : ndarray, shape (nline,)
+        Doublet separation (0 for single lines).
+    chip : ndarray of int, shape (nline,)
+        Chip 0-2.
+    ids : ndarray of int, shape (nline,)
+        Line IDs in the catalog.
+    train : ndarray of bool, shape (nline,)
+        Used in the fit (True) or held out for validation (every fourth
+        line on each chip).
+    x : ndarray, shape (nline,)
+        Position of each line along the detector, for the polynomials.
+    provenance : dict
+        Input files, fiber and selection settings.
     """
     lo: np.ndarray
     hi: np.ndarray
@@ -106,8 +132,15 @@ class LineWindows:
     provenance: dict
 
     def select(self, mask):
-        """The windows selected by a boolean mask, as a new
-        :class:`LineWindows`.
+        """Return the lines selected by a mask.
+
+        Parameters
+        ----------
+        mask : ndarray of bool, shape (nline,)
+
+        Returns
+        -------
+        lines : LineWindows
         """
         values = {
             k: getattr(self, k)[mask]
@@ -141,6 +174,34 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
     min_lines_per_chip defaults to six for calibration fitting. Set it to zero
     to inspect fewer available lines when validating an adopted fixed model;
     all individual-line masking, isolation and S/N requirements remain intact.
+
+    Parameters
+    ----------
+    files : sequence of str
+        The three ap1D files of the LSF exposure (chips a, b, c), with
+        wavelengths.
+    saved_fit : array, optional
+        IDL line-fit structure, instead of ``line_catalog``.
+    fiber : int, optional
+        Fiber ID, 1-300.  Default 22.
+    halfwidth : int, optional
+        Half width of the windows in pixels.  Default 16.
+    min_snr : float, optional
+        Minimum line S/N.  Default 15.
+    line_catalog : Table, optional
+        Line list (e.g. the airglow list).  Give this or ``saved_fit``.
+    min_lines_per_chip : int, optional
+        Fewest lines needed on each chip.  Default 6.
+
+    Returns
+    -------
+    lines : LineWindows
+
+    Raises
+    ------
+    ValueError
+        If the arguments are invalid, both or neither of ``saved_fit`` and
+        ``line_catalog`` are given, or a chip has too few lines.
     """
     if int(min_lines_per_chip) != min_lines_per_chip or min_lines_per_chip < 0:
         raise ValueError("min_lines_per_chip must be a nonnegative integer")
@@ -289,8 +350,25 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
 
 @dataclass
 class NativePolynomialLSF:
-    """Continuous LSF model: Gauss-Hermite widths/coefficients as Chebyshev
-    polynomials of position along the chip.
+    """LSF model of one fiber whose parameters vary smoothly along the detector.
+
+    The profile is a Gauss-Hermite function plus a Gaussian wing.  Its
+    fields (sigma, H3 to H``horder``, wing fraction and wing sigma; H1 and
+    H2 are 0) are Chebyshev polynomials of position X, evaluated at
+    (X - origin) / scale.  In this base class X is log wavelength (the
+    older model); :class:`~apogee_drp.utils.pixel_lsf.NativePixelLSF`
+    uses detector pixel.
+
+    Attributes
+    ----------
+    coefficients : ndarray, shape (nfield, degree + 1)
+        Chebyshev coefficients of each field.
+    origin, scale : float
+        Normalization of X.
+    horder : int
+        Highest Hermite order.
+    diagnostics : dict
+        Fit information, validation results, fill provenance.
     """
     coefficients: np.ndarray
     origin: float
@@ -469,6 +547,30 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
     Uses only lines marked train. Validation lines are assessed separately by
     fitting their own center/amplitude/background while keeping the LSF fixed.
     Native uncertainties are not rescaled to force chi-square to unity.
+
+    Parameters
+    ----------
+    lines : LineWindows
+        Lines to fit (:func:`load_calibration_windows`).
+    degree : int, optional
+        Chebyshev degree of each field.  Default 2.
+    horder : int, optional
+        Highest Hermite order.  Default 5.
+    max_nfev : int, optional
+        Most function evaluations of the least-squares fit.  Default 160.
+    model_factory : callable, optional
+        ``model_factory(coefficients, origin, scale, horder, diagnostics)``
+        making the model; default :class:`NativePolynomialLSF`.
+
+    Returns
+    -------
+    model : NativePolynomialLSF
+        Fitted model; ``diagnostics`` has the fit statistics.
+
+    Raises
+    ------
+    RuntimeError
+        If the fit does not converge.
     """
     start = time.perf_counter()
     data = lines.select(lines.train)
@@ -578,7 +680,30 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
 
 
 def evaluate_held_out(model, lines):
-    """Evaluate unseen line profiles, fitting only line-specific nuisance values."""
+    """Test an LSF model on the held-out lines.
+
+    Each held-out line (``train`` False) is fit with the model fixed,
+    leaving free only its shift (within +-0.8), amplitude and linear
+    background.
+
+    Parameters
+    ----------
+    model : NativePolynomialLSF
+        The fitted model.
+    lines : LineWindows
+        Lines; only those with ``train`` False are used.
+
+    Returns
+    -------
+    results : list of dict
+        Per line: ``chip``, ``id``, ``q`` (center), ``reduced_chisq``,
+        ``rms_peak_relative`` (RMS residual / peak), ``shift_pixels`` and
+        ``pixels`` (number used).
+    predictions : ndarray
+        Model of each held-out line.
+    data : LineWindows
+        The held-out lines.
+    """
     data = lines.select(~lines.train)
     results = []
     predictions = []

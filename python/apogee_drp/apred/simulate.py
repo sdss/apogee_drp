@@ -1,3 +1,10 @@
+"""Simulation of 2-D APOGEE detector images from model spectra.
+
+A research tool (not used by the pipeline) for testing extraction: model
+spectra are laid onto the detector with the empirical PSF and trace,
+sky and a constant background are added, and photon and read noise are
+applied.
+"""
 import os
 import numpy as np
 from dlnpyutils import utils as dln
@@ -65,8 +72,49 @@ def add_detector_noise(
 
 def simulate(modelepsffile,tracefile,wavefile,spectra,lsffile=None,nreads=42,
              noreadnoise=False):
-    """
-    Simulate 2D APOGEE image using input data.
+    """Make a simulated 2-D detector image (one chip) from model spectra.
+
+    For each fiber: the spectrum (in e-/s) is interpolated to the fiber's
+    wavelengths, multiplied by the exposure time (``nreads`` x 10.65 s),
+    a sky of 0.19 e-/s/pixel is added, and the result is spread over the
+    detector rows with the model EPSF profile at the fiber's trace.  A
+    background of 1 e- per pixel is added, then Poisson and read noise
+    with :func:`add_detector_noise` (seed 12345).
+
+    The detector values are fixed for LCO: gain 3.0 e-/ADU and read
+    noise 2.43 ADU (84 reads).
+
+    Parameters
+    ----------
+    modelepsffile : str
+        Model EPSF file (read with ``psf.PSF.read``).
+    tracefile : str
+        File whose primary image is the trace center (row) of each fiber
+        at each column, (nfiber, 2048).
+    wavefile : str
+        apWave file; HDU 2 is the wavelength of each fiber and pixel.
+    spectra : sequence
+        One per fiber, with ``wave`` and ``flux`` (e-/s) attributes.
+    lsffile : str, optional
+        Not used.
+    nreads : int, optional
+        Number of reads, which sets the exposure time.  Default 42.
+    noreadnoise : bool, optional
+        No read noise.  Default False.
+
+    Returns
+    -------
+    observed_im : ndarray, shape (2048, 2048)
+        Noisy image in ADU.
+    observed_err : ndarray, shape (2048, 2048)
+        Its 1-sigma error in ADU.
+    fluxim : ndarray, shape (2048, 2048)
+        Noiseless image in electrons.
+    trueflux : list of dict
+        Per fiber: rows ``lo``-``hi``, trace ``ycen``, its image ``img``
+        and the object, sky and total flux per pixel.
+    fullepsf : list of dict
+        Per fiber: the normalized EPSF image used.
     """
 
     exptime = nreads*10.65

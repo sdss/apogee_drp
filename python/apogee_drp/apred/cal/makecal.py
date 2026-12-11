@@ -338,21 +338,154 @@ def _run_requested_calibration(
 
 
 def makecal(caltype, name, apred=None, telescope=None, **options):
-    """Build one calibration, optionally including missing prerequisites.
+    """Build one APOGEE calibration product, optionally with its prerequisites.
+
+    This is the Python version of IDL ``makecal.pro`` and the main entry
+    point for making calibrations.  The command-line ``makecal`` script
+    calls it for every type listed below (use ``makecal --idl`` to force
+    the IDL version).
+
+    What it does:
+
+    1. Reads the master calibration file (``$APOGEE_DRP_DIR/data/cal/
+       <instrument>.par``, e.g. ``apogee-n.par``) unless ``allcaldict`` is
+       given.  This file lists the frames and settings of every master
+       calibration (dark, flat, bpm, sparse, multiwave, lsf, ...) and,
+       per MJD range, which calibration IDs to use.
+    2. Works out what to build.  By default only the requested product is
+       built, and it is skipped if all its files already exist (unless
+       ``clobber``).  With ``dependencies=True`` it resolves the full
+       prerequisite graph (e.g. a flux cal needs a dark, flat, PSF, wave
+       and littrow) with :class:`~.dependencies.CalibrationDependencyResolver`
+       and builds the missing products in dependency order.
+    3. Builds each product with its registered builder.  The builder looks
+       up the frames and the calibration IDs valid at the product's MJD
+       (via ``getcal``) and calls the matching ``build_*`` function, e.g.
+       :func:`~.dark.build_dark`, :func:`~.flat.build_flat`,
+       :func:`~.psfcal.build_psf` or :func:`~.wavecal.build_dailywave`.
 
     Parameters
     ----------
     caltype : str
-        Calibration type, such as ``detector``, ``flat``, or ``dailywave``.
-    name
-        Calibration ID or compound product name.
-    apred, telescope : str, optional
-        Reduction version and telescope. They are required unless ``load`` is
-        supplied. By default only the requested product is built; set
-        ``dependencies=True`` to build its complete prerequisite graph first.
+        Calibration type to build (case-insensitive):
 
-    By default the function returns ``None``, matching ``makecal.pro``. Set
-    ``return_graph=True`` to return the resolved :class:`CalibrationGraph`.
+        - Master calibrations, listed in the master calibration file:
+          ``"detector"`` (apDetector), ``"dark"`` (apDark), ``"flat"``
+          (apFlat), ``"bpm"`` (apBPM), ``"sparse"`` (apSparse),
+          ``"modelpsf"`` (apPSFModel), ``"littrow"`` (apLittrow),
+          ``"persist"`` (apPersist), ``"persistmodel"`` (IDL only),
+          ``"response"`` (apResponse), ``"multiwave"`` (apWave from
+          several nights of arcs) and ``"lsf"`` (apLSF).
+        - Daily calibrations, made from a single night's exposures:
+          ``"fiber"`` (fiber trace), ``"psf"`` (apEPSF/apPSF), ``"flux"``
+          (apFlux), ``"wave"`` (arc wavelength solution), ``"dailywave"``
+          (apWave for an MJD), ``"fpi"`` (apWaveFPI) and ``"telluric"``
+          (apTelluric).
+    name : int or str
+        Which product of that type to build.  For most types this is the
+        calibration ID, which is the exposure number of the first frame
+        (e.g. ``40740001``).  For ``"dailywave"`` it is the MJD.  For
+        ``"modelpsf"`` and ``"telluric"`` it can be a string name.  Master
+        calibration types must have a row with this name in the master
+        calibration file.  ``"wave"`` uses the row if there is one and
+        otherwise treats ``name`` as a single arc exposure.
+    apred : str, optional
+        Reduction version, e.g. ``"daily"`` or ``"1.3"``.  Required unless
+        ``load`` is given.
+    telescope : str, optional
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Required unless
+        ``load`` is given.
+    **options
+        Keyword options.  Unknown names are passed on to the dependency
+        resolver.  The standard ones are:
+
+        load : ApLoad, optional
+            Existing :class:`apogee_drp.utils.apload.ApLoad` to use instead
+            of making one from ``apred`` and ``telescope``.
+        calfile : str, optional
+            Path of the master calibration file.  Default
+            ``$APOGEE_DRP_DIR/data/cal/<instrument>.par``.  The environment
+            variable must be set if this is not given.
+        allcaldict : dict, optional
+            Already-read master calibration tables (the output of
+            ``readcal(calfile)``), to avoid reading the file again.
+        clobber : bool
+            Rebuild the requested product even if it exists.  Default
+            False.  With ``dependencies=True``, prerequisites are also
+            rebuilt.  A few builders (modelpsf, multiwave, lsf) make their
+            own missing inputs and never clobber those.
+        unlock : bool
+            Remove stale lock files before building.  Default False.
+        verbose : bool
+            Print what is being built and progress messages.  Default
+            False.
+        dependencies : bool
+            Build all missing prerequisites first.  Default False, which
+            matches ``makecal.pro``: the prerequisites must already exist.
+        psfid : int
+            For ``"flux"``, ``"wave"``, ``"dailywave"`` and ``"fpi"``: use
+            this PSF calibration for extraction instead of the model PSF in
+            the master calibration file.
+        modelpsf : int or str
+            For the same types: use this model PSF for extraction.
+        librarypsf : bool
+            For the same types: pick a PSF from the PSF library rather than
+            the calibration list.  Default False.
+        nofit : bool
+            For ``"wave"`` and ``"dailywave"``: only measure the arc lines
+            (write apLines files) and skip the wavelength fit.  Default
+            False.
+        full, newwave : bool
+            For ``"lsf"``: as the IDL ``mklsf`` /full and /newwave flags.
+            Default False.
+        doplot : bool
+            Make extra diagnostic plots for ``"wave"`` and ``"lsf"``.
+            Default False.
+        return_graph : bool
+            Return the dependency graph (see Returns).  Default False.
+
+    Returns
+    -------
+    graph : CalibrationGraph or None
+        None by default, as in ``makecal.pro``.  With
+        ``return_graph=True``, the resolved
+        :class:`~.dependencies.CalibrationGraph`: its ``roots`` are the
+        requested product, ``existing`` the products that were already
+        there, and ``dependencies`` the edges between products.
+
+    Raises
+    ------
+    ValueError
+        If ``caltype`` is not supported, ``name`` is not valid for that
+        type, or neither ``load`` nor both ``apred`` and ``telescope`` are
+        given.
+    KeyError
+        If a master calibration type has no row named ``name``.
+    EnvironmentError
+        If ``calfile`` is not given and ``APOGEE_DRP_DIR`` is not set.
+    NotImplementedError
+        For ``"persistmodel"``, which still needs IDL.
+
+    See Also
+    --------
+    apogee_drp.apred.cal.dependencies.calibration_dependency_tree :
+        Show what a product depends on without building anything.
+
+    Examples
+    --------
+    Build one dark, assuming nothing else is needed:
+
+    >>> from apogee_drp.apred.cal.makecal import makecal
+    >>> makecal("dark", 40740001, apred="daily", telescope="apo25m",   # doctest: +SKIP
+    ...         verbose=True)
+
+    Build the daily wavelength solution for MJD 61377, first making any
+    missing calibrations it needs:
+
+    >>> graph = makecal("dailywave", 61377, apred="daily",   # doctest: +SKIP
+    ...                 telescope="apo25m", dependencies=True,
+    ...                 return_graph=True)
+    >>> sorted(graph.existing)          # products that were already there   # doctest: +SKIP
     """
 
     kind = caltype.lower()

@@ -1,5 +1,9 @@
 """Arc-lamp wavelength calibration (apWave) builder, a wrapper that reduces the
 arcs and runs the wavelength fit (IDL MKWAVE).
+
+Legacy: nothing in the pipeline imports this module.  It is an
+earlier port kept for reference; use :func:`apogee_drp.apred.cal.wavecal.build_wave`
+instead.
 """
 
 import os

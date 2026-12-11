@@ -35,7 +35,26 @@ __all__ = [
 
 @dataclass(frozen=True)
 class TraceSolution:
-    """Fiber identities and fitted detector positions for one chip."""
+    """Fiber traces found on one chip, as returned by :func:`find_traces`.
+
+    Attributes
+    ----------
+    fibers : ndarray of int, shape (ntrace,)
+        Fiber row index of each trace: its index in the reference
+        positions, 0-299 from the bottom of the chip.  The APOGEE fiber
+        ID is 300 - row.  Sorted in increasing order.
+    trace : ndarray of float, shape (ntrace, nx)
+        Fitted row (y) position of each trace at every column, from the
+        quadratic in ``coefficients``.
+    coefficients : ndarray of float, shape (ntrace, 3)
+        Quadratic trace coefficients, constant first:
+        y(x) = c0 + c1*x + c2*x**2.
+    peak_positions : ndarray of float, shape (ntrace,)
+        Measured row of each trace at the middle column.
+    mean_distance : float
+        Mean distance in pixels between the measured peaks and their
+        reference positions, a check of how well the traces matched.
+    """
 
     fibers: np.ndarray
     trace: np.ndarray
@@ -94,7 +113,58 @@ def _centroid(profile, center, half_width=2):
 
 def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
                 match_tolerance=2.0, bad_pixel_bits=None):
-    """Find, identify, follow, and quadratically fit fiber traces."""
+    """Find the fiber traces on one chip of a flat-field exposure.
+
+    1. Masked pixels are set to NaN and each row is boxcar smoothed over
+       ``average`` columns, ignoring NaNs.
+    2. A vertical profile is made by summing the 201 middle columns, and
+       peaks above ``threshold`` x the highest peak (and at least 5000
+       counts) are found and refined to sub-pixel positions with a
+       parabola.
+    3. Each peak is matched to the nearest reference position within
+       ``match_tolerance`` pixels; this gives the fiber row of the trace.
+       When two peaks match the same fiber, the closer one is kept.
+       Unmatched peaks are dropped, and fibers with no peak (e.g. dead
+       fibers) are left out.
+    4. Each trace is followed column by column outward from the middle,
+       with a flux-weighted centroid in a 5-pixel window around the
+       previous column's position.
+    5. A quadratic in x is fit to each trace's centroids, ignoring
+       ``min(average, nx/4)`` columns at each edge.
+
+    Parameters
+    ----------
+    frame : dict
+        One chip of an ap2D frame (as from ``load.frame(num)[chip]``):
+        ``"flux"`` (ny, nx) and optionally ``"mask"`` (ny, nx) pixel mask.
+    reference_positions : array-like of float, shape (nfiber,)
+        Expected row of every fiber at the middle column, in fiber row
+        order (usually 300 values).  From the Fiber calibration or the
+        default fiber positions file.
+    average : int, optional, keyword-only
+        Width in columns of the boxcar smoothing.  Default 50.
+    threshold : float, optional, keyword-only
+        Smallest peak to keep, as a fraction of the highest peak.
+        Default 0.05.
+    match_tolerance : float, optional, keyword-only
+        Largest distance in pixels between a peak and its reference
+        position.  Default 2.0.
+    bad_pixel_bits : int, optional, keyword-only
+        Mask bits that mark a pixel bad.  Default
+        ``PixelBitMask().badval()``.
+
+    Returns
+    -------
+    solution : TraceSolution
+        The matched fibers and their fitted traces.
+
+    Raises
+    ------
+    ValueError
+        If the arrays are not matching 2-D arrays, the reference is
+        empty, ``average`` is out of range, no peaks match the reference,
+        or a trace has fewer than 3 good centroids.
+    """
     flux = np.asarray(frame["flux"], float).copy()
     mask = np.asarray(frame.get("mask", np.zeros_like(flux)))
     if flux.ndim != 2 or mask.shape != flux.shape:
@@ -168,10 +238,36 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
 
 def build_empirical_psf(frame, solution, *, half_width=7,
                         smooth_columns=50):
-    """Construct compact, column-normalized empirical profiles.
+    """Make a simple empirical PSF: each fiber's own light, per column.
 
-    Each ``img`` is (nrow, ncol) in numpy order, the layout of apEPSF files
-    (IDL [ncol, nrow]) that ``loadepsf``/``saveepsf`` and the extraction use.
+    A quick alternative to :func:`build_empirical_psf_idl` that does not
+    deblend neighboring fibers.  The flux is boxcar smoothed along rows
+    over ``smooth_columns``, and for each fiber and column the pixels
+    within ``half_width`` rows of the trace are normalized to sum to 1.
+    Masked and nonfinite pixels count as 0.  Not used by the pipeline
+    builders.
+
+    Parameters
+    ----------
+    frame : dict
+        One chip of an ap2D frame: ``"flux"`` (ny, nx) and optionally
+        ``"mask"`` (any nonzero value is bad).
+    solution : TraceSolution
+        Traces from :func:`find_traces`.
+    half_width : int, optional, keyword-only
+        Rows on each side of the trace included in the profile.
+        Default 7.
+    smooth_columns : int, optional, keyword-only
+        Boxcar width along rows.  Default 50.
+
+    Returns
+    -------
+    profiles : list of dict
+        One per trace, in the apEPSF layout used by ``loadepsf`` and
+        ``saveepsf``: ``"fiber"`` (fiber row), ``"cent"`` (trace row at
+        each column, float32), ``"lo"`` and ``"hi"`` (first and last
+        detector row of the image) and ``"img"`` (float32 array of shape
+        (hi-lo+1, nx), each column summing to 1 or 0).
     """
     flux = np.asarray(frame["flux"], float).copy()
     mask = np.asarray(frame.get("mask", np.zeros_like(flux)))
@@ -288,17 +384,63 @@ def _idl_mean_frames(frames, bits):
 
 def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
                             average=50, scat=1, bad_pixel_bits=None):
-    """Port of the profile part of IDL ``apmkpsf_epsf.pro``.
+    """Make the empirical PSF (apEPSF profiles) of one chip, deblending fibers.
 
-    The light in every detector row is split between the two traces that
-    bracket it, in proportion to the sparse-PSF profile of the nearest
-    sparse trace at those distances (a Gaussian with sigma=2 without a
-    sparse PSF), and each trace's share is normalised per column. This
-    deblends neighbouring fibers, unlike :func:`build_empirical_psf`.
+    Python port of the profile part of IDL ``apmkpsf_epsf.pro``.  This is
+    what :func:`build_psf` and :func:`build_sparse` use.
 
-    ``solution.trace`` (ntrace, ncol) must be sorted by row. Images are
-    (nrow, ncol) in numpy order, as in apEPSF files. Traces whose profile is
-    empty are dropped, as in IDL.
+    1. Subtract scattered light (see ``scat``) and set bad pixels to NaN.
+    2. Smooth each row with a running median over ``average`` columns
+       (IDL ``zap``).  Rows that are entirely bad (mask bit 0), except the
+       first and last 4, are set to 0.
+    3. In each column, split the light of every row (from row 4 to
+       ny-5) between the two traces above and below it.  Each trace's
+       weight is its PSF value at that distance: the sparse-PSF profile of
+       the nearest sparse trace if ``sparse_profiles`` is given, otherwise
+       a Gaussian with sigma = 2 pixels.  Traces more than ``dmax`` rows
+       away get no weight.  This deblends neighboring fibers whose wings
+       overlap.
+    4. Normalize each trace's share so it sums to 1 in each column.
+    5. Trim each image to the rows with signal.  Traces with no signal
+       are dropped, as in IDL.
+
+    Parameters
+    ----------
+    frame : dict
+        One chip of an ap2D frame (or of the combined sparse image):
+        ``"flux"`` (ny, nx) and optionally ``"mask"`` (ny, nx).
+    solution : TraceSolution
+        Traces from :func:`find_traces`.  ``solution.trace`` must be
+        sorted by row in every column.
+    sparse_profiles : list of dict, optional, keyword-only
+        apEPSF profiles of a sparse-pack exposure (``loadepsf`` output),
+        where only every few fibers are lit so the full wings of the PSF
+        are seen.  Default None: use a Gaussian.
+    dmax : int, optional, keyword-only
+        Largest distance in rows from a trace that gets light.  Default 7
+        (21 for the sparse calibration).
+    average : int, optional, keyword-only
+        Running-median width in columns.  Default 50.
+    scat : {0, 1, 2}, optional, keyword-only
+        Scattered light removal.  0: none.  1: subtract one level for the
+        whole chip.  2: subtract a smooth 2-D model made from a grid of
+        51x51-pixel boxes.  Default 1.
+    bad_pixel_bits : int, optional, keyword-only
+        Mask bits that mark a pixel bad.  Default
+        ``PixelBitMask().badval()``.
+
+    Returns
+    -------
+    profiles : list of dict
+        One per trace with signal, in the apEPSF layout: ``"fiber"``
+        (fiber row), ``"cent"`` (trace row at each column), ``"lo"``,
+        ``"hi"`` (first and last detector row) and ``"img"`` (float32,
+        shape (hi-lo+1, nx)).
+
+    Raises
+    ------
+    ValueError
+        If the traces are not sorted by row in some column.
     """
     red = np.asarray(frame["flux"], dtype=float).copy()
     mask = np.asarray(frame.get("mask", np.zeros(red.shape, int)))
@@ -536,7 +678,78 @@ def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
                 flatid=None, bpmid=None, yshift=None, average=50,
                 clobber=False, unlock=False, verbose=False,
                 reference_positions: Mapping[str, np.ndarray] | None = None):
-    """Build the three trace-only Fiber calibration files."""
+    """Build a fiber trace calibration (apFiber) from one flat exposure.
+
+    The Fiber calibration gives the row of all 300 fibers on each chip,
+    and is used as the reference for identifying fibers in later PSF,
+    sparse and wavelength calibrations.  ``makecal("fiber", frameid)``
+    and ``makecal --fiber <frameid>`` call it with the calibrations valid
+    at that MJD and the ``yshift`` from the fiber row of the master
+    calibration file.
+
+    1. Processes the exposure to ap2D (dark, flat and BPM, no cosmic-ray
+       detection, Fowler sampling with 1 read).
+    2. For each chip, finds the traces with :func:`find_traces`, using
+       the default fiber positions (``data/cal/<instrument>_fiber_
+       positions.fits``) shifted by ``yshift`` as the reference.
+    3. Fills in fibers with no light (dead or unplugged) by interpolating
+       the neighboring traces, so all 300 rows are present, and writes the
+       traces.
+
+    Parameters
+    ----------
+    frameid : int
+        Exposure number of a dome or quartz flat with all fibers lit.
+        Also the Fiber calibration ID.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    darkid, flatid, bpmid : int, optional, keyword-only
+        Dark, flat and BPM calibrations used to process the exposure.
+        Default None (not applied).
+    yshift : float or sequence of 3 float, optional, keyword-only
+        Shift in rows added to the default fiber positions, one value or
+        one per chip (a, b, c), for when the traces have moved on the
+        detector.  Default None (0).
+    average : int, optional, keyword-only
+        Smoothing width in columns for :func:`find_traces`.  Default 50.
+    clobber : bool, optional, keyword-only
+        Rebuild, and remake the ap2D file, even if they exist.  Default
+        False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+    reference_positions : dict of str to ndarray, optional, keyword-only
+        Reference fiber rows per chip (``{"a": ..., "b": ..., "c": ...}``)
+        to use instead of the default positions.  For tests.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If no traces match the reference positions.
+    RuntimeError
+        If ``APOGEE_DRP_DIR`` is not set (needed for the default positions).
+
+    Notes
+    -----
+    Writes ``<p>Fiber-<chip>-<frameid>.fits`` per chip: a float32 image
+    of shape (300, 2048) with the row of each fiber row at every column,
+    and NTRACE, AVGDIST (mean peak offset from the reference) and EXTNAME
+    = ETRACE in the header.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.psfcal import build_fiber
+    >>> build_fiber(53920003, yshift=[1.6, 2.4, 2.4], darkid=15640003,   # doctest: +SKIP
+    ...             flatid=2410013, bpmid=15640003)
+    """
     load = apload.ApLoad(apred=apred, telescope=telescope)
     with product_build_lock(load, "fiber", frameid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
@@ -564,7 +777,92 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
                  maxread=None, dmax=21, average=50, threshold=0.2,
                  filter_bad=True, scat=2,
                  clobber=False, unlock=False, verbose=False):
-    """Build the combined Sparse image and its three empirical PSFs."""
+    """Build a sparse-pack PSF calibration (apSparse) from sparse flats.
+
+    Python version of the sparse part of IDL ``mkepsf.pro``.  In sparse
+    flats only every few fibers are lit, so the full PSF of each lit fiber,
+    including its wings, can be measured without overlap from its
+    neighbors.  These profiles are later used to deblend the dense PSF
+    (:func:`build_psf`) and to make the model PSF.
+    ``makecal("sparse", sparseid)`` and ``makecal --sparse <sparseid>``
+    call it with the ``frames``, ``darkframes``, ``dmax`` and ``maxread``
+    of the sparse row in the master calibration file.
+
+    1. Processes the sparse frames to ap2D (Fowler sampling, 1 read), and
+       the dark frames up the ramp, all without cosmic-ray detection and
+       using only the first ``maxread`` reads.
+    2. For each chip, averages the sparse frames, subtracts the average of
+       the dark frames (taken with the same lamps off, to remove thermal
+       glow) and fills bad pixels along rows if ``filter_bad``.
+    3. Finds the traces of the lit fibers (:func:`find_traces`, using the
+       Fiber calibration as reference) and makes their empirical PSF with
+       :func:`build_empirical_psf_idl` (Gaussian deblending, ``dmax``,
+       2-D scattered light removal).
+
+    Parameters
+    ----------
+    frames : int or array-like of int
+        Exposure numbers of the sparse flats.  The first is the sparse ID.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    darkid, flatid, bpmid : int, optional, keyword-only
+        Dark, flat and BPM calibrations used for processing.
+    fiberid : int, optional, keyword-only
+        Fiber calibration used as the trace reference.  Default None: the
+        default fiber positions.
+    darkframes : int or array-like of int, optional, keyword-only
+        Exposure numbers of dark frames to subtract.  Values <= 0 are
+        ignored.  Default None.
+    maxread : sequence of 3 int, optional, keyword-only
+        Last read to use for chips a, b and c, to avoid saturation.
+        Default None: all reads.
+    dmax : int, optional, keyword-only
+        Largest distance in rows from a trace included in its profile.
+        Default 21.
+    average : int, optional, keyword-only
+        Smoothing width in columns.  Default 50.
+    threshold : float, optional, keyword-only
+        Peak threshold for :func:`find_traces`.  Default 0.2.
+    filter_bad : bool, optional, keyword-only
+        Fill bad pixels by interpolating along rows (IDL /filter).
+        Default True.
+    scat : {0, 1, 2}, optional, keyword-only
+        Scattered light removal, see :func:`build_empirical_psf_idl`.
+        Default 2.
+    clobber : bool, optional, keyword-only
+        Rebuild, and reprocess the exposures, even if they exist.
+        Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``frames`` is empty or no traces are found.
+
+    Notes
+    -----
+    Writes ``<p>Sparse-<id>.fits``, the dark-subtracted sparse image of
+    all three chips (float32, shape (3, 2048, 2048)), and
+    ``<p>EPSF-<chip>-<id>.fits`` per chip with the empirical PSF profiles
+    (read with ``apogee_drp.apred.psf.loadepsf``).
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.psfcal import build_sparse
+    >>> build_sparse(range(2410059, 2410069), darkframes=[2410058, 2410069],   # doctest: +SKIP
+    ...              maxread=[30, 30, 20], dmax=21, darkid=15640003,
+    ...              flatid=2410013, bpmid=15640003, fiberid=53920003)
+    """
     exposures = np.atleast_1d(frames).astype(int).tolist()
     if not exposures:
         raise ValueError("frames must contain at least one exposure")
@@ -635,7 +933,82 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
               flatid=None, bpmid=None, sparseid=None, fiberid=None,
               littrowid=None, average=50, clobber=False, unlock=False,
               verbose=False):
-    """Build complete PSF, EPSF, and ETrace products for three chips."""
+    """Build the PSF calibration (apPSF, apEPSF, apETrace) of a flat exposure.
+
+    Python version of IDL ``mkpsf.pro``/``mkepsf.pro``.  The empirical
+    PSF gives, for every fiber and column, the shape of the fiber's light
+    across rows.  The extraction (ap2d) uses it to fit the flux of each
+    fiber.  ``makecal("psf", frameid)`` and ``makecal --psf <frameid>``
+    call it with the calibrations valid at the exposure's MJD.
+
+    1. Processes the exposure to ap2D (dark, flat, BPM and Littrow
+       calibrations; Fowler sampling with 1 read; no cosmic-ray
+       detection).
+    2. For each chip, finds the traces with :func:`find_traces` using the
+       Fiber calibration as the reference.
+    3. Makes the empirical PSF with :func:`build_empirical_psf_idl`,
+       deblending neighboring fibers with the sparse-pack profiles and
+       subtracting one scattered-light level.
+    4. Writes the three products.
+
+    Parameters
+    ----------
+    frameid : int
+        Exposure number of a dome or quartz flat.  Also the PSF ID.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    darkid, flatid, bpmid, littrowid : int, optional, keyword-only
+        Calibrations used to process the exposure.  Default None (not
+        applied).
+    sparseid : int, keyword-only
+        Sparse calibration (see :func:`build_sparse`) whose profiles are
+        used for deblending.  Required.
+    fiberid : int, optional, keyword-only
+        Fiber calibration used as the trace reference.  Default None: the
+        default fiber positions.
+    average : int, optional, keyword-only
+        Smoothing width in columns.  Default 50.
+    clobber : bool, optional, keyword-only
+        Rebuild, and remake the ap2D file, even if they exist.  Default
+        False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``sparseid`` is missing, or no traces match the reference.
+
+    Notes
+    -----
+    Writes, per chip:
+
+    ``<p>EPSF-<chip>-<id>.fits``
+        Empirical PSF profiles (read with ``psf.loadepsf``).  This is
+        what the extraction uses.
+    ``<p>PSF-<chip>-<id>.fits``
+        IDL-style PSF: a ``TRACE`` table (fiber, trace coefficients,
+        FWHM, flux coefficients), a ``PSF`` image of all profiles, and
+        ``TRACESET``/``WIDTHSET`` images.
+    ``<p>ETrace-<chip>-<id>.fits``
+        Trace rows, shape (ntrace, 2048), as for :func:`build_fiber`.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.psfcal import build_psf
+    >>> build_psf(61000008, sparseid=2410059, fiberid=53920003,   # doctest: +SKIP
+    ...           darkid=15640003, flatid=2410013, bpmid=15640003,
+    ...           littrowid=13400052)
+    """
     if sparseid is None or int(sparseid) <= 0:
         raise ValueError("sparseid is required to build a full PSF calibration")
     load = apload.ApLoad(apred=apred, telescope=telescope)
@@ -726,7 +1099,73 @@ def _write_model_grid(filename, profiles, labels, offsets, *, apred,
 def build_modelpsf(name, *, sparseid, psfid, apred="daily",
                    telescope="apo25m", nfbin=5, ncbin=200,
                    clobber=False, unlock=False, verbose=False):
-    """Build three detector-wide ModelPSF profile grids synchronously."""
+    """Build a model PSF (apPSFModel): average PSF profiles on an x, y grid.
+
+    The model PSF smooths the empirical PSF of a dense flat over the
+    detector, so that a stable PSF can be used for extracting exposures on
+    other nights, with the wings taken from the sparse pack.
+    ``makecal("modelpsf", name)`` and ``makecal --modelpsf <name>`` call
+    it with the ``sparse`` and ``psf`` IDs of the modelpsf row in the
+    master calibration file (making them first if they are missing).
+
+    For each chip, ``apogee_drp.apred.psf.makeprofilegrid`` averages the
+    profiles of the apEPSF file of ``psfid`` in bins of ``nfbin`` fibers
+    by ``ncbin`` columns, combined with the sparse-pack data.  The
+    profiles are checked (finite, non-negative), normalized to unit area
+    and written.
+
+    Parameters
+    ----------
+    name : int or str
+        Model PSF ID.  Names the output files.
+    sparseid : int, keyword-only
+        Sparse calibration ID (its apSparse file is used).  Required.
+    psfid : int, keyword-only
+        PSF calibration ID (its apEPSF files are used).  Required.
+    apred : str, optional, keyword-only
+        Reduction version.  Default ``"daily"``.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Default ``"apo25m"``.
+    nfbin : int, optional, keyword-only
+        Number of fibers averaged in each grid cell.  Default 5.
+    ncbin : int, optional, keyword-only
+        Number of columns averaged in each grid cell.  Default 200.
+    clobber : bool, optional, keyword-only
+        Rebuild even if the files exist.  Default False.
+    unlock : bool, optional, keyword-only
+        Remove a stale lock file before building.  Default False.
+    verbose : bool, optional, keyword-only
+        Print progress.  Default False.
+
+    Returns
+    -------
+    None
+        The files are written to disk; see Notes.
+
+    Raises
+    ------
+    ValueError
+        If ``sparseid`` or ``psfid`` is missing, ``nfbin`` or ``ncbin`` is
+        not positive, or a profile is empty, negative or nonfinite.
+    FileNotFoundError
+        If the apSparse or apEPSF input files are missing or empty.
+    RuntimeError
+        If not all three chip files were written.
+
+    Notes
+    -----
+    Writes ``<p>PSFModel-<chip>-<name>.fits`` per chip.  The primary HDU
+    (EXTNAME = DATA) holds the profiles, float64, numpy shape (nybin,
+    nxbin, noffset), each normalized to unit area; header cards TYPE,
+    LOG, APRED, SPARSEID, PSFID, NFBIN and NCBIN.  ``LABELS`` holds the
+    mean x and y of each grid cell, shape (2, nybin, nxbin), and ``X`` the
+    row offsets of the profile samples.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.cal.psfcal import build_modelpsf
+    >>> build_modelpsf(39870034, sparseid=39870034, psfid=39870034)   # doctest: +SKIP
+    """
     if sparseid is None or int(sparseid) <= 0:
         raise ValueError("sparseid is required")
     if psfid is None or int(psfid) <= 0:

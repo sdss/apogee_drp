@@ -1,4 +1,7 @@
-"""Estimate missing per-fiber native-pixel LSFs without mixing coordinate bases."""
+"""Estimating the LSF of a fiber that could not be fit, from neighboring fibers.
+
+Used by :meth:`apogee_drp.utils.native_lsf.NativeLSFCalibration.fill_missing`.
+"""
 
 import numpy as np
 from numpy.polynomial import Chebyshev
@@ -13,6 +16,33 @@ def fiber_weights(fibers, target, method="linear", neighbors=7, degree=2):
     Polynomial estimates use a local least-squares fit; they are provided for
     validation/comparison and may have negative weights. Never pass previously
     filled fibers as donors.
+
+    Parameters
+    ----------
+    fibers : array-like of int
+        Fiber IDs with measured LSFs.
+    target : int
+        Fiber ID to estimate.
+    method : {"linear", "nearest", "local_linear", "polynomial"}, optional
+        Default ``"linear"``.  ``local_linear`` is a degree-1 local fit.
+    neighbors : int, optional
+        Measured fibers used by the local fits.  Default 7.
+    degree : int, optional
+        Degree of the ``polynomial`` fit.  Default 2.
+
+    Returns
+    -------
+    donors : ndarray of int
+        Fiber IDs used.
+    weights : ndarray
+        Weight of each donor; the estimate is sum(weight x donor).
+    method : str
+        Method actually used (``"nearest"`` at an edge).
+
+    Raises
+    ------
+    ValueError
+        For an unknown method or too few fibers.
     """
     fibers = np.asarray(sorted(f for f in fibers if int(f) != int(target)), int)
     if not len(fibers):
@@ -65,6 +95,25 @@ def interpolate_fiber_model(
     Directly averaging its stored Chebyshev coefficients would be incorrect
     because the conditioning differs between fitted fibers. Chip offsets may
     be measured independently or estimated with the same donor weights.
+
+    Parameters
+    ----------
+    models : dict of int to NativePixelLSF
+        Measured models (no filled ones).
+    target : int
+        Fiber ID to estimate.
+    method, neighbors, degree
+        See :func:`fiber_weights`.
+    chip_offsets : array-like, shape (3,), optional
+        The target's own chip offsets; default: weighted from the donors.
+    original_failure : str, optional
+        Why the target's fit failed, kept in the diagnostics.
+
+    Returns
+    -------
+    model : NativePixelLSF
+        Estimated model with ``diagnostics["filled"]`` True and the donors,
+        weights and method.
     """
     donors, weights, actual_method = fiber_weights(
         models, target, method, neighbors, degree

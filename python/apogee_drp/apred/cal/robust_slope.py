@@ -1,4 +1,4 @@
-"""Robust slope estimator translated from ``robust_slope.pro``."""
+"""Robust slope estimator (IDL ``robust_slope.pro``)."""
 
 from __future__ import annotations
 
@@ -6,10 +6,40 @@ import numpy as np
 
 
 def robust_slope(x, y):
-    """Estimate a slope from opposite quartiles of the data.
+    """Estimate the slope of y vs. x, insensitive to outliers.
 
-    The algorithm intentionally follows the IDL routine rather than replacing
-    it with a different robust-regression estimator.
+    Python version of IDL ``robust_slope.pro`` (kept as is, rather than
+    swapped for another robust estimator).  The points are sorted by x and
+    the medians (x1, y1) of the lowest quarter and (x4, y4) of the highest
+    quarter are found.  The slope is the median of the slopes from (x1, y1)
+    to every point in the upper half and from (x4, y4) to every point in
+    the lower half.
+
+    Parameters
+    ----------
+    x, y : array-like
+        Data, same number of values (any shape; flattened).  Nonfinite
+        pairs are ignored.  At least 4 finite pairs are needed.
+
+    Returns
+    -------
+    slope : float
+        The slope, or NaN if no finite slope could be formed.
+
+    Raises
+    ------
+    ValueError
+        If ``x`` and ``y`` differ in size or have fewer than 4 finite
+        pairs.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> x = np.arange(20.0)
+    >>> y = 2 * x + 1
+    >>> y[5] = 100.0                  # one outlier
+    >>> robust_slope(x, y)
+    2.0
     """
     xx = np.asarray(x, dtype=float).ravel()
     yy = np.asarray(y, dtype=float).ravel()

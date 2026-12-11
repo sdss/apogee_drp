@@ -68,16 +68,51 @@ class VisitContext:
 
 
 class PlanFailure(RuntimeError):
-    """A plan cannot be reduced."""
+    """Raised when a whole visit plan cannot be reduced.
+
+    For example: too few good exposures (fewer than 2 for a dithered
+    visit) or no dither pairs could be formed.
+    """
 
 
 class FrameFailure(RuntimeError):
-    """A single exposure cannot be reduced."""
+    """Raised when one exposure of a visit cannot be reduced.
+
+    :func:`ap1dvisit` records it and carries on with the other exposures
+    unless ``halt=True``.
+    """
 
 
 @dataclass
 class ShiftRecord:
-    """Python equivalent of the IDL ``shiftstr`` structure."""
+    """Dither shift and quality of one exposure (IDL ``shiftstr``).
+
+    One per exposure of a visit, used to pair and combine the dithers.
+
+    Attributes
+    ----------
+    index : int
+        Position of the exposure in the plan (0-based).  -1 if unset.
+    framenum : str
+        Exposure number as an 8-digit string.
+    shift : float
+        Measured dither shift in pixels relative to the reference
+        (first) exposure (header DITHSH).  999999 if unset.
+    shifterr : float
+        Its uncertainty (EDITHSH).  999999 if unset.
+    shiftfit : ndarray, shape (2,)
+        Shift at the detector center and its slope with fiber.
+    chipshift : ndarray, shape (3, 2)
+        Shift and error measured on each chip.
+    chipfit : ndarray, shape (4,)
+        Fit of the shift across chips.
+    pixshift : float
+        Median wavelength shift from the sky lines (MEDWSH), in pixels.
+    sn : float
+        Ranking statistic: median S/N of the brightest star for "single"
+        plates, otherwise the median zeropoint, H + 2.5 log10(flux), of
+        the science fibers.  -1 if it could not be computed.
+    """
 
     index: int = -1
     framenum: str = ""
@@ -98,7 +133,26 @@ class ShiftRecord:
 
 @dataclass
 class VisitResult:
-    """Result for one input plan."""
+    """What :func:`ap1dvisit` did with one plan file.
+
+    Attributes
+    ----------
+    planfile : str
+        The apPlan file.
+    plate_file : str or None
+        The apPlate file (combined visit spectra) of the plan.
+    visit_summary_file : str or None
+        The apVisitSum file, if written.
+    processed_frames : int
+        Exposures that were fully reduced.
+    failed_frames : int
+        Exposures that failed.
+    skipped_plate_reduction : bool
+        True if the apPlate file already existed and was reused (no
+        ``clobber``).
+    errors : list of str
+        One message per failed exposure.
+    """
 
     planfile: str
     plate_file: str | None = None
@@ -110,11 +164,38 @@ class VisitResult:
 
 
 class VisitBackend(Protocol):
-    """Operations required by :func:`ap1dvisit`.
+    """Interface that :func:`ap1dvisit` uses for all I/O and processing steps.
 
-    Methods use ordinary dictionaries for plan metadata and backend-defined
-    frame/plug-map objects.  This is intentional: current APOGEE Python code
-    uses a mixture of dictionaries, Astropy tables, and ``ApData`` objects.
+    :func:`ap1dvisit` only controls the order of the steps; everything
+    that reads or writes files, or does the numerical work, goes through
+    a backend.  This keeps the control flow testable with a fake backend.
+    The production backend is
+    :class:`~apogee_drp.apred.visit.apload_backend.ApLoadVisitBackend`
+    (file access through ``ApLoad``, numerical steps from
+    :class:`~apogee_drp.apred.visit.backend.NativeVisitBackendMixin`).
+
+    The methods fall in these groups:
+
+    - Plan, paths and calibrations: ``load_plan``, ``directories``,
+      ``filename``, ``load_plugmap``, ``calibration_files``,
+      ``read_relflux``, ``frame_number``, ``one_d_files``,
+      ``cframe_files``, ``validate_files``.
+    - Frames and headers: ``load_frame``, ``prepare_frame`` (attach
+      wavelengths, LSF and plugmap), ``header_value``, ``add_header``,
+      ``add_history``, ``chip_pixel_arrays``, ``chip_arrays``.
+    - Per-exposure steps: ``dither_shift``, ``wavelength_calibrate``,
+      ``sky_subtract``, ``telluric_correct``, ``write_cframes``,
+      ``shift_result``.
+    - Visit steps: ``combine_dithers``, ``flux_calibrate``,
+      ``write_visit_products``, ``plate_file``.
+    - Summary: ``visit_summary_file``, ``build_visit_rows``,
+      ``write_visit_summary``, ``ingest_visits`` (database),
+      ``write_tellstar_summary``, ``fiber_data``, ``set_plugmap_mjd``.
+
+    Plan metadata are plain dicts.  Frames and plugmaps are whatever the
+    backend uses (dicts, astropy Tables or
+    :class:`~apogee_drp.apred.visit.models.VisitFrame`).  Spectra are
+    (nfiber, npix).
     """
 
     # Plan, paths, calibrations, and plug maps.
@@ -353,10 +434,27 @@ def _string_column(rows: Any, name: str, default: str = "") -> np.ndarray:
 
 
 def select_visit_objects(fiberdata: Any, *, fps: bool) -> np.ndarray:
-    """Select rows that receive apVisit products.
+    """Pick the fibers that get an apVisit file and a visit database row.
 
-    This is the direct equivalent of the ``objind=where(...)`` block in IDL.
-    FPS additionally requires a valid, assigned, on-target fiber.
+    Same selection as the ``objind=where(...)`` block of IDL
+    ``ap1dvisit.pro``: fibers on the APOGEE spectrograph
+    (spectrographid = 2), with holetype OBJECT, objtype STAR or HOT_STD,
+    and a 2MASS-style ID that is not ``"2MNone"``.  For FPS data the fiber
+    must also be assigned, on target and valid.
+
+    Parameters
+    ----------
+    fiberdata : structured array or Table
+        Fiber table of the plugmap (``fiberdata`` of the plugmap), with
+        spectrographid, holetype, objtype, tmass_style and, for FPS,
+        assigned, on_target and valid columns.
+    fps : bool, keyword-only
+        True for FPS-era data (MJD >= 59556).
+
+    Returns
+    -------
+    indices : ndarray of int
+        Row indices into ``fiberdata`` of the selected fibers.
     """
 
     spectrograph = _column(fiberdata, "spectrographid", 0).astype(int)
@@ -387,11 +485,25 @@ def sanitize_frame(
     chip_arrays: Any,
     bad_error: float = 1.0e30,
 ) -> int:
-    """Replace non-finite flux/error and non-positive errors in all chips.
+    """Mark bad pixels of a frame: nonfinite flux or error, or error <= 0.
 
-    ``chip_arrays(frame, chip)`` must return ``(flux, error, mask)`` arrays.
-    Arrays are modified in place.  The return value is the number of pixels
-    marked bad, counting each pixel once per chip.
+    Those pixels get flux 0, error ``bad_error`` and mask bit 1 (BADPIX).
+    The arrays are changed in place.
+
+    Parameters
+    ----------
+    frame : object
+        The frame, in whatever form ``chip_arrays`` accepts.
+    chip_arrays : callable, keyword-only
+        ``chip_arrays(frame, chip) -> (flux, error, mask)`` for chip 0, 1,
+        2; the arrays must be writable views into the frame.
+    bad_error : float, optional, keyword-only
+        Error given to bad pixels.  Default 1e30.
+
+    Returns
+    -------
+    nbad : int
+        Number of pixels marked, summed over the chips.
     """
 
     nbad = 0
@@ -516,9 +628,56 @@ def calibrate_exposure(
     logger: logging.Logger | None = None,
     index: int = 0,
 ) -> None:
-    """Calibrate one exposure and write its apCframe files (ap1dvisit.pro).
+    """Calibrate one exposure of a visit and write its apCframe files.
 
-    ``index`` is the exposure's position in the plan (0 = first exposure).
+    The per-exposure part of IDL ``ap1dvisit.pro``.  Nothing is done if
+    all apCframe files exist and not ``clobber``.
+
+    1. Read the ap1D files, mark bad pixels (:func:`sanitize_frame`) and
+       attach the wavelength solution, LSF and plugmap
+       (``backend.prepare_frame``).
+    2. Dither shift: the first exposure (or any while the visit is not
+       dithered) is the reference.  Later exposures of a dithered visit
+       are cross-correlated with the reference
+       (``backend.dither_shift``).  The result goes in the DITHSH,
+       DITHSLOP, EDITHSH header cards and the SHIFT table.  For "cal" and
+       "sky" plates it stops here.
+    3. If ``newwave``, refine the wavelengths with the sky lines.
+    4. Subtract the sky (``backend.sky_subtract``).
+    5. Correct for telluric absorption (``backend.telluric_correct``),
+       saving the telluric-star results in ``context.tellstars``.
+    6. Write the apCframe files.
+
+    Parameters
+    ----------
+    exposure : dict
+        One row of the plan's APEXP list (``name`` is the exposure
+        number).
+    backend : VisitBackend
+        The backend doing the I/O and processing.
+    context : VisitContext
+        Plan-level state from :func:`ap1dvisit`.  Its dither reference
+        (``nodither``, ``reference_frame``, ``reference_command``) is
+        updated here.
+    clobber : bool, optional
+        Recalibrate even if the apCframe files exist.  Default False.
+    verbose : bool, optional
+        Log more detail.  Default False.
+    newwave : bool, optional
+        Refine the wavelength solution with sky lines (step 3).  Default
+        False.
+    dithonly : bool, optional
+        Passed to the wavelength step.  Default False.
+    logger : logging.Logger, optional
+        Logger to use.  Default: a basic logger.
+    index : int, optional
+        Position of the exposure in the plan (0 = first).  Default 0.
+
+    Raises
+    ------
+    Exception
+        Any error from a step; :func:`ap1dvisit` catches it and records
+        the exposure as failed.
     """
     log = logger or dln.basiclogger()
     plan = context.plan
@@ -626,12 +785,102 @@ def ap1dvisit(
     force: bool | None = None,
     logger: logging.Logger | None = None,
 ) -> list[VisitResult]:
-    """Reduce one APOGEE visit plan file.
+    """Reduce one APOGEE visit: ap1D exposures to apCframe, apPlate and apVisit.
 
-    Parameters mirror the IDL keywords.  Unlike IDL, errors are explicit:
-    plan-level failures are recorded in the returned :class:`VisitResult`;
-    with ``halt=True`` they are raised immediately.  A failed telluric
-    correction rejects only that exposure unless ``force=True``.
+    Python version of IDL ``ap1dvisit.pro``, run by ``apred`` for the
+    third stage of the reduction (after ap3d and ap2d).
+
+    1. Load the apPlan file.  Plans whose plate type is not one of
+       normal, single, twilight, sky or cal are skipped.  Load the plugmap
+       (not for cal), the relative flux calibration and the wave and LSF
+       calibration files.
+    2. For each exposure, unless its apCframe files exist and not
+       ``clobber``: calibrate it with :func:`calibrate_exposure` (dither
+       shift, sky subtraction, telluric correction).  A failure is
+       logged, recorded and the exposure is skipped (raised if
+       ``halt``).  For sky and cal plates nothing more is done.
+    3. If the apPlate file exists and not ``clobber``, reuse it.
+       Otherwise pair the dithered exposures and combine them onto a
+       twice-finer pixel grid (``backend.combine_dithers``), flux
+       calibrate (``backend.flux_calibrate``) and write the apPlate and
+       apVisit files (``backend.write_visit_products``).
+    4. For normal and single plates, write the apVisitSum table for the
+       fibers chosen by :func:`select_visit_objects` and load those rows
+       into the visit database table (``backend.ingest_visits``).
+
+    Parameters
+    ----------
+    planfile : str or Path
+        apPlan file of the visit.  Empty: return at once.
+    backend : VisitBackend, optional
+        Backend for I/O and processing.  Default: a new
+        :class:`~apogee_drp.apred.visit.apload_backend.ApLoadVisitBackend`
+        for ``apred`` and ``telescope``.
+    apred : str, optional, keyword-only
+        Reduction version.  Required if ``backend`` is not given.
+    telescope : str, optional, keyword-only
+        ``"apo25m"``, ``"lco25m"`` or ``"apo1m"``.  Required if
+        ``backend`` is not given.
+    clobber : bool, optional, keyword-only
+        Redo every step even if its files exist.  Default False.
+    verbose : bool, optional, keyword-only
+        Log more detail.  Default False.
+    newwave : bool, optional, keyword-only
+        Refine each exposure's wavelengths with the sky lines.  Default
+        False.
+    test : bool, optional, keyword-only
+        Passed to the telluric correction.  Default False.
+    mapper_data : optional, keyword-only
+        Plugmap/mapper data to use instead of reading it.
+    halt : bool, optional, keyword-only
+        Raise on the first failed exposure, and raise
+        :class:`PlanFailure` if any exposure had telluric errors.
+        Default False.
+    dithonly : bool, optional, keyword-only
+        Only calibrate the exposures (steps 1-2); no combination.
+        Default False.
+    ap1dwavecal : bool, optional, keyword-only
+        Same as ``newwave=True`` (IDL keyword).  Default False.
+    force : bool, optional, keyword-only
+        Keep exposures whose sky or telluric step failed.  Default: the
+        plan's ``force`` value, else False.
+    logger : logging.Logger, optional, keyword-only
+        Logger to use.  Default: a basic logger.
+
+    Returns
+    -------
+    results : list of VisitResult
+        Currently always empty: the plan's :class:`VisitResult` is filled
+        in but not added to the list.  Failed exposures are only logged.
+
+    Raises
+    ------
+    ValueError
+        If ``backend`` is not given and ``apred`` or ``telescope`` is
+        missing.
+    PlanFailure
+        If there are too few good exposures, no dither pairs, or (with
+        ``halt``) telluric errors.
+    FileNotFoundError
+        If calibration or input files are missing (from
+        ``backend.validate_files``).
+
+    Notes
+    -----
+    Writes (names from ``ApLoad``): apCframe-<chip>-<num> for each
+    exposure; apPlate-<chip>-<plate>-<mjd> with the combined spectra of
+    all fibers; apVisit-<apred>-<telescope>-<plate>-<mjd>-<fiber> for each
+    selected star; apVisitSum-<plate>-<mjd>; and the telluric-star
+    summary.  Plots go in the plate directory's ``plots/``.
+
+    Examples
+    --------
+    >>> from apogee_drp.apred.visit import ap1dvisit
+    >>> from apogee_drp.apred.visit.apload_backend import ApLoadVisitBackend
+    >>> backend = ApLoadVisitBackend(apred="daily", telescope="apo25m",   # doctest: +SKIP
+    ...                              ingest=True)
+    >>> ap1dvisit("apPlan-12345-61377.yaml", backend, clobber=True,   # doctest: +SKIP
+    ...           verbose=True)
     """
     
     log = logger or dln.basiclogger()

@@ -1,8 +1,30 @@
-"""FITS I/O used by the Python ``ap1dvisit`` backend.
+"""Reading and writing apCframe files (IDL ``apvisit_outcframe.pro``).
 
-This is a faithful translation of ``apvisit_outcframe.pro``.  Internal spectral
-arrays use ``(nfiber, npix)`` so they can be written directly with Astropy:
-FITS NAXIS1 is then pixel and NAXIS2 is fiber, matching the IDL product.
+An apCframe file is one calibrated exposure on one chip.  Arrays are
+(nfiber, npix) in Python, i.e. NAXIS1 = pixel and NAXIS2 = fiber in the
+file, as the IDL product.  HDUs:
+
+====  ==================  =========================================
+HDU   EXTNAME             Content
+====  ==================  =========================================
+0                         Header only (history lists the HDUs)
+1     FLUX                Flux (ADU), float32, (300, 2048)
+2     ERROR               Error (ADU), float32
+3     MASK                PIXMASK, int16
+4     WAVELENGTH          Wavelength (A), float64
+5     SKY FLUX            Sky subtracted (ADU)
+6     SKY ERROR           Its error
+7     TELLURIC            Telluric absorption divided out
+8     TELLURIC ERROR      Its error
+9     WAVE COEFFICIENTS   Wavelength coefficients, (300, 14)
+10    LSF COEFFICIENTS    LSF coefficients
+11    PLUGMAP             Fiber table, upper-case columns
+12    PLUGMAP HEADER      Plugmap metadata
+13    TELLURIC            Telluric-star fit table
+14    SHIFT               Dither-shift table
+====  ==================  =========================================
+
+``BADERR`` (1e10) is the error given to bad pixels.
 """
 
 from __future__ import annotations
@@ -246,10 +268,41 @@ def write_cframes(
     overwrite: bool = True,
     pipeline_version: str | None = None,
 ) -> list[str]:
-    """Write the three 15-HDU apCframe files.
+    """Write one calibrated exposure as three apCframe files (one per chip).
 
-    Parameters match the IDL routine, with explicit output filenames.  Image
-    dtypes and HDU ordering are fixed to the legacy data model.
+    The layout is in the module docstring.  The primary header is the
+    chip's header plus history cards (time, user, host, Python and
+    pipeline versions, HDU list).  Errors that are nonfinite or <= 0 are
+    written as ``BADERR``.  Tables are written as IDL ``mwrfits`` does
+    (upper-case names, 32-bit numbers; see :func:`idl_table`).
+
+    Parameters
+    ----------
+    frame : VisitFrame or dict
+        The exposure: three chips with flux, err, mask, wavelength, sky,
+        skyerr, telluric, telluricerr, wcoef, lsfcoef and header, plus
+        ``tellstar`` and ``shift``.
+    plugmap : dict or object
+        Plugmap with ``fiberdata`` and its metadata.
+    outfiles : sequence of str or Path
+        The three file names, chips a, b, c (from ``ApLoad.filename(
+        "Cframe", ...)``).
+    overwrite : bool, optional, keyword-only
+        Overwrite existing files.  Default True.
+    pipeline_version : str, optional, keyword-only
+        Written to the history.
+
+    Returns
+    -------
+    written : list of str
+        The files written.
+
+    Raises
+    ------
+    ValueError
+        If ``outfiles`` does not have 3 names.
+    KeyError or AttributeError
+        If a chip lacks a required array.
     """
 
     if len(outfiles) != 3:
@@ -305,7 +358,33 @@ def write_cframes(
 
 
 def read_cframes(files: Sequence[str | Path]) -> VisitFrame:
-    """Read three files written by :func:`write_cframes`."""
+    """Read the three apCframe files of an exposure.
+
+    Parameters
+    ----------
+    files : sequence of str or Path
+        apCframe files of chips a, b, c.
+
+    Returns
+    -------
+    frame : VisitFrame
+        Chips with all image HDUs (coefficient arrays as (300, ncoef)),
+        ``tellstar`` and ``shift`` tables from chip a, and
+        ``metadata["plugmap"]`` = {"fiberdata": fiber table with lower-case
+        columns, "metadata": plugmap header table}.
+
+    Raises
+    ------
+    ValueError
+        If ``files`` does not have 3 names.
+
+    Examples
+    --------
+    >>> files = [f"{platedir}/apCframe-{c}-61377012.fits" for c in "abc"]   # doctest: +SKIP
+    >>> frame = read_cframes(files)                     # doctest: +SKIP
+    >>> frame["a"].flux.shape                           # doctest: +SKIP
+    (300, 2048)
+    """
 
     if len(files) != 3:
         raise ValueError("files must contain exactly three chip filenames")

@@ -1,8 +1,8 @@
-"""Dither-shift measurement translated from ``apdithershift.pro``.
+"""Measurement of the dither shift between two exposures (IDL ``apdithershift.pro``).
 
-The public :func:`dither_shift` routine supports both algorithms in the IDL
-source: cross-correlation of every fiber/chip spectrum and matching fitted
-emission-line centroids.  APOGEE Python arrays use ``[fiber, pixel]`` order.
+:func:`dither_shift` has both methods of the IDL routine:
+cross-correlation of every fiber and chip (what ap1dvisit uses), and
+matching of fitted emission-line centroids.  Arrays are (fiber, pixel).
 """
 
 from __future__ import annotations
@@ -22,7 +22,31 @@ from ...utils import idl
 
 @dataclass
 class DitherShiftResult:
-    """Result fields corresponding to the IDL ``shiftstr`` structure."""
+    """Result of :func:`dither_shift` (the shift fields of IDL ``shiftstr``).
+
+    Shifts are in pixels, positive when frame 2 is to the right of
+    frame 1.  "Row" below is the detector row (row = 300 - fiber ID).
+
+    Attributes
+    ----------
+    type : str
+        ``"xcorr"`` or ``"lines"``.
+    shiftfit : ndarray of float32, shape (2,)
+        Overall fit: shift = shiftfit[0] + shiftfit[1] * row.  For
+        "lines" and ``nofit``: [mean shift, 0].
+    shifterr : float32
+        Error of the mean shift.
+    chipshift : ndarray of float32, shape (3, 2)
+        The same linear fit for each chip (zeros for "lines" or
+        ``nofit``).
+    chipfit : ndarray of float32, shape (4,)
+        Joint fit: [common slope with row, offset of chip a, b, c].  With
+        ``nofit``: [0, mean shift of chip a, b, c].
+    shiftarr : ndarray, shape (nrow, 3), optional
+        Every measured shift (-100 where it failed), if requested.
+    nmeasured : int
+        Not filled at present.
+    """
     type: str
     shiftfit: np.ndarray
     shifterr: np.float32
@@ -34,7 +58,18 @@ class DitherShiftResult:
     
 @dataclass
 class LinePeak:
-    """One fitted line centroid and the errors used by APDITHERSHIFT."""
+    """One emission line fitted in one fiber, for the line method.
+
+    Attributes
+    ----------
+    fiber : int
+        Detector row.
+    gaussx : float
+        Fitted center in pixels.
+    center_error, height_error : float
+        Errors of the center and the height.  Lines with center error >= 2
+        are not used.
+    """
     fiber: int
     gaussx: float
     center_error: float
@@ -306,10 +341,72 @@ def dither_shift(
     return_shiftarr: bool = False,
     peak_finder: Callable[[ChipFrame], list[LinePeak]] | None = None,
 ) -> DitherShiftResult:
-    """Measure the pixel shift from ``frame1`` to ``frame2``.
+    """Measure the dither shift of ``frame2`` relative to ``frame1``.
 
-    Positive shifts put frame 2 to the right of frame 1.  As in IDL, line
-    fitting is the default; ``xcorr=True`` explicitly selects correlation.
+    Python version of IDL ``apdithershift.pro``.  Positive shifts put
+    frame 2 to the right of frame 1.  As in IDL, the line method is the
+    default; ap1dvisit passes ``xcorr=True``.
+
+    Cross-correlation (``xcorr=True``):
+
+    1. For each plugged fiber and each chip, cross-correlate the spectra
+       over lags of -10..+10 pixels (ignoring 21 pixels at each end) and
+       fit the correlation peak for a fractional shift.
+    2. Shift and error: clipped mean of all measurements; the error is
+       its scatter / sqrt(3 x number of fibers).
+    3. With ``nofit`` (single-object plates): ``shiftfit`` is the mean
+       shift and ``chipfit`` the mean shift of each chip.  Otherwise:
+       robust linear fits of shift vs. row for all chips together
+       (``shiftfit``, without chip c rows > 200) and each chip
+       (``chipshift``), and a least-squares fit with a common slope and
+       one offset per chip (``chipfit``), rejecting points beyond 5 MAD,
+       up to 3 times.  Before MJD 56860 chip c rows > 200 (persistence)
+       are left out of the per-chip and joint fits.
+
+    Line method: lines found in both frames by ``peak_finder`` are
+    matched, and the shift is the clipped mean of the center differences
+    of lines with center error < 2 (chip c rows >= 200 left out).
+
+    Parameters
+    ----------
+    frame1 : VisitFrame
+        Reference exposure.
+    frame2 : VisitFrame
+        Exposure to measure.  Same shape as ``frame1``.
+    xcorr : bool, optional, keyword-only
+        Use cross-correlation.  Default False (line method).
+    lines : bool, optional, keyword-only
+        Ask for the line method explicitly; an error together with
+        ``xcorr``.  Default None.
+    object_spectra : bool, optional, keyword-only
+        Divide each spectrum by a 100-pixel running median before
+        cross-correlating (for star spectra rather than sky/arc).
+        Default False.
+    plugmap : dict or object, optional, keyword-only
+        Plugmap; only fibers on the APOGEE spectrograph are used.
+        Default: all rows.
+    nofit : bool, optional, keyword-only
+        No fits with row (single-object plates).  Default False.
+    mjd : int, optional, keyword-only
+        MJD of the data, for the pre-56860 persistence rule.  Default
+        999999.
+    return_shiftarr : bool, optional, keyword-only
+        Return all measured shifts in ``shiftarr``.  Default False.
+    peak_finder : callable, optional, keyword-only
+        ``peak_finder(chip) -> list of LinePeak`` for the line method.
+        Default: simple Gaussian fits of isolated lines (approximates IDL
+        ``appeakfit``).
+
+    Returns
+    -------
+    result : DitherShiftResult
+
+    Raises
+    ------
+    ValueError
+        If ``xcorr`` and ``lines`` are both set, the frames do not match,
+        every correlation failed, too few points remain for the joint fit,
+        or no lines matched.
     """
 
     if xcorr and lines:
