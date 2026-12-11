@@ -17,6 +17,8 @@ from scipy.signal import find_peaks
 
 from .models import ChipFrame, VisitFrame
 
+from ...utils import idl
+
 
 @dataclass
 class DitherShiftResult:
@@ -40,6 +42,9 @@ class LinePeak:
 
 
 def _validate_frames(frame1: VisitFrame, frame2: VisitFrame) -> tuple[list[ChipFrame], list[ChipFrame]]:
+    """Check both frames have three [fiber, pixel] chips of one shape; return
+    their chips.
+    """
     chips1, chips2 = list(frame1), list(frame2)
     shape = None
     for chip in chips1 + chips2:
@@ -55,6 +60,9 @@ def _validate_frames(frame1: VisitFrame, frame2: VisitFrame) -> tuple[list[ChipF
 
 
 def _robust_mean(values: Any) -> tuple[float, float]:
+    """Iteratively clipped mean and scatter of finite values (median and raw
+    MAD, 5 passes).
+    """
     values = np.asarray(values, dtype=np.float64)
     good = np.isfinite(values)
     if not np.any(good):
@@ -105,12 +113,16 @@ def _gaussian_polynomial(
     c2: float,
     c3: float,
 ) -> np.ndarray:
+    """Gaussian plus cubic polynomial, the cross-correlation peak model."""
     return amplitude * np.exp(-0.5 * ((x - center) / sigma) ** 2) + (
         c0 + x * (c1 + x * (c2 + x * c3))
     )
 
 
 def _fit_correlation_peak(lags: np.ndarray, correlation: np.ndarray) -> float:
+    """Centre of the cross-correlation peak from a Gaussian + cubic fit (NaN if
+    it fails).
+    """
     if not np.all(np.isfinite(correlation)) or np.sum(correlation) == 0:
         return np.nan
     baseline = np.polyfit(lags, correlation, 1)
@@ -143,6 +155,9 @@ def _fit_correlation_peak(lags: np.ndarray, correlation: np.ndarray) -> float:
 
 
 def _plugged_fibers(plugmap: Any | None, nfibers: int) -> np.ndarray:
+    """Detector rows of the fibers plugged on the APOGEE spectrograph (all rows
+    if no plugmap).
+    """
     if plugmap is None:
         return np.arange(nfibers, dtype=int)
     fiberdata = plugmap["fiberdata"] if isinstance(plugmap, dict) else plugmap.fiberdata
@@ -161,6 +176,9 @@ def _cross_correlation_shifts(
     *,
     normalize_object: bool,
 ) -> np.ndarray:
+    """Per-fiber, per-chip shifts from cross-correlating the two frames over
+    lags of -10..10 pixels.
+    """
     npix = chips1[0].flux.shape[1]
     lags = np.arange(-10, 11, dtype=np.float64)
     lo, stop = 21, npix - 21
@@ -223,6 +241,9 @@ def _default_peak_finder(chip: ChipFrame) -> list[LinePeak]:
 
 
 def _match_lines(first: list[LinePeak], second: list[LinePeak]) -> list[tuple[LinePeak, LinePeak]]:
+    """Pair emission lines of the same fiber seen in both frames (closest
+    within 1 pixel).
+    """
     matches: list[tuple[LinePeak, LinePeak]] = []
     for fiber in sorted({peak.fiber for peak in first} & {peak.fiber for peak in second}):
         one = [peak for peak in first if peak.fiber == fiber]
@@ -250,6 +271,9 @@ def _line_shift(
     chips2: list[ChipFrame],
     peak_finder: Callable[[ChipFrame], list[LinePeak]],
 ) -> DitherShiftResult:
+    """Dither shift from matched sky/arc lines: robust mean of their position
+    differences.
+    """
     accepted: list[float] = []
     for chip_index, (chip1, chip2) in enumerate(zip(chips1, chips2), start=1):
         for first, second in _match_lines(peak_finder(chip1), peak_finder(chip2)):
@@ -291,9 +315,12 @@ def dither_shift(
     if xcorr and lines:
         raise ValueError("xcorr and lines are mutually exclusive")
     chips1, chips2 = _validate_frames(frame1, frame2)
+    # Line mode: match emission lines between the frames.
     if not xcorr:
         return _line_shift(chips1, chips2, peak_finder or _default_peak_finder)
 
+    # Cross-correlation mode (what ap1dvisit uses): shift of every plugged
+    # fiber on every chip.
     nfibers = chips1[0].flux.shape[0]
     fibers = _plugged_fibers(plugmap, nfibers)
     measured = _cross_correlation_shifts(
@@ -302,10 +329,12 @@ def dither_shift(
     valid = measured > -99
     if not np.any(valid):
         raise ValueError("cross-correlation failed for every fiber and chip")
+    # Overall shift and its error from the clipped mean of all measurements.
     mean_shift, scatter = _robust_mean(measured[valid])
     shifterr = scatter / np.sqrt(fibers.size * 3)
     chipshift = np.zeros((3, 2), dtype=np.float32)
 
+    # Single plates (nofit): a constant shift plus one offset per chip.
     if nofit:
         offsets = [0.0]
         for chip_index in range(3):
@@ -314,6 +343,8 @@ def dither_shift(
         shiftfit = np.asarray([mean_shift, 0.0], dtype=np.float32)
         chipfit = np.asarray(offsets, dtype=np.float32)
     else:
+        # Otherwise fit the shift linearly in fiber number, globally and per
+        # chip.
         fiber_grid = np.broadcast_to(fibers[:, None], measured.shape)
         chip_grid = np.broadcast_to(np.arange(3)[None, :], measured.shape)
 
@@ -321,6 +352,8 @@ def dither_shift(
         global_good = valid & ~((chip_grid == 2) & (fiber_grid > 200))
         shiftfit = _robust_line(fiber_grid[global_good], measured[global_good])
 
+        # Before MJD 56860 chip c fibers above 200 were affected by persistence
+        # and are dropped.
         fit_values = measured.copy()
         if mjd < 56860:
             fit_values[(chip_grid == 2) & (fiber_grid > 200)] = -100.0
@@ -330,6 +363,8 @@ def dither_shift(
                 fibers[good], fit_values[good, chip_index]
             )
 
+        # Joint fit: a common slope in fiber plus one offset per chip
+        # (CHIPFIT), rejecting points beyond 5 mad, up to 3 passes.
         for _ in range(3):
             good = fit_values > -99
             rows, columns = np.nonzero(good)
@@ -341,8 +376,7 @@ def dither_shift(
             values = fit_values[rows, columns]
             pars, *_ = np.linalg.lstsq(design, values, rcond=None)
             residual = values - design @ pars
-            # IDL mad() includes the 1.4826 normal-distribution factor
-            mad = 1.4826 * np.median(np.abs(residual - np.median(residual)))
+            mad = idl.mad(residual)       # IDL mad(), with the 1.4826 factor
             if not np.isfinite(mad) or mad == 0:
                 break
             reject = np.abs(residual) > 5.0 * mad

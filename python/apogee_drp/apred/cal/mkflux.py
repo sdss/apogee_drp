@@ -1,3 +1,7 @@
+"""Flux (fiber throughput) calibration (apFlux) builder from dome flats (IDL
+MKFLUX).
+"""
+
 import os
 import time
 import numpy as np

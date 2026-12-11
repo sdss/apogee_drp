@@ -1167,6 +1167,9 @@ def process_array(
     # Both keep IDL's NaN behaviour: NaN > 0 is 0 (np.fmax), and a NaN
     # variance stays NaN under the mask arithmetic (its error becomes 1).
     def flag_bad(values, selected):
+        """Set the selected variances to BAD_VARIANCE in float32, as IDL's
+        arithmetic does.
+        """
         flag = np.asarray(selected).astype(np.float32)
         return values * (np.float32(1.0) - flag) + flag * BAD_VARIANCE
 

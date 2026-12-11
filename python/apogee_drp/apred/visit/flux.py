@@ -9,13 +9,15 @@ import numpy as np
 
 from .io import BADERR
 from .models import ChipFrame, VisitFrame
-from ...utils.numerics import median_absolute_deviation, robust_polyfit
+from ...utils import idl
+from ...utils.numerics import idl_robust_poly_fit
 
 BADMASK = 16639
 H_ZEROPOINT_FLAMBDA = 1.133e-10
 
 
 def _column(fiberdata: Any, name: str) -> np.ndarray:
+    """Return a fiber-table column (item or attribute access) as an array."""
     try:
         return np.asarray(fiberdata[name])
     except (KeyError, IndexError, TypeError, ValueError):
@@ -23,6 +25,9 @@ def _column(fiberdata: Any, name: str) -> np.ndarray:
 
 
 def _validate_frame(frame: VisitFrame) -> tuple[list[ChipFrame], int, int]:
+    """Check every chip has err/mask/wavelength/sky arrays of the flux shape;
+    return (chips, nfiber, npix).
+    """
     frame.validate()
     chips = list(frame)
     shape = chips[0].flux.shape
@@ -35,6 +40,9 @@ def _validate_frame(frame: VisitFrame) -> tuple[list[ChipFrame], int, int]:
 
 
 def _fiber_rows(fiberid: np.ndarray, nfibers: int) -> np.ndarray:
+    """Detector rows (300 - fiberid) of the given fibers; raise if outside the
+    frame.
+    """
     rows = 300 - np.asarray(fiberid, dtype=int)
     if np.any((rows < 0) | (rows >= nfibers)):
         raise ValueError("plugmap fiber IDs are outside the frame")
@@ -44,6 +52,9 @@ def _fiber_rows(fiberid: np.ndarray, nfibers: int) -> np.ndarray:
 def _add_header_metadata(
     chips: list[ChipFrame], coefficients: np.ndarray, telluric_fibers: np.ndarray
 ) -> None:
+    """Record the AP1DFLUXING fit (coefficients and telluric fibers) in the
+    chip headers.
+    """
     history = (
         "AP1DFLUXING: 5th order polynomial fit to telluric stars",
         "AP1DFLUXING: fit to log10 flux",
@@ -75,6 +86,14 @@ def _fit_relative_response(
     telluric_fibers: np.ndarray,
     npix: int,
 ) -> np.ndarray:
+    """Fit the AP1DFLUXING relative response from the telluric stars.
+
+    Every 10th pixel (100 from each edge) of each star is used. A 5th-order
+    polynomial in wavelength - 16000 A is first fit to the median spectrum
+    (IDL ROBUST_POLY_FIT), outliers beyond 3 mad (at least 0.1 dex) are
+    rejected per star, and the final fit solves for the shared polynomial
+    plus one log offset per star. Returns the polynomial coefficients.
+    """
     xlo = 100
     xhi = (npix // 10) * 10 - 100
     sample_pixels = np.arange(xlo, xhi + 1, 10)
@@ -104,7 +123,11 @@ def _fit_relative_response(
             for chip in chips
         ]
     )
-    initial_coefficients = robust_polyfit(initial_x, initial_flux, 5)
+    # IDL: coef = robust_poly_fit(x, f, 5) on the finite median spectrum
+    usable = np.isfinite(initial_x) & np.isfinite(initial_flux)
+    initial_coefficients = idl_robust_poly_fit(
+        initial_x[usable], initial_flux[usable], 5
+    )
 
     design_parts: list[np.ndarray] = []
     value_parts: list[np.ndarray] = []
@@ -127,7 +150,8 @@ def _fit_relative_response(
                 np.polynomial.polynomial.polyval(x, initial_coefficients)
                 + star_offsets[star_index]
             )
-            threshold = max(3.0 * median_absolute_deviation(logflux - model), 0.1)
+            # IDL: thresh = 3*mad(flx-modelflx) > 0.1  (mad includes 1.4826)
+            threshold = max(3.0 * idl.mad(logflux - model), 0.1)
             logflux[np.abs(logflux - model) > threshold] = np.nan
             design_parts.append(block)
             value_parts.append(logflux)
@@ -173,6 +197,7 @@ def _fit_relative_response(
 
 
 def _set_fluxnorm(chips: list[ChipFrame], value: float) -> None:
+    """Set the FLUXNORM header card on all chips."""
     for chip in chips:
         header = chip.header
         if isinstance(header, dict):
@@ -209,6 +234,8 @@ def flux_calibrate(
     if not all(array.size == nrows for array in (spectrograph, holetype, objtype)):
         raise ValueError("plugmap fiberdata columns have inconsistent lengths")
 
+    # Telluric (hot) standards that pass the AP1DFLUXING checks define the
+    # relative response.
     hot = (
         (spectrograph == 2) & (holetype == "OBJECT") & (objtype == "HOT_STD")
     )
@@ -241,6 +268,7 @@ def flux_calibrate(
             chips, telluric_rows, telluric_fibers, npix
         )
 
+    # Median sky level on chip b, subtracted before the absolute normalization.
     sky_selection = (
         (spectrograph == 2) & (holetype == "OBJECT") & (objtype == "SKY")
     )
@@ -253,6 +281,8 @@ def flux_calibrate(
     else:
         medsky = 0.0
 
+    # Absolute normalization of each star: H-band flux density (10**(-0.4 H)
+    # times the H zero point) over its sky-subtracted median counts.
     object_selection = (
         (spectrograph == 2) & (holetype == "OBJECT") & (objtype != "SKY")
     )
@@ -277,6 +307,8 @@ def flux_calibrate(
     mednorm = float(np.median(finite_norms)) if finite_norms.size else 1.0
     fluxcorr = np.zeros(nfibers, dtype=np.float32)
 
+    # Scale flux, error and sky of each star by its norm (the median norm when
+    # it has none); BADERR stays BADERR.
     for position, index in enumerate(object_indices):
         fiber = fiberid[index]
         if not (0 < fiber <= 300):
@@ -292,6 +324,7 @@ def flux_calibrate(
                 if bad_error is not None:
                     original[row, bad_error] = BADERR
 
+    # Sky fibers get the median norm.
     for index in sky_indices:
         fiber = fiberid[index]
         if not (0 < fiber <= 300):

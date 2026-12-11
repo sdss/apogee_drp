@@ -16,6 +16,8 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table, vstack
 
+from ...utils import records
+
 from .backend import NativeVisitBackendMixin
 from .models import ChipFrame, VisitFrame
 
@@ -69,19 +71,10 @@ def _gitvers() -> str:
         return ""
 
 
-def _field(row: Any, name: str, default: Any = None) -> Any:
-    if isinstance(row, Mapping):
-        for key, value in row.items():
-            if str(key).lower() == name.lower():
-                return value
-        return default
-    try:
-        return row[name]
-    except (KeyError, IndexError, TypeError, ValueError):
-        return getattr(row, name, default)
-
-
 def _hdu_by_name(hdul: fits.HDUList, name: str, fallback: int | None = None) -> Any:
+    """Return the data of the HDU whose EXTNAME matches ``name`` (spaces and
+    case ignored), else of HDU ``fallback``, else None.
+    """
     wanted = name.replace(" ", "").upper()
     for hdu in hdul[1:]:
         extname = str(hdu.header.get("EXTNAME", "")).replace(" ", "").upper()
@@ -149,6 +142,13 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         lsf_builder: Callable[[Any], Any] | None = None,
         visit_ingester: Callable[[Any], Any] | None = None,
     ) -> None:
+        """Set up the backend for one reduction version and telescope.
+
+        The loaders and builders can be replaced (for tests or other sites);
+        by default they come from :mod:`apogee_drp.utils.apload`, the plan
+        and platedata utilities and the LSF builder. ``ingest`` enables
+        loading the visit summary into the database.
+        """
         if load is None:
             from ...utils import apload
 
@@ -170,6 +170,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
     def load_plan(
         self, planfile: str, *, verbose: bool
     ) -> MutableMapping[str, Any]:
+        """Read an apPlan file and fill in the defaults the visit reduction
+        relies on (version, telescope, plate type, file lists).
+        """
         loader = self._plan_loader
         if loader is None:
             from ...utils import plan as plan_utils
@@ -203,6 +206,7 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         return plan
 
     def directories(self, plan: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Return the directory layout of this telescope for a plan."""
         return {
             "telescope": self.telescope,
             "instrument": getattr(self.load, "instrument", ""),
@@ -212,6 +216,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         }
 
     def filename(self, kind: str, **kwargs: Any) -> str:
+        """Return an apload file name; ``chip`` and ``directory`` are passed
+        through.
+        """
         chip = kwargs.pop("chip", None)
         directory = bool(kwargs.pop("directory", False))
         return self.load.filename(kind, chip=chip, directory=directory, **kwargs)
@@ -231,6 +238,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         chips: Sequence[str] = _CHIPS,
         **kwargs: Any,
     ) -> list[str]:
+        """Return the three per-chip paths of a product type, filling
+        field/plate/MJD from the plan.
+        """
         if plan is not None:
             for key in ("field", "plateid", "mjd"):
                 target = "plate" if key == "plateid" else key
@@ -244,6 +254,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
     def load_plugmap(
         self, plan: Mapping[str, Any], *, mapper_data: Any = None
     ) -> Any:
+        """Load the plate data (plugmap) of the plan's first exposure via
+        ``platedata.getdata``.
+        """
         loader = self._platedata_loader
         if loader is None:
             from ...utils import platedata
@@ -259,8 +272,8 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         }
         if plate_type == "single":
             kwargs.update(
-                obj1m=_field(exposure0, "singlename"),
-                starfiber=_field(exposure0, "single"),
+                obj1m=records.optional_field(exposure0, "singlename"),
+                starfiber=records.optional_field(exposure0, "single"),
             )
         elif plate_type == "twilight":
             kwargs["twilight"] = True
@@ -273,6 +286,7 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         )
 
     def make_lsf(self, lsfid: Any) -> None:
+        """Make the LSF calibration if needed, with the configured builder."""
         if self._lsf_builder is not None:
             self._lsf_builder(lsfid)
             return
@@ -282,6 +296,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
     def calibration_files(
         self, plan: Mapping[str, Any], chips: Sequence[str]
     ) -> tuple[Sequence[str], Sequence[str]]:
+        """Resolve the plan's wavelength (daily or multi-night) and LSF
+        calibration files for the chips.
+        """
         waveid = int(plan["waveid"])
         wave_product = "dailywave" if waveid < 10_000_000 else "wave"
         wave_files = self.load.product_files(wave_product, waveid)
@@ -306,22 +323,28 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         return files
     
     def read_relflux(self, filename: str) -> np.ndarray:
+        """Read the relative-flux array of an apFlux file (HDU 2, or 1 for old
+        files).
+        """
         with fits.open(filename, memmap=False) as hdul:
             index = 2 if len(hdul) > 2 else 1
             return np.asarray(hdul[index].data, dtype=np.float32).squeeze()
 
     def frame_number(self, exposure: Any, plan: Mapping[str, Any]) -> str:
-        number = int(_field(exposure, "name", exposure))
+        """Return the 8-digit frame number of a plan exposure."""
+        number = int(records.optional_field(exposure, "name", exposure))
         return f"{number:08d}"
 
     def one_d_files(
         self, plan: Mapping[str, Any], framenum: str, chips: Sequence[str]
     ) -> Sequence[str]:
+        """Return the ap1D files of one exposure."""
         return self._files("1D", num=int(framenum), chips=chips)
 
     def cframe_files(
         self, plan: Mapping[str, Any], framenum: str, chips: Sequence[str]
     ) -> Sequence[str]:
+        """Return the apCframe files of one exposure of the plan."""
         return self._files(
             "Cframe", plan=plan, num=int(framenum), chips=chips
         )
@@ -329,6 +352,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
     def validate_files(
         self, files: Sequence[str], *, mjd: int, kind: str
     ) -> None:
+        """Check that every file exists and that its header MJD matches the
+        plan.
+        """
         missing = [str(path) for path in files if not Path(path).is_file()]
         if missing:
             raise FileNotFoundError(
@@ -344,6 +370,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
                     )
 
     def load_frame(self, files: Sequence[str], *, kind: str) -> Any:
+        """Load a three-chip ap1D, apCframe or apPlate frame as a
+        :class:`VisitFrame`.
+        """
         lower = kind.lower()
         if lower == "cframe":
             plan = self._current_plan
@@ -384,12 +413,16 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
 
     @staticmethod
     def _number_from_filename(filename: str) -> int:
+        """Exposure number from a file name such as
+        ``apCframe-a-58190020.fits``.
+        """
         stem = Path(filename).name.rsplit(".", 1)[0]
         return int(stem.rsplit("-", 1)[-1])
 
     def _read_plate_files(self, files: Sequence[str]) -> VisitFrame:
         # Plate loading is rarely reached (only when reusing an existing
         # product); reading the explicit files avoids reconstructing arguments.
+        """Read three apPlate files into a :class:`VisitFrame`."""
         loaded = {
             chip: fits.open(path, memmap=False)
             for chip, path in zip(_CHIPS, files)
@@ -399,6 +432,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
     def _convert_plate_hdus(
         self, loaded: Any, files: Sequence[str]
     ) -> VisitFrame:
+        """Convert three open apPlate HDU lists (keyed by chip) into a
+        :class:`VisitFrame`.
+        """
         if not isinstance(loaded, Mapping) or not all(
             chip in loaded for chip in _CHIPS
         ):
@@ -452,6 +488,12 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         plate_dir: str,
         newwave: bool,
     ) -> Any:
+        """Attach wavelength and LSF calibrations to a loaded ap1D frame.
+
+        The LSF coefficients come from the apLSF files; the wavelength
+        coefficients from the apWave/apWaveFPI files, re-evaluated on the
+        pixel grid.
+        """
         if isinstance(frame, Mapping):
             frame = VisitFrame.from_mapping(frame)
         for index, chip_name in enumerate(_CHIPS):
@@ -490,9 +532,11 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         return frame
 
     def plate_file(self, plan: Mapping[str, Any]) -> str:
+        """Return the first apPlate file of the plan."""
         return str(plan["plate_files"][0])
 
     def visit_summary_file(self, plan: Mapping[str, Any], plugmap: Any) -> str:
+        """Return the apVisitSum path of the plan."""
         return str(
             self.load.filename(
                 "VisitSum",
@@ -505,9 +549,11 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
     def visit_product_options(
         self, plan: Mapping[str, Any]
     ) -> dict[str, Any]:
+        """Product-writing options, with apload-based apVisit file names."""
         options = super().visit_product_options(plan)
 
         def visit_filename(fiber: int, object_id: str) -> str:
+            """apVisit base file name of one fiber and object."""
             path = self._product_filename(
                 "Visit",
                 plate=plan["plateid"],
@@ -522,6 +568,8 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
         return options
 
     def write_visit_products(self, *args: Any, **kwargs: Any) -> Any:
+        """Write the visit products and remember the result for later stages.
+        """
         result = super().write_visit_products(*args, **kwargs)
         self._last_products = result
         return result
@@ -570,8 +618,8 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
                     if isinstance(item, (bool, np.bool_)):
                         item = "T" if item else "F"
                     values[name] = item
-            fiber = int(_field(row, "fiberid"))
-            obj = str(_field(row, "tmass_style", "")).strip()
+            fiber = int(records.optional_field(row, "fiberid"))
+            obj = str(records.optional_field(row, "tmass_style", "")).strip()
             filename = files_by_fiber.get(fiber)
             if filename is None:
                 filename = str(self._product_filename(
@@ -586,7 +634,7 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
             visitflag = int(header.get("VISITFLG", header.get("STARFLAG", 0)))
             values.update(
                 apogee_id=obj,
-                target_id=str(_field(row, "object", "")).strip(),
+                target_id=str(records.optional_field(row, "object", "")).strip(),
                 file=Path(filename).name,
                 uri=os.path.relpath(filename, os.environ.get("MWM_ROOT", "/")),
                 apred_vers=self.apred,
@@ -600,10 +648,10 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
                 telescope=self.telescope,
                 glon=float(coord.galactic.l.deg),
                 glat=float(coord.galactic.b.deg),
-                apogee_target1=_field(row, "target1", 0),
-                apogee_target2=_field(row, "target2", 0),
-                apogee_target3=_field(row, "target3", 0),
-                apogee_target4=_field(row, "target4", 0),
+                apogee_target1=records.optional_field(row, "target1", 0),
+                apogee_target2=records.optional_field(row, "target2", 0),
+                apogee_target3=records.optional_field(row, "target3", 0),
+                apogee_target4=records.optional_field(row, "target4", 0),
                 survey=survey,
                 programname=programname,
                 dateobs=str(header.get("DATE-OBS", "")),
@@ -681,6 +729,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
                     visit.append(hdu)
 
     def ingest_visits(self, rows: Any) -> None:
+        """Load the apVisitSum rows into the apogee_drp.visit table (IDL
+        DBINGEST_VISIT) when ingesting is enabled.
+        """
         if self._visit_ingester is not None:
             self._visit_ingester(rows)
         elif self.ingest:
@@ -697,6 +748,9 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
     def write_tellstar_summary(
         self, plan: Mapping[str, Any], tellstars: Sequence[Any]
     ) -> None:
+        """Write the apTellstar file of the plan, if any telluric stars were
+        fit.
+        """
         if not tellstars:
             return
         filename = str(

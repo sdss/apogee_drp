@@ -19,11 +19,13 @@ __all__ = [
 
 
 def _marker_file(load, number, suffix=".dat"):
+    """Path of a marker file next to the apWave file of exposure ``number``."""
     template = load.filename("Wave", num=number)
     return str(Path(template).with_suffix(suffix))
 
 
 def _lines_file(load, number):
+    """Path of the apLines file of exposure ``number``."""
     template = Path(load.filename("Wave", num=int(number)))
     return str(template.with_name(
         template.name.replace("Wave-", "Lines-", 1)))
@@ -60,6 +62,8 @@ def arc_flux_metric(image, header, *, spatial_bin=8, smooth_width=7):
 
 
 def _check_arc(load, number):
+    """Check the arc exposure has enough flux per read; returns (ok, message).
+    """
     filename = load.filename("2D", num=int(number), chip="b")
     if not Path(filename).is_file():
         return False, f"{filename} NOT FOUND"

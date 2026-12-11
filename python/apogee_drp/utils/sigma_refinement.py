@@ -93,6 +93,9 @@ def refine_sigma(
     )
 
     def finish(status, accepted=False):
+        """Record the outcome and the sigma curves before/after in ``info`` and
+        return the adopted model.
+        """
         info.update(status=status, accepted=bool(accepted))
         pixels = np.linspace(0, model.npix - 1, 9)
         info["sigma_curves"] = [
@@ -133,6 +136,9 @@ def refine_sigma(
     cache = {}
 
     def evaluate(parameters):
+        """Residuals and Jacobian of a width correction (cached), with a prior
+        and bounds that keep it within ``max_fractional_change``.
+        """
         if "x" in cache and np.array_equal(cache["x"], parameters):
             return cache["r"], cache["j"]
         candidate.coefficients = model.coefficients.copy()

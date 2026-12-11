@@ -86,9 +86,11 @@ def file_build_lock(filename, *, clobber=False, unlock=False,
     path = Path(filename)
 
     def complete():
+        """True when the output file exists and is not empty."""
         return path.is_file() and path.stat().st_size > 0
 
     def report_existing():
+        """In verbose mode, report that the file already exists."""
         if verbose:
             print(f"File {path} already exists")
 
@@ -132,6 +134,7 @@ def product_build_lock(load, product, name, *, clobber=False,
     filenames = load.product_files(product, name)
 
     def report_existing():
+        """In verbose mode, report that the product already exists."""
         if verbose:
             print(f"{product} product {name} already exists")
     

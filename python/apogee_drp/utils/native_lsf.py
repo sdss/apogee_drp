@@ -51,6 +51,9 @@ def default_line_catalog():
 
 
 def _atomic_fits(hdul, filename, overwrite):
+    """Write an HDU list with checksums to a temporary file and rename it into
+    place, so readers never see a partial file.
+    """
     path = Path(filename)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and not overwrite:
@@ -71,6 +74,9 @@ def _atomic_fits(hdul, filename, overwrite):
 
 
 def _native_profiles(model, wavelength, centers, offsets):
+    """Model LSF profiles at the given pixel centres and offsets, mapped
+    through the fiber's wavelength solution onto the log-wavelength grid.
+    """
     forward = CubicSpline(np.arange(len(wavelength)), np.log10(wavelength))
     q = (forward(centers) - LOGW0) / DLOGW
     left = (forward(centers[:, None] + offsets - 0.5) - LOGW0) / DLOGW
@@ -663,6 +669,7 @@ class NativeLSFCalibration:
 
     @classmethod
     def read(cls, filename):
+        """Read a calibration from a FITS file (checksums verified)."""
         with fits.open(filename, checksum=True) as hdul:
             return cls.from_hdul(hdul)
 
@@ -845,11 +852,17 @@ from functools import lru_cache
 
 @lru_cache(maxsize=12)
 def _cached_calibration(path, modified_ns, size):
+    """Read the global LSF calibration of a file (None if it has none); the
+    arguments let the cache notice a changed file.
+    """
     with fits.open(path, memmap=True) as h:
         return NativeLSFCalibration.from_hdul(h) if "GLOBAL_LSF" in h else None
 
 
 def _visit_global_lsf_hdu(chip_files, fiber):
+    """HDU with the global LSF of one fiber from the three chip calibration
+    files, for an apVisit file (None if there are none).
+    """
     if not any(chip_files):
         return None
     if len(chip_files) != 3 or not all(chip_files):

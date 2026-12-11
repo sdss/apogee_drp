@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from apogee_drp.utils import provenance
 from apogee_drp.apred.cal import bpm
 from apogee_drp.apred.cal import utils as cal_utils
 
@@ -278,8 +279,8 @@ class TestMkbpmWorkflow:
         assert np.all(data[2][6, :] & BITS["BADPIX"])
 
     def test_primary_header_contains_inputs_versions_and_history(self, environment, monkeypatch):
-        monkeypatch.setattr(bpm.getpass, "getuser", lambda: "tester")
-        monkeypatch.setattr(bpm.socket, "gethostname", lambda: "host")
+        monkeypatch.setattr(provenance.getpass, "getuser", lambda: "tester")
+        monkeypatch.setattr(provenance.socket, "gethostname", lambda: "host")
         bpm.build_bpm(BPMID, darkid=DARKID, flatid=FLATID)
         with bpm.fits.open(output_files(environment)[0]) as hdus:
             header = hdus[0].header

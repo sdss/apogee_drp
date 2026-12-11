@@ -32,12 +32,16 @@ class ChipFrame:
     wave_dir: str | None = None
 
     def __getitem__(self, key: str) -> Any:
+        """Dict-style access to a field (``error`` is an alias of ``err``)."""
         return getattr(self, "err" if key == "error" else key)
 
     def __setitem__(self, key: str, value: Any) -> None:
+        """Dict-style assignment to a field (``error`` is an alias of ``err``).
+        """
         setattr(self, "err" if key == "error" else key, value)
 
     def get(self, key: str, default: Any = None) -> Any:
+        """Return a field, or ``default`` if the chip has no such attribute."""
         return getattr(self, "err" if key == "error" else key, default)
 
     @property
@@ -48,6 +52,7 @@ class ChipFrame:
 
     @error.setter
     def error(self, value: np.ndarray) -> None:
+        """Set the error array (alias of ``err``)."""
         self.err = value
 
     def validate(self) -> None:
@@ -72,9 +77,13 @@ class VisitFrame:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __iter__(self) -> Iterator[ChipFrame]:
+        """Iterate over the chips in a, b, c order."""
         return iter((self.chipa, self.chipb, self.chipc))
 
     def __getitem__(self, key: str | int) -> Any:
+        """Access a chip (by index, letter or ``chipX``), a field, or a
+        metadata entry.
+        """
         if isinstance(key, int):
             return self.chip(CHIPS[key])
         if key in CHIPS:
@@ -86,6 +95,7 @@ class VisitFrame:
         return self.metadata[key]
 
     def __setitem__(self, key: str, value: Any) -> None:
+        """Set a chip, a field or a metadata entry."""
         if key.startswith("chip") and key[-1] in CHIPS:
             setattr(self, key, value)
         elif hasattr(self, key):
@@ -94,6 +104,7 @@ class VisitFrame:
             self.metadata[key] = value
 
     def get(self, key: str, default: Any = None) -> Any:
+        """Return ``self[key]`` or ``default``."""
         try:
             return self[key]
         except (KeyError, AttributeError):
@@ -121,6 +132,7 @@ class VisitFrame:
         """Convert a legacy visit-frame dictionary."""
 
         def convert(name: str) -> ChipFrame:
+            """Convert chip ``name`` of the mapping to a :class:`ChipFrame`."""
             value = frame.get(f"chip{name}", frame.get(name))
             if isinstance(value, ChipFrame):
                 return value

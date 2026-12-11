@@ -1,10 +1,6 @@
 """APOGEE flat combination and calibration-product construction."""
 
-import getpass
 import os
-import platform
-import socket
-from datetime import datetime
 
 import numpy as np
 from astropy.io import fits
@@ -12,7 +8,9 @@ from scipy.ndimage import binary_dilation
 from dlnpyutils import robust
 
 from ...utils import apload, utils
+from ...utils import provenance
 from ...utils.bitmask import PixelBitMask
+from ...utils import idl
 from .. import ap3d
 from .utils import product_build_lock,nan_uniform_filter,safe_divide
 from .flathtml import flathtml
@@ -32,48 +30,6 @@ __all__ = [
     "CHIPS", "build_flat", "combine_flat_frames", "make_flat_chip",
     "normalize_flat_chips",
 ]
-
-def _idl_median(values, axis=None):
-    """IDL MEDIAN without /EVEN: NaNs ignored, upper middle of an even count."""
-    data = np.asarray(values)
-    if axis is None:
-        data = np.sort(data, axis=None)
-        data = data[np.isfinite(data)]
-        return data[data.size // 2] if data.size else np.float32(np.nan)
-    ordered = np.sort(data, axis=axis)                     # NaNs last
-    count = np.sum(np.isfinite(ordered), axis=axis, keepdims=True)
-    index = np.minimum(count // 2, data.shape[axis] - 1)
-    value = np.take_along_axis(ordered, index, axis=axis)
-    return np.squeeze(np.where(count > 0, value, np.nan), axis=axis)
-
-
-def _idl_zap(image, xwidth=100, ywidth=10):
-    """IDL ``zap(image, [xwidth, ywidth])``: running median, numpy (y, x).
-
-    The window is x-xwidth/2..x+xwidth/2, y-ywidth/2..y+ywidth/2, truncated
-    at the edges; NaNs are ignored and an even count takes the upper middle.
-    """
-    from numpy.lib.stride_tricks import as_strided
-    data = np.asarray(image, dtype=np.float32)
-    ny, nx = data.shape
-    hx, hy = int(xwidth) // 2, int(ywidth) // 2
-    wx, wy = 2 * hx + 1, 2 * hy + 1
-    padded = np.full((ny + 2 * hy, nx + 2 * hx), np.inf, dtype=np.float32)
-    inner = np.where(np.isfinite(data), data, np.inf)
-    padded[hy:hy + ny, hx:hx + nx] = inner
-    result = np.empty_like(data)
-    for y in range(ny):
-        block = padded[y:y + wy]
-        windows = as_strided(block, shape=(nx, wy, wx),
-                             strides=(block.strides[1], block.strides[0],
-                                      block.strides[1])).reshape(nx, wy * wx)
-        count = np.isfinite(windows).sum(axis=1)
-        kth = count // 2
-        part = np.partition(windows, np.unique(np.minimum(kth, wy * wx - 1)), axis=1)
-        value = part[np.arange(nx), np.minimum(kth, wy * wx - 1)]
-        result[y] = np.where(count > 0, value, np.nan)
-    return result
-
 
 def _idl_grow_mask(mask, localflat, low=0.95, high=1.05, niter=11):
     """IDL mkflat neighbour growth on the flattened image.
@@ -100,7 +56,7 @@ def _idl_grow_mask(mask, localflat, low=0.95, high=1.05, niter=11):
 
 def _normalization_median(array, region, label):
     """Return a valid normalization median (IDL MEDIAN semantics)."""
-    value = _idl_median(np.asarray(array)[region])
+    value = idl.median(np.asarray(array)[region])
     if not np.isfinite(value) or value == 0:
         raise ValueError(f"Invalid {label} normalization: {value}")
     return np.float32(value)
@@ -170,7 +126,7 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
 
     # IDL: localflat = flat/zap(flat,[100,10])
     with np.errstate(invalid="ignore", divide="ignore"):
-        localflat = flat / _idl_zap(flat, 100, 10)
+        localflat = flat / idl.zap(flat, (100, 10), dtype=np.float32)
         rejected = (localflat < 0.85) | (flat < 0.1) | (localflat > 1.25)
     mask[rejected] |= np.uint8(2)
     _idl_grow_mask(mask, localflat)
@@ -250,7 +206,7 @@ def combine_flat_frames(load, images, nrep):
             if len(samples) == 1:
                 flatsum[:, :, ichip] += samples[0]
             else:
-                flatsum[:, :, ichip] += _idl_median(np.stack(samples), axis=0)
+                flatsum[:, :, ichip] += idl.median(np.stack(samples), axis=0)
 
     if first_header is None:
         raise RuntimeError("No ap2D flat frames were read")
@@ -259,27 +215,10 @@ def combine_flat_frames(load, images, nrep):
 
 def _add_provenance(header, darkfile, flatid):
     """Add calibration and software provenance to a FITS header."""
-    header["DARKFILE"] = (
-        os.path.basename(darkfile) if darkfile else "NONE", "dark file"
-    )
-    header["FLATID"] = (int(flatid), "flat calibration ID")
-
-    gitvers = utils.software_version()
-    softvers = utils.reduction_version()
-    header["V_APRED"] = (gitvers, "apogee software version")
-    header["APRED"] = (softvers, "apogee reduction version")
-
-    module = __name__.split(".")[-1]
-    header.add_history(
-        f"{module}: "
-        + datetime.now().astimezone().strftime("%a %b %d %H:%M:%S %Y")
-    )
-    header.add_history(f"{module}: {getpass.getuser()} on {socket.gethostname()}")
-    header.add_history(
-        f"{module}: Python {platform.python_version()} "
-        f"{platform.system().lower()} {platform.machine()}"
-    )
-    header.add_history(f"{module}: APOGEE Reduction Pipeline Version: {softvers}")
+    provenance.add_provenance(header, __name__.split(".")[-1], {
+        "DARKFILE": (os.path.basename(darkfile) if darkfile else "NONE", "dark file"),
+        "FLATID": (int(flatid), "flat calibration ID"),
+    })
 
 
 def build_flat(images, apred="daily", telescope="apo25m", detid=None,

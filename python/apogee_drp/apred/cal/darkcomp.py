@@ -1,3 +1,7 @@
+"""Interactive script: plot dark-rate histograms of several dark calibrations
+by chip (diagnostic, not part of the pipeline).
+"""
+
 import numpy as np
 from astropy.io import fits
 from holtztools import plots

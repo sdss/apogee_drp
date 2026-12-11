@@ -1,3 +1,6 @@
+"""Detector linearity calibration from an internal flat ramp (IDL MKLINEARITY).
+"""
+
 import os
 import numpy as np
 from astropy.io import fits

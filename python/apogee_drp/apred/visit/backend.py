@@ -14,6 +14,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from ...utils import records
+
 from .combine import dither_combine
 from .flux import flux_calibrate as native_flux_calibrate
 from .io import BADERR, read_cframes, write_cframes as native_write_cframes
@@ -21,48 +23,6 @@ from .products import write_visit_products as native_write_visit_products
 from .shift import dither_shift as native_dither_shift
 
 
-_MISSING = object()
-
-
-def _get(value: Any, name: str, default: Any = _MISSING) -> Any:
-    """Retrieve a field case-insensitively from common table-like objects."""
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if str(key).lower() == name.lower():
-                return item
-    names = getattr(value, "colnames", None)
-    if names is None:
-        names = getattr(getattr(value, "dtype", None), "names", None)
-    if names is not None:
-        for key in names:
-            if str(key).lower() == name.lower():
-                return value[key]
-    for candidate in (name, name.lower(), name.upper()):
-        try:
-            return value[candidate]
-        except (KeyError, IndexError, TypeError, ValueError):
-            pass
-    for candidate in (name, name.lower(), name.upper()):
-        if hasattr(value, candidate):
-            return getattr(value, candidate)
-    if default is not _MISSING:
-        return default
-    raise KeyError(name)
-
-
-def _set(value: Any, name: str, item: Any) -> None:
-    if isinstance(value, dict):
-        for key in value:
-            if str(key).lower() == name.lower():
-                value[key] = item
-                return
-        value[name] = item
-    else:
-        setattr(value, name, item)
-
-
-def _chip(frame: Any, index: int) -> Any:
-    return _get(frame, f"chip{'abc'[index]}")
 
 
 class NativeVisitBackendMixin:
@@ -79,6 +39,7 @@ class NativeVisitBackendMixin:
     """
 
     def load_frame(self, files: Sequence[str], *, kind: str) -> Any:
+        """Load apCframe files natively; ap1D loading is site specific."""
         if kind.lower() == "cframe":
             return read_cframes(files)
         raise NotImplementedError(
@@ -88,11 +49,14 @@ class NativeVisitBackendMixin:
     def header_value(
         self, frame: Any, keyword: str, default: Any = None, chip: int = 0
     ) -> Any:
-        header = _get(_chip(frame, chip), "header")
+        """Return a header keyword of chip ``chip`` (FITS header or dict), or
+        ``default``.
+        """
+        header = records.get_field(records.chip(frame, chip), "header")
         try:
             return header.get(keyword, default)
         except AttributeError:
-            return _get(header, keyword, default)
+            return records.get_field(header, keyword, default)
 
     def add_header(
         self,
@@ -101,13 +65,15 @@ class NativeVisitBackendMixin:
         value: Any,
         comment: str | None = None,
     ) -> None:
+        """Set a header keyword on all three chips."""
         for index in range(3):
-            header = _get(_chip(frame, index), "header")
+            header = records.get_field(records.chip(frame, index), "header")
             header[keyword] = (value, comment) if comment else value
 
     def add_history(self, frame: Any, text: str) -> None:
+        """Append a HISTORY line to all three chips (FITS headers or dicts)."""
         for index in range(3):
-            header = _get(_chip(frame, index), "header")
+            header = records.get_field(records.chip(frame, index), "header")
             try:
                 header.add_history(text)
             except AttributeError:
@@ -120,21 +86,25 @@ class NativeVisitBackendMixin:
     def chip_pixel_arrays(
         self, frame: Any, chip: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        data = _chip(frame, chip)
-        error = _get(data, "err", _MISSING)
-        if error is _MISSING:
-            error = _get(data, "error")
+        """Return (flux, error, mask) of one chip; the error may be stored as
+        ``err`` or ``error``.
+        """
+        data = records.chip(frame, chip)
+        error = records.get_field(data, "err", records.MISSING)
+        if error is records.MISSING:
+            error = records.get_field(data, "error")
         return (
-            np.asarray(_get(data, "flux")),
+            np.asarray(records.get_field(data, "flux")),
             np.asarray(error),
-            np.asarray(_get(data, "mask")),
+            np.asarray(records.get_field(data, "mask")),
         )
 
     def chip_arrays(
         self, frame: Any, chip: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        data = _chip(frame, chip)
-        return np.asarray(_get(data, "flux")), np.asarray(_get(data, "err"))
+        """Return (flux, error) of one chip."""
+        data = records.chip(frame, chip)
+        return np.asarray(records.get_field(data, "flux")), np.asarray(records.get_field(data, "err"))
 
     def dither_shift(
         self,
@@ -147,6 +117,9 @@ class NativeVisitBackendMixin:
         nofit: bool,
     ) -> dict[str, Any]:
         # ap1dvisit.pro always calls APDITHERSHIFT with /xcorr.
+        """Measure the dither shift with the native port of APDITHERSHIFT
+        (cross-correlation by default, as ap1dvisit.pro).
+        """
         mode = str(plan.get("dither_shift_mode", "xcorr")).lower()
         result = native_dither_shift(reference, frame,
                                      xcorr=mode in {"xcorr", "correlation"},
@@ -165,10 +138,10 @@ class NativeVisitBackendMixin:
         """
 
         for index in range(3):
-            chip = _chip(frame, index)
-            flux = np.asarray(_get(chip, "flux"))
-            wavelength = np.asarray(_get(chip, "wavelength"))
-            wcoef = np.asarray(_get(chip, "wcoef"))
+            chip = records.chip(frame, index)
+            flux = np.asarray(records.get_field(chip, "flux"))
+            wavelength = np.asarray(records.get_field(chip, "wavelength"))
+            wcoef = np.asarray(records.get_field(chip, "wcoef"))
             if wavelength.shape != flux.shape:
                 raise ValueError(
                     "ap1D wavelength array must match [fiber,pixel] flux shape"
@@ -182,6 +155,9 @@ class NativeVisitBackendMixin:
     def sky_subtract(
             self, frame: Any, *, plugmap: Any, force: bool
     ) -> tuple[Any, Any]:
+        """Subtract the sky with the native APSKYSUB port; returns (frame,
+        metrics).
+        """
         from ..sky.subtract import sky_subtract as native_sky_subtract
         return native_sky_subtract(frame, plugmap, force=force, return_metrics=True)
 
@@ -189,6 +165,7 @@ class NativeVisitBackendMixin:
     def resolve_telluric_files(
         self, frame: Any, plan: Mapping[str, Any]
     ) -> Sequence[str]:
+        """Return the three apTelluric model files listed in the plan."""
         files = plan.get("telluric_files")
         if files is None:
             raise ValueError(
@@ -208,6 +185,11 @@ class NativeVisitBackendMixin:
         test: bool,
         force: bool,
     ) -> tuple[Any, Any]:
+        """Telluric-correct the frame with the native APTELLURIC port.
+
+        Uses pre-sampled models from the plan when present, otherwise loads
+        and convolves the apTelluric files.
+        """
         from ..sky.telluric import (
             load_preconvolved_telluric,
             telluric_correct_frame,
@@ -232,6 +214,7 @@ class NativeVisitBackendMixin:
     def write_cframes(
         self, frame: Any, plugmap: Any, files: Sequence[str]
     ) -> None:
+        """Write the frame as apCframe files."""
         native_write_cframes(
             frame,
             plugmap,
@@ -240,7 +223,10 @@ class NativeVisitBackendMixin:
         )
 
     def shift_result(self, frame: Any) -> Mapping[str, Any]:
-        shift = _get(frame, "shift", {})
+        """Return the frame's dither-shift result as a mapping (dict, dataclass
+        or one-row SHIFT table).
+        """
+        shift = records.get_field(frame, "shift", {})
         if isinstance(shift, Mapping):
             return shift
         if hasattr(shift, "__dataclass_fields__"):
@@ -269,10 +255,13 @@ class NativeVisitBackendMixin:
         plugmap: Any,
         nodither: bool,
     ) -> tuple[Any, Any]:
-        fiberdata = _get(plugmap, "fiberdata")
-        fiberids = np.asarray(_get(fiberdata, "fiberid"), dtype=int)
-        objtypes = np.asarray(_get(fiberdata, "objtype")).astype(str)
-        nfibers = np.asarray(_get(_chip(frames[0], 0), "flux")).shape[0]
+        """Combine dithered frames with the native APDITHERCOMB port, passing
+        each fiber's object type (sky fibers are not normalized).
+        """
+        fiberdata = records.get_field(plugmap, "fiberdata")
+        fiberids = np.asarray(records.get_field(fiberdata, "fiberid"), dtype=int)
+        objtypes = np.asarray(records.get_field(fiberdata, "objtype")).astype(str)
+        nfibers = np.asarray(records.get_field(records.chip(frames[0], 0), "flux")).shape[0]
         fiber_types = np.full(nfibers, "", dtype=object)
         rows = 300 - fiberids
         valid = (rows >= 0) & (rows < nfibers)
@@ -280,11 +269,13 @@ class NativeVisitBackendMixin:
         return dither_combine(list(frames),shifts,fiber_types=fiber_types,no_dither=nodither)
 
     def flux_calibrate(self, frame: Any, *, plugmap: Any) -> Any:
+        """Apply the native AP1DFLUXING relative flux calibration."""
         return native_flux_calibrate(frame, plugmap)
 
     def visit_product_options(
         self, plan: Mapping[str, Any]
     ) -> dict[str, Any]:
+        """Options for writing the visit products, taken from the plan."""
         return {
             "plate_files": plan.get("plate_files"),
             "visit_directory": plan["visit_directory"],
@@ -306,6 +297,7 @@ class NativeVisitBackendMixin:
         survey: str,
         relflux: np.ndarray,
     ) -> Any:
+        """Write the apPlate and apVisit products natively."""
         options = self.visit_product_options(plan)
         return native_write_visit_products(
             frame,
@@ -318,11 +310,14 @@ class NativeVisitBackendMixin:
         )
 
     def fiber_data(self, plugmap: Any) -> Any:
-        return _get(plugmap, "fiberdata")
+        """Return the plugmap fiber table."""
+        return records.get_field(plugmap, "fiberdata")
 
     def set_plugmap_mjd(self, plugmap: Any, mjd: int) -> None:
-        _set(plugmap, "mjd", int(mjd))
+        """Set the plugmap MJD."""
+        records.set_field(plugmap, "mjd", int(mjd))
 
     @property
     def bad_error(self) -> float:
+        """The error value that marks a bad pixel in the products (BADERR)."""
         return float(BADERR)

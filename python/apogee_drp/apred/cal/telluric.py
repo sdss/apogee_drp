@@ -38,6 +38,9 @@ def parse_telluric_id(tellid):
 
 
 def _default_model_directory():
+    """Directory of the telluric model grids: $APOGEE_DRP_DIR/data/telluric,
+    else the copy next to the package.
+    """
     environment = os.environ.get("APOGEE_DRP_DIR")
     if environment:
         candidate = Path(environment) / "data" / "telluric"
@@ -98,6 +101,9 @@ def oversampled_wavelength(pixel_wavelength, *, oversample=2, extend=20):
 
 
 def _lsf_sigmas(lsf_array):
+    """Gaussian-equivalent sigma (pixels) of each fiber and pixel from an LSF
+    array [offset, fiber, pixel].
+    """
     array = np.asarray(lsf_array, dtype=float)
     if array.ndim != 3:
         raise ValueError("LSF array must have [offset,fiber,pixel] dimensions")
@@ -151,6 +157,9 @@ def convolve_telluric_models(model_wave, models, target_wave, lsf_array,
 
 
 def _validate_model_grids(model_wave, models, target_wave):
+    """Check the model grids [species, ..., wavelength] against the model and
+    target wavelength vectors.
+    """
     model_wave = np.asarray(model_wave, dtype=float)
     models = np.asarray(models, dtype=float)
     target_wave = np.asarray(target_wave, dtype=float)
@@ -192,6 +201,9 @@ def _normalize_lsf_parameters(parameters):
         raise ValueError("LSF parameters must be one- or two-dimensional")
 
     def valid_vector(vector):
+        """True if a column looks like a valid Gauss-Hermite LSF parameter
+        vector (orders and lengths consistent).
+        """
         try:
             horder = int(vector[2])
             if horder < 0 or horder > 20 or vector[2] != horder:
@@ -333,6 +345,7 @@ def convolve_gauss_hermite_models(
 
 
 def _load_wave_grid(filename):
+    """Wavelength image of an apWave file as [fiber, pixel]."""
     with fits.open(filename) as hdus:
         if len(hdus) <= 2 or hdus[2].data is None:
             raise ValueError(f"Wave file has no wavelength extension: {filename}")
@@ -345,6 +358,7 @@ def _load_wave_grid(filename):
 
 
 def _load_lsf_array(filename):
+    """LSF ARRAY extension of an apLSF file."""
     with fits.open(filename) as hdus:
         if len(hdus) > 1 and hdus[1].data is not None:
             return np.asarray(hdus[1].data, float)
@@ -380,6 +394,9 @@ def _load_lsf(filename):
 
 def _write_telluric(filename, wavelength, convolved, metadata, *, apred,
                     waveid, lsfid, lsf_method):
+    """Write an apTelluric file: wavelength image, then the convolved model
+    grid of each species with its parameter values.
+    """
     nfiber = convolved.shape[3]
     wavelength = np.asarray(wavelength, dtype=float)
     if wavelength.ndim == 1:

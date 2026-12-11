@@ -31,6 +31,7 @@ def fpi_exposures(rows):
 
 
 def _discover_exposures(*, observatory, mjd, verbose=False):
+    """FPI exposures of an MJD from the exposure log."""
     from ...utils import info
     return fpi_exposures(info.expinfo(
         observatory=observatory, mjd5=int(mjd), verbose=verbose,
@@ -38,6 +39,7 @@ def _discover_exposures(*, observatory, mjd, verbose=False):
 
 
 def _select_library_psf(number, *, mjd, telescope, unlock=False):
+    """Library PSF matching an exposure (via getpsfcal); raise if none."""
     from .getpsfcal import getpsfcal
     selected = getpsfcal(
         number, mjd=mjd, telescope=telescope, psflibrary=True,
@@ -49,6 +51,7 @@ def _select_library_psf(number, *, mjd, telescope, unlock=False):
 
 def _process_exposures(exposures, *, load, darkid, flatid, psfid,
                        modelpsf, clobber, unlock, verbose):
+    """Reduce the FPI exposures to ap1D with the given calibrations."""
     from ..process import process
     return process(exposures, load=load, darkid=darkid,
                    flatid=flatid, psfid=psfid, modelpsf=modelpsf, fluxid=None,
@@ -59,6 +62,7 @@ def _process_exposures(exposures, *, load, darkid, flatid, psfid,
 def _run_fpi_solution(mjd, *, observatory, apred, number, clobber, verbose):
     # dailyfpiwave() has no "dependencies" keyword; it builds the dailywave
     # solution itself only if that file is missing (makecal builds it first).
+    """Run the daily FPI wavelength solution (fpi.dailyfpiwave) for an MJD."""
     from .. import fpi
     return fpi.dailyfpiwave(int(mjd), observatory=observatory,
                             apred=apred, num=str(int(number)), clobber=clobber,

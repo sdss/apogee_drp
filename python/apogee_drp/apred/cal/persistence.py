@@ -4,37 +4,14 @@ from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
-from scipy.ndimage import median_filter
 
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
+from ...utils import idl
 from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
 __all__ = ["build_persist", "make_persistence_mask"]
-
-
-def _idl_zap(image, width):
-    """IDL ``zap(image, width)`` without ``sig``: running median.
-
-    For pixel (y, x) the window is rows y-wy/2..y+wy/2 and columns
-    x-wx/2..x+wx/2 (integer division, so width 10 gives an 11-pixel window),
-    truncated at the image edges, and IDL MEDIAN without /EVEN (the upper
-    middle value for an even count).
-    """
-    data = np.asarray(image, dtype=float)
-    ny, nx = data.shape
-    hy, hx = int(width[1]) // 2, int(width[0]) // 2
-    result = median_filter(data, size=(2 * hy + 1, 2 * hx + 1), mode="nearest")
-    edge = np.zeros(data.shape, bool)
-    edge[:hy] = edge[ny - hy:] = True
-    edge[:, :hx] = edge[:, nx - hx:] = True
-    for y, x in zip(*np.nonzero(edge)):
-        region = np.sort(data[max(y - hy, 0):min(y + hy, ny - 1) + 1,
-                              max(x - hx, 0):min(x + hx, nx - 1) + 1], axis=None)
-        region = region[np.isfinite(region)]
-        result[y, x] = region[region.size // 2] if region.size else np.nan
-    return result
 
 
 def make_persistence_mask(dark_flux, flat_flux, dark_mask=None, flat_mask=None,
@@ -64,7 +41,7 @@ def make_persistence_mask(dark_flux, flat_flux, dark_mask=None, flat_mask=None,
     np.divide(dark, flat, out=ratio, where=~bad)
     # ZAP(r,[10,10]) in the IDL code: an 11x11 running median with
     # truncated edges (not a 10x10 window with replicated edges).
-    rate = _idl_zap(ratio, smooth_size)
+    rate = idl.zap(ratio, smooth_size)
     severity = np.zeros(dark.shape, dtype=np.int16)
     severity[rate > threshold / 4] = 4
     severity[rate > threshold / 2] = 2
@@ -74,6 +51,7 @@ def make_persistence_mask(dark_flux, flat_flux, dark_mask=None, flat_mask=None,
 
 def _process(load, frames, *, cmjd, darkid, flatid, clobber, unlock,
              verbose):
+    """Run ap3dproc on the persistence frames with the given dark and flat."""
     from ..process import process
 
     return process(frames, load=load, cmjd=cmjd, darkid=darkid,

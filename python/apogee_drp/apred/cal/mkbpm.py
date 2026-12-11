@@ -1,3 +1,7 @@
+"""Bad-pixel mask (apBPM) builder: combine the dark and flat masks and the
+known bad rows into one mask (IDL MKBPM).
+"""
+
 import os
 
 import numpy as np
@@ -10,6 +14,7 @@ from datetime import datetime
 
 from apogee_drp.utils import apload, lock, utils
 from apogee_drp.utils.bitmask import PixelBitMask
+from apogee_drp.apred.cal.bpm import _chip_badrows
 
 def make_bpm(darkmask,flatmask=None,badrows=None,pixmask=None):
     """
@@ -79,28 +84,6 @@ def make_bpm(darkmask,flatmask=None,badrows=None,pixmask=None):
         mask[:, badrows] |= pixmask.getval("BADPIX")
 
     return mask
-
-
-def _chip_badrows(badrow, ichip):
-    """Return bad-row indices associated with one detector chip."""
-    if badrow is None:
-        return None
-
-    rows = []
-
-    for entry in badrow:
-        # Support structured arrays, Astropy rows, and simple objects.
-        try:
-            entry_chip = entry["chip"]
-            entry_row = entry["row"]
-        except (IndexError, KeyError, TypeError):
-            entry_chip = entry.chip
-            entry_row = entry.row
-
-        if entry_chip == ichip:
-            rows.append(int(entry_row))
-
-    return np.asarray(rows, dtype=int)
 
 
 def mkbpm(bpmid,apred="daily",telescope="apo25m",darkid=None,flatid=None,

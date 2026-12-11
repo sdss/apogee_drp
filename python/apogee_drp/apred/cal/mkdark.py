@@ -1,9 +1,6 @@
 """Build APOGEE superdark calibration products."""
 
-import getpass
 import os
-import platform
-import socket
 import tempfile
 import time
 import warnings
@@ -14,6 +11,7 @@ from astropy.io import fits
 from scipy.ndimage import binary_dilation, median_filter
 
 from ...utils import apload, apzip, lock, utils
+from ...utils import provenance
 from .. import ap3d
 from .darkhtml import darkhtml
 from .darkplot import darkplot
@@ -172,19 +170,9 @@ def _load_ramps(load, images, chip, directory, max_read=None, verbose=False):
 
 def _add_provenance(header, darkid, load):
     """Add software and execution provenance to a FITS header."""
-    gitvers = utils.software_version()
-    softvers = utils.reduction_version()
-    header["DARKID"] = (int(darkid), "dark calibration ID")
-    header["V_APRED"] = (gitvers, "apogee software version")
-    header["APRED"] = (softvers, "apogee reduction version")
-    lead = "APMKDARK: "
-    header.add_history(lead + time.asctime())
-    header.add_history(lead + getpass.getuser() + " on " + socket.gethostname())
-    header.add_history(
-        lead + f"Python {platform.python_version()} {platform.system()} "
-        f"{platform.release()} {platform.machine()}"
-    )
-    header.add_history(lead + "APOGEE Reduction Pipeline Version: " + load.apred)
+    provenance.add_provenance(
+        header, "APMKDARK", {"DARKID": (int(darkid), "dark calibration ID")},
+        version=load.apred, style="asctime")
 
 
 def mkdark(ims, apred="daily", telescope="apo25m", psfid=None, step=None,

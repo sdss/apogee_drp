@@ -1,3 +1,7 @@
+"""Model PSF calibration builder, a wrapper around the mkmodelpsf program (IDL
+MKMODELPSF).
+"""
+
 import os
 import subprocess
 

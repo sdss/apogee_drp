@@ -110,6 +110,9 @@ def _field_profile(fields, offsets, hermite_orders, derivatives=False):
         return value
 
     def width_derivative(width, maxorder):
+        """Derivative of the pixel-integrated Hermite profiles with respect to
+        the width.
+        """
         lo = (offsets - 0.5) / width[:, None]
         hi = (offsets + 0.5) / width[:, None]
         left = lo * np.exp(-lo * lo / 2) / np.sqrt(2 * np.pi)
@@ -313,6 +316,9 @@ class ChipLSF:
 
     @property
     def hermite_orders(self):
+        """Hermite orders included in the model (order 2 is omitted in the
+        reduced parametrization).
+        """
         return (
             list(range(1, self.horder + 1))
             if self.coefficients.shape[0] == self.horder + 3
@@ -432,6 +438,9 @@ def fit_chip(
     cache = {}
 
     def evaluate(flat):
+        """Residuals and Jacobian for one coefficient vector (cached), with
+        soft width constraints.
+        """
         if "x" in cache and np.array_equal(cache["x"], flat):
             return cache["residual"], cache["jacobian"]
         model.coefficients = flat.reshape(coefs.shape)
@@ -467,6 +476,9 @@ def fit_chip(
     lower[-1, 0], upper[-1, 0] = 0.3, 20.0
     lower[-2], upper[-2] = -0.5, 0.5
     def expand(x):
+        """Expand the free-parameter vector to the full coefficient vector
+        (fixed ones zero).
+        """
         full = np.zeros(coefs.size)
         full[free] = x
         return full
@@ -568,6 +580,9 @@ class ApStarLSF:
     domains: object = None
 
     def __post_init__(self):
+        """Use the single chip as the global model and collect the chip domains
+        when not given.
+        """
         if self.global_model is None and len(self.chips) == 1:
             self.global_model = self.chips[0]
         if self.domains is None:
@@ -756,6 +771,9 @@ def _valid_extension(model, p, step=2.0):
 
     def ok(c):
         # Use the packed evaluator that downstream readers (ASPCAP) apply.
+        """True if the packed LSF evaluates to a finite, positive profile at
+        ``c`` with the evaluator downstream readers (ASPCAP) use.
+        """
         try:
             par = evaluate_apogee_gh(offsets - (c % 1), np.array([c]), packed)
         except (ValueError, FloatingPointError):

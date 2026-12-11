@@ -4,12 +4,9 @@ import os
 
 import numpy as np
 from astropy.io import fits
-import socket
-import getpass
-import platform
-from datetime import datetime
 
 from ...utils import apload, utils
+from ...utils import provenance
 from ...utils.bitmask import PixelBitMask
 from .utils import product_build_lock
 
@@ -111,27 +108,10 @@ def _chip_badrows(badrow, ichip):
 
 def _add_provenance(header, darkfile, flatfile):
     """Record input products, software versions, and execution details."""
-    header["DARKFILE"] = (os.path.basename(darkfile), "dark file")
-    header["FLATFILE"] = (
-        os.path.basename(flatfile) if flatfile else "NONE", "flat file"
-    )
-    gitvers = utils.software_version()
-    softvers = utils.reduction_version()
-    header["V_APRED"] = (gitvers, "apogee software version")
-    header["APRED"] = (softvers, "apogee reduction version")
-    module = __name__.split(".")[-1]
-    header.add_history(
-        f"{module}: "
-        + datetime.now().astimezone().strftime("%a %b %d %H:%M:%S %Y")
-    )
-    header.add_history(f"{module}: {getpass.getuser()} on {socket.gethostname()}")
-    header.add_history(
-        f"{module}: Python {platform.python_version()} "
-        f"{platform.system().lower()} {platform.machine()}"
-    )
-    header.add_history(
-        f"{module}: APOGEE Reduction Pipeline Version: {softvers}"
-    )
+    provenance.add_provenance(header, __name__.split(".")[-1], {
+        "DARKFILE": (os.path.basename(darkfile), "dark file"),
+        "FLATFILE": (os.path.basename(flatfile) if flatfile else "NONE", "flat file"),
+    })
 
 
 def build_bpm(bpmid, apred="daily", telescope="apo25m", darkid=None,

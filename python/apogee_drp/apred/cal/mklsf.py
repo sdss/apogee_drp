@@ -1,3 +1,7 @@
+"""LSF calibration (apLSF) builder: makes the calibrations it needs, reduces
+the frames and fits the LSF (IDL MKLSF).
+"""
+
 import os
 import subprocess
 from astropy.io import fits

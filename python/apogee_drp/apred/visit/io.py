@@ -19,6 +19,8 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
+from ...utils import records
+
 from .models import ChipFrame, VisitFrame
 
 BADERR = np.float32(1.0e10)
@@ -65,45 +67,10 @@ _OUTPUT_HISTORY = (
 )
 
 
-def _get(container: Any, name: str) -> Any:
-    if isinstance(container, Mapping):
-        if name in container:
-            return container[name]
-        lower = name.lower()
-        for key in container:
-            if str(key).lower() == lower:
-                return container[key]
-    # astropy Table / FITS_rec / structured array columns
-    names = getattr(container, "colnames", None)
-    if names is None:
-        names = getattr(getattr(container, "dtype", None), "names", None)
-    if names:
-        lower = name.lower()
-        for key in names:
-            if str(key).lower() == lower:
-                return container[key]
-    if hasattr(container, name):
-        return getattr(container, name)
-    lower = name.lower()
-    for candidate in dir(container):
-        if candidate.lower() == lower:
-            return getattr(container, candidate)
-    raise KeyError(name)
-
-
-def _chip(frame: Any, index: int) -> Any:
-    for key in (f"chip{'abc'[index]}", f"CHIP{'ABC'[index]}"):
-        try:
-            return _get(frame, key)
-        except KeyError:
-            pass
-    try:
-        return frame[index]
-    except (IndexError, KeyError, TypeError):
-        raise KeyError(f"chip {'abc'[index]}") from None
-
-
 def _as_header(value: Any) -> fits.Header:
+    """Return a copy of a FITS header, or build one from a mapping
+    (COMMENT/HISTORY lists become cards).
+    """
     if isinstance(value, fits.Header):
         return value.copy()
     if isinstance(value, Mapping):
@@ -119,6 +86,9 @@ def _as_header(value: Any) -> fits.Header:
 
 
 def _clean_error(error: Any) -> np.ndarray:
+    """Errors as float32 with non-finite, non-positive and BADERR values set to
+    BADERR.
+    """
     out = np.asarray(error, dtype=np.float32).copy()
     bad = ~np.isfinite(out) | (out <= 0) | (out == BADERR)
     out[bad] = BADERR
@@ -132,6 +102,11 @@ def _image_hdu(
     extname: str,
     bunit: str,
 ) -> fits.ImageHDU:
+    """apCframe image HDU with the IDL header cards and history lines.
+
+    Coefficient arrays are transposed to the IDL [coefficient, fiber]
+    layout.
+    """
     array = np.asarray(data, dtype=dtype)
     if extname in ("WAVE COEFFICIENTS", "LSF COEFFICIENTS") and array.ndim == 2:
         # In memory [fiber, coefficient]; the IDL file layout is
@@ -168,6 +143,9 @@ def _image_hdu(
 
 
 def _table_hdu(value: Any, name: str) -> fits.BinTableHDU:
+    """Binary-table HDU named ``name`` from a table, structured array, mapping
+    or HDU.
+    """
     if isinstance(value, fits.BinTableHDU):
         hdu = value.copy()
         hdu.name = name
@@ -238,6 +216,9 @@ def idl_table(table: Table, nfiber: int = 300) -> Table:
 
 
 def _plugmap_metadata(plugmap: Any) -> dict[str, Any]:
+    """The plugmap's scalar entries (no fiber/guide tables), with missing
+    keywords filled as IDL does.
+    """
     if not isinstance(plugmap, Mapping):
         values = vars(plugmap)
     else:
@@ -273,18 +254,18 @@ def write_cframes(
 
     if len(outfiles) != 3:
         raise ValueError("outfiles must contain exactly three chip filenames")
-    tellstar = _get(frame, "tellstar")
-    shift = _get(frame, "shift")
-    fiberdata = _get(plugmap, "fiberdata")
+    tellstar = records.get_field(frame, "tellstar")
+    shift = records.get_field(frame, "shift")
+    fiberdata = records.get_field(plugmap, "fiberdata")
     plugmeta = _plugmap_metadata(plugmap)
     written: list[str] = []
 
     for index, filename in enumerate(outfiles):
-        chip = _chip(frame, index)
+        chip = records.chip(frame, index)
         for field, *_ in IMAGE_EXTENSIONS:
-            _get(chip, field)
+            records.get_field(chip, field)
 
-        header = _as_header(_get(chip, "header"))
+        header = _as_header(records.get_field(chip, "header"))
         lead = "AP1DVISIT: "
         header.add_history(
             lead + datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -300,7 +281,7 @@ def write_cframes(
 
         hdus: list[fits.hdu.base.ExtensionHDU] = [fits.PrimaryHDU(header=header)]
         for field, dtype, extname, bunit in IMAGE_EXTENSIONS:
-            data = _get(chip, field)
+            data = records.get_field(chip, field)
             if field == "err":
                 data = _clean_error(data)
             hdus.append(

@@ -175,6 +175,7 @@ class CalibrationNode:
     name: str
 
     def __str__(self) -> str:
+        """``caltype:name``, as used in logs and the dependency tree."""
         return f"{self.caltype}:{self.name}"
 
 
@@ -190,6 +191,7 @@ class CalibrationGraph:
 
     @property
     def nodes(self) -> set[CalibrationNode]:
+        """Every node of the graph, as dependent or dependency."""
         result = set(self.dependencies)
         for values in self.dependencies.values():
             result.update(values)
@@ -197,6 +199,7 @@ class CalibrationGraph:
 
     @property
     def missing(self) -> set[CalibrationNode]:
+        """Nodes whose products do not exist yet."""
         return self.nodes - self.existing
 
     def required_by_type(self, missing_only: bool = True) -> dict[str, list[str]]:
@@ -250,6 +253,9 @@ class CalibrationGraph:
         lines: list[str] = []
 
         def visit(node: CalibrationNode, prefix: str, path: set[CalibrationNode]) -> None:
+            """Append ``node`` and, recursively, its dependencies to the tree
+            lines.
+            """
             state = " [exists]" if node in self.existing else " [missing]"
             lines.append(prefix + str(node) + (state if show_existing else ""))
             if node in path:
@@ -289,6 +295,13 @@ class CalibrationDependencyResolver:
         exists: Callable[[CalibrationNode], bool] | None = None,
         options: Mapping[str, object] | None = None,
     ) -> None:
+        """Set up a resolver for a calibration list.
+
+        ``caldict`` holds the calibration tables by type (as read from the
+        calibration list file), ``load`` is an ApLoad, ``exists`` optionally
+        overrides the product-existence test, and ``options`` holds makecal
+        options that change dependencies (PSF choice, ``nofit`` ...).
+        """
         self.caldict = caldict
         self.load = load
         self.exists = exists
@@ -296,6 +309,9 @@ class CalibrationDependencyResolver:
 
     @staticmethod
     def node(caltype: str, name) -> CalibrationNode | None:
+        """Node for (caltype, name), or None for an empty or zero name; ``det``
+        is normalized to ``detector``.
+        """
         if name is None:
             return None
         text = _canonical_name(name)
@@ -308,6 +324,9 @@ class CalibrationDependencyResolver:
 
     @staticmethod
     def _same_name(left, right) -> bool:
+        """True if two calibration names match, numerically when both are
+        integers.
+        """
         left, right = str(left).strip(), str(right).strip()
         try:
             return int(left) == int(right)
@@ -315,6 +334,9 @@ class CalibrationDependencyResolver:
             return left == right
 
     def _row(self, caltype: str, name, required: bool = True):
+        """The last calibration-list row of ``caltype`` named ``name`` (None or
+        KeyError if absent).
+        """
         table = self.caldict.get(caltype)
         if table is not None and "name" in table.dtype.names:
             matches = [row for row in table if self._same_name(row["name"], name)]
@@ -325,6 +347,9 @@ class CalibrationDependencyResolver:
         return None
 
     def _valid(self, caltype: str, mjd: int) -> CalibrationNode | None:
+        """Node of the ``caltype`` calibration valid at ``mjd`` (the last row
+        whose mjd1..mjd2 covers it).
+        """
         table = self.caldict.get(caltype)
         if table is None:
             return None
@@ -334,9 +359,13 @@ class CalibrationDependencyResolver:
         return self.node(caltype, matches[-1]["name"])
 
     def _mjd(self, exposure) -> int:
+        """Calibration MJD of an exposure number."""
         return int(self.load.cmjd(int(exposure)))
 
     def _row_mjd(self, caltype: str, name, frame_field: str | None = None) -> int:
+        """MJD of a calibration: of its name, or of the first frame listed in
+        ``frame_field``.
+        """
         if frame_field is None:
             return self._mjd(name)
         row = self._row(caltype, name)
@@ -347,6 +376,7 @@ class CalibrationDependencyResolver:
 
     @staticmethod
     def _clean(nodes: Iterable[CalibrationNode | None]) -> set[CalibrationNode]:
+        """The non-None nodes as a set."""
         return {node for node in nodes if node is not None}
 
     def direct_dependencies(self, node: CalibrationNode) -> set[CalibrationNode]:
@@ -538,6 +568,9 @@ class CalibrationDependencyResolver:
         visiting: set[CalibrationNode] = set()
 
         def visit(node: CalibrationNode) -> None:
+            """Depth-first resolution of one node; existing products are leaves
+            and cycles raise.
+            """
             if node in visiting:
                 raise ValueError(f"Calibration dependency cycle reaches {node}")
             if node in graph.dependencies:

@@ -10,12 +10,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import copy
-import functools
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.ndimage import median_filter, uniform_filter1d
+from ...utils import idl
 
 from .io import BADERR
 from .dither import DitherPair, dither_pairs
@@ -24,6 +23,9 @@ from .models import ChipFrame, VisitFrame
 
 @dataclass
 class CombinedSpectrum:
+    """Flux, error and mask of one combined fiber, and the summed
+    normalization.
+    """
     flux: np.ndarray
     error: np.ndarray
     mask: np.ndarray
@@ -42,31 +44,8 @@ SPECTRAL_FIELDS = (
 )
 
 
-def _idl_convol(
-    values: np.ndarray, kernel: np.ndarray, *, ignore_nan: bool = True
-) -> np.ndarray:
-    """IDL ``CONVOL(...,/CENTER,/EDGE_TRUNCATE,/NAN)`` for one dimension."""
-
-    values = np.asarray(values, dtype=np.float64)
-    kernel = np.asarray(kernel, dtype=np.float64)
-    half = len(kernel) // 2
-    output = np.zeros(values.size, dtype=np.float64)
-    for index in range(values.size):
-        lo = max(0, index - half)
-        hi = min(values.size, index + half + 1)
-        klo = half - (index - lo)
-        khi = klo + (hi - lo)
-        sample = values[lo:hi]
-        weights = kernel[klo:khi]
-        if ignore_nan:
-            good = np.isfinite(sample)
-            output[index] = np.sum(sample[good] * weights[good])
-        else:
-            output[index] = np.sum(sample * weights)
-    return output
-
-
 def _safe_sinc(x: np.ndarray, frequency: float) -> np.ndarray:
+    """Gaussian-damped sinc kernel used by IDL SINC_INTERLACED."""
     argument = frequency * np.pi * x
     # np.sinc(z) is sin(pi*z)/(pi*z).
     return np.exp(-((x / 3.25) ** 2)) * np.sinc(frequency * x)
@@ -127,7 +106,7 @@ def sinc_interlaced(
     sinc2x1 = _safe_sinc(x1, 2.0)
     cot_factor = np.pi / np.tan((1.0 - shift) * np.pi)
     afunc = sinc2x1 - cot_factor * x1 * sincx1**2
-    apart = _idl_convol(left, afunc)
+    apart = idl.convol(left, afunc)
 
     x2 = np.arange(ksize, dtype=np.float64) - (ksize // 2)
     x2 -= outshift - shift
@@ -135,13 +114,13 @@ def sinc_interlaced(
     sincx2 = _safe_sinc(x2, 1.0)
     sinc2x2 = _safe_sinc(x2, 2.0)
     bfunc = sinc2x2 - cot_factor * x2 * sincx2**2
-    bpart = _idl_convol(right, bfunc)
+    bpart = idl.convol(right, bfunc)
     output = apart + bpart
 
     variance = None
     if have_errors:
-        variance = _idl_convol(leftvar, afunc**2)
-        variance += _idl_convol(rightvar, bfunc**2)
+        variance = idl.convol(leftvar, afunc**2)
+        variance += idl.convol(rightvar, bfunc**2)
     return output, variance
 
 
@@ -365,56 +344,6 @@ def pix2wave(pixels: Any, coefficients: Any) -> np.ndarray:
     return sine + polynomial
 
 
-def _idl_medfilt_edge2(values: np.ndarray, width: int) -> np.ndarray:
-    """IDL ``MEDFILT1D(values, width, EDGE_COPY=2)``.
-
-    Interior pixels are a plain running median.  Within half a window of
-    either end IDL fills the window by reusing the first (last) pixels, so a
-    run of bad values at the chip edge cannot take over the median, as it
-    does when the edge value is replicated.
-    """
-    n = values.size
-    result = median_filter(values, size=width, mode="nearest")
-    half = width // 2
-    if width < 3 or n < width:
-        return result
-    left, right = _medfilt_edge_index(n, width)
-    result[:half] = np.median(values[left], axis=1)
-    result[n - (width - half):] = np.median(values[right], axis=1)
-    return result
-
-
-@functools.lru_cache(maxsize=8)
-def _medfilt_edge_index(n: int, width: int) -> tuple[np.ndarray, np.ndarray]:
-    """Index windows of IDL MEDFILT1D EDGE_COPY=2 for the edge pixels."""
-    half = width // 2
-    tail = width - half
-    # Left edge, i < half: values[0:ngood+1] + values[0:nleft], ngood = i+half+1
-    left = np.asarray([
-        np.concatenate((np.arange(i + half + 2), np.arange(width - (i + half + 1))))
-        for i in range(half)])
-    # Right edge, i >= n-tail: values[i-half:n] + values[n-nleft:n]
-    right = []
-    for i in range(n - tail, n):
-        start = i - half
-        nleft = width - (n - start)
-        right.append(np.concatenate((np.arange(start, n), np.arange(n - nleft, n))))
-    return left, np.asarray(right)
-
-
-def _idl_smooth(values: np.ndarray, width: int) -> np.ndarray:
-    """IDL ``SMOOTH(values, width)``: boxcar of odd width (even widths are
-    increased by one); the edge points within half a box are left unchanged."""
-    width = width + 1 if width % 2 == 0 else width
-    n = values.size
-    if width < 3 or n < width:
-        return values.copy()
-    half = width // 2
-    result = values.copy()
-    result[half:n - half] = uniform_filter1d(values, size=width)[half:n - half]
-    return result
-
-
 def estimate_continuum(
     flux: Any,
     mask: Any | None = None,
@@ -446,14 +375,17 @@ def estimate_continuum(
     # IDL requires odd MEDFILT width.  Reduce it for short synthetic spectra.
     width = min(int(median_width), work.size if work.size % 2 else work.size - 1)
     width = max(width, 1)
-    continuum = _idl_medfilt_edge2(work, width)
-    continuum = _idl_smooth(continuum, int(smooth_width))
+    continuum = idl.medfilt1d(work, width, edge_copy=2)
+    continuum = idl.smooth(continuum, int(smooth_width))
     if positive and np.any(continuum < 0):
         continuum = np.ones_like(continuum)
     return np.asarray(continuum, dtype=dtype)
 
 
 def _shift_chipfit(frame: VisitFrame) -> np.ndarray:
+    """Per-chip shift fit coefficients (CHIPFIT) stored on a frame, zeros if
+    absent.
+    """
     shift = frame.shift
     if isinstance(shift, dict):
         value = shift.get("chipfit", shift.get("CHIPFIT", np.zeros(4)))
@@ -469,6 +401,9 @@ def _shift_chipfit(frame: VisitFrame) -> np.ndarray:
 
 
 def _empty_like_pair(frame: VisitFrame, npix: int) -> VisitFrame:
+    """Copy of a frame with every spectral array replaced by zeros of length
+    ``npix``.
+    """
     output = copy.deepcopy(frame)
     for target in output:
         for name in SPECTRAL_FIELDS:
@@ -507,6 +442,11 @@ def _interlace_mask(
     npad: int,
     thresholds: np.ndarray,
 ) -> np.ndarray:
+    """Interlace two dithered masks bit by bit.
+
+    Each bit is shifted onto the combined grid like a flux; output pixels
+    where the shifted fraction exceeds that bit's threshold get the bit.
+    """
     npix = mask1.size
     output = np.zeros(2 * npix, dtype=np.uint16)
     unsigned1 = np.asarray(mask1, dtype=np.int16).view(np.uint16)
@@ -572,11 +512,14 @@ def interlace_frame_pair(
     fit1 = _shift_chipfit(frame1)
     fit2 = _shift_chipfit(frame2)
 
+    # Each fiber and chip of the pair is interlaced separately.
     for ifiber in range(nfiber):
         for ichip in range(3):
             chip1 = frame1.chip(ichip)
             chip2 = frame2.chip(ichip)
             outchip = output.chip(ichip)
+            # Shift of frame 1 from the reference and of frame 2 from frame 1,
+            # from the per-chip shift fits (linear in fiber).
             absolute_shift = (
                 fit0[0] * ifiber + fit0[ichip + 1]
                 - fit1[0] * ifiber
@@ -618,6 +561,7 @@ def interlace_frame_pair(
                 e1 /= scale1
                 f2 /= scale2
                 e2 /= scale2
+            # Sinc-interlace the two spectra onto the half-pixel grid.
             combined_flux, combined_error = interlace_pair(
                 f1,
                 f2,
@@ -639,6 +583,8 @@ def interlace_frame_pair(
                 npad=npad,
                 thresholds=thresholds,
             )
+            # Pixels flagged bad after interlacing get 10x larger errors, as
+            # IDL.
             bad = (outchip.mask[ifiber].astype(np.int64) & bad_mask) != 0
             outchip.err[ifiber, bad] *= 10
             # VERY_NEGATIVE (bit 15, the int16 sign bit).  Set it by value:
@@ -648,6 +594,8 @@ def interlace_frame_pair(
             if np.any(negative):
                 outchip.mask[ifiber, negative] |= np.int16(-32768)
 
+            # Wavelengths of the interlaced pixels (average of both frames when
+            # requested) and a refit of the polynomial wavelength coefficients.
             wcoef1, wcoef2 = chip1.wcoef[ifiber], chip2.wcoef[ifiber]
             y = np.arange(npix, dtype=np.float64)
             wave1 = np.empty(2 * npix, dtype=np.float64)
@@ -671,12 +619,15 @@ def interlace_frame_pair(
                     (newy + wcoef1[0]) / 3000.0, wave, 3
                 )
             outchip.wcoef[ifiber] = combined_wcoef
+            # Sky and telluric arrays are carried onto the interlaced grid as
+            # well.
             for field in ("sky", "skyerr", "telluric", "telluricerr"):
                 getattr(outchip, field)[ifiber] = _interlace_extra(
                     getattr(chip1, field)[ifiber], getattr(chip2, field)[ifiber],
                     float(absolute_shift),
                 )
 
+    # Coefficients refer to the half-pixel grid from here on.
     for ichip in range(3):
         chip = output.chip(ichip)
         chip.wcoef = convert_wcoef_to_half_pixel(chip.wcoef)
@@ -822,6 +773,7 @@ def _combined_header(output, combframes, allframes, pairs, shifts, *,
     from astropy.time import Time
 
     def headers(frame):
+        """The three chip headers of a frame, converted to FITS headers."""
         out = []
         for chip in frame:
             if chip.header is None:
@@ -832,14 +784,17 @@ def _combined_header(output, combframes, allframes, pairs, shifts, *,
         return out
 
     def first_header(frame):
+        """Header of chip a, or an empty header."""
         header = frame.chipa.header
         return header if header is not None else _fits.Header()
 
     def add(key, value, comment=None):
+        """Set a card on all chip headers of the output."""
         for header in headers(output):
             header[key] = value if comment is None else (value, comment)
 
     def history(text):
+        """Add a HISTORY line to all chip headers of the output."""
         for header in headers(output):
             header.add_history(text)
 

@@ -250,34 +250,45 @@ def mkcal():
 
 def mkdet():
    #ret = subprocess.call(["idl","-e","mkdet,"])
+   """Placeholder for the IDL MKDET wrapper (not implemented)."""
    pass
 
 def mkbpm():
+   """Placeholder for the IDL MKBPM wrapper (not implemented)."""
    pass
 
 def mkdark():
+   """Placeholder for the IDL MKDARK wrapper (not implemented)."""
    pass
 
 def mkflat():
+   """Placeholder for the IDL MKFLAT wrapper (not implemented)."""
    pass
 
 def mkwave():
+   """Placeholder for the IDL MKWAVE wrapper (not implemented)."""
    pass
 
 def mkmultiwave():
+   """Placeholder for the IDL MKMULTIWAVE wrapper (not implemented)."""
    pass
 
 def mklittrow():
+   """Placeholder for the IDL MKLITTROW wrapper (not implemented)."""
    pass
 
 def mklinearity():
+   """Placeholder for the IDL MKLINEARITY wrapper (not implemented)."""
    pass
 
 def mklsf():
+   """Placeholder for the IDL MKLSF wrapper (not implemented)."""
    pass
 
 def mkpersist():
+   """Placeholder for the IDL MKPERSIST wrapper (not implemented)."""
    pass
 
 def mkflux():
+   """Placeholder for the IDL MKFLUX wrapper (not implemented)."""
    pass

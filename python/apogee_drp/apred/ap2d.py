@@ -1,4 +1,12 @@
 #!/usr/bin/env python
+"""APOGEE 2D-to-1D extraction (port of IDL AP2D/AP2DPROC).
+
+Extracts the fiber spectra of ap2D images with the empirical or model PSF,
+applies the flux (fiber throughput) calibration and the wavelength solution,
+and writes the ap1D files. Extracted PSFs are cached between frames of the
+same calibration.
+"""
+
 
 import os
 import sys

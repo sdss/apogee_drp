@@ -21,6 +21,7 @@ from .. import ap3d
 from ..psf import loadepsf, makeprofilegrid, saveepsf
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
+from ...utils import idl
 from .utils import average_calibration_frames, product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -44,6 +45,9 @@ class TraceSolution:
 
 
 def _quadratic_peak(profile, index):
+    """Sub-pixel peak position from a parabola through the maximum and its two
+    neighbours (``index`` itself at an edge or for a flat top).
+    """
     if index <= 0 or index >= len(profile) - 1:
         return float(index)
     values = np.asarray(profile[index - 1:index + 2], float)
@@ -74,6 +78,9 @@ def _match_peaks(peaks, reference, tolerance=2.0):
 
 
 def _centroid(profile, center, half_width=2):
+    """Flux-weighted centroid of the positive pixels within ``half_width`` of
+    ``center`` (NaN if none).
+    """
     lo = max(int(round(center)) - half_width, 0)
     hi = min(int(round(center)) + half_width + 1, profile.size)
     values = np.asarray(profile[lo:hi], float)
@@ -191,137 +198,12 @@ def build_empirical_psf(frame, solution, *, half_width=7,
 
 
 
-def _idl_upper_median(values):
-    """IDL MEDIAN of an array (no /EVEN): NaNs skipped, upper middle value."""
-    data = np.sort(np.asarray(values, dtype=float), axis=None)
-    data = data[np.isfinite(data)]
-    return data[data.size // 2] if data.size else np.nan
-
-
 def _idl_scat_level(flux):
     """Level subtracted by IDL ``scat_remove, a, scat=1`` (no mask)."""
     flux = np.asarray(flux, dtype=float)
-    bottom = _idl_upper_median(flux[5:11, 100:1948])
-    top = _idl_upper_median(flux[2038:2043, 100:1948])
+    bottom = idl.median(flux[5:11, 100:1948], dtype=np.float64)
+    top = idl.median(flux[2038:2043, 100:1948], dtype=np.float64)
     return 0.5 * (bottom + top)
-
-
-def _idl_round(value):
-    """IDL ROUND: halves away from zero."""
-    return int(np.sign(value) * np.floor(abs(value) + 0.5))
-
-
-def _idl_mmm(sky_vector, highbad=None, minsky=20, maxiter=50):
-    """Port of Goddard ``MMM`` (DAOPHOT sky mode) for float32 input.
-
-    The arithmetic follows IDL's types (float32 scalars, double sums,
-    single-precision TOTAL for the median window), because MMM can be
-    numerically unstable in pathological boxes. Returns ``(skymod, sigma)``;
-    ``sigma`` is -1 when MMM fails.
-    """
-    f4 = np.float32
-    sky = np.sort(np.asarray(sky_vector, dtype=np.float32).ravel())
-    nsky = sky.size
-    if nsky < minsky:
-        return np.nan, -1.0
-    nlast = nsky - 1
-    skymid = f4(0.5) * sky[(nsky - 1) // 2] + f4(0.5) * sky[nsky // 2]
-    cut1 = min(skymid - sky[0], sky[nlast] - skymid)
-    if highbad is not None:
-        cut1 = min(cut1, f4(highbad) - skymid)
-    cut2 = skymid + cut1
-    cut1 = skymid - cut1
-    good = np.flatnonzero((sky <= cut2) & (sky >= cut1))
-    if good.size == 0:
-        return np.nan, -1.0
-    delta = (sky[good] - skymid).astype(np.float64)
-    total = delta.sum()
-    totalsq = (delta ** 2).sum()
-    maximm = int(good.max())
-    minimm = int(good.min()) - 1
-    skymed = f4(0.5) * sky[(minimm + maximm + 1) // 2] + f4(0.5) * sky[(minimm + maximm) // 2 + 1]
-    skymn = f4(total / (maximm - minimm))
-    sigma = np.sqrt(totalsq / (maximm - minimm) - np.float64(skymn) ** 2)
-    skymn = skymn + skymid
-    skymod = f4(3.0) * skymed - f4(2.0) * skymn if skymed < skymn else skymn
-    niter, clamp, old = 0, 1.0, f4(0.0)
-    while True:
-        niter += 1
-        if niter > maxiter or maximm - minimm < minsky:
-            return np.nan, -1.0
-        r = np.log10(f4(maximm - minimm))
-        r = max(f4(2.0), (f4(-0.1042) * r + f4(1.1695)) * r + f4(0.8895))
-        cut = r * sigma + 0.5 * abs(skymn - skymod)
-        if not isinstance(sigma, np.float64):
-            cut = f4(cut)
-        cut1, cut2 = skymod - cut, skymod + cut
-        redo = False
-        newmin = minimm
-        tst_min = sky[newmin + 1] >= cut1
-        done = (newmin == -1) and tst_min
-        if not done:
-            done = (sky[max(newmin, 0)] < cut1) and tst_min
-        if not done:
-            istep = 1 - 2 * int(tst_min)
-            while True:
-                newmin += istep
-                done = newmin == -1 or newmin == nlast
-                if not done:
-                    done = sky[newmin] <= cut1 and sky[newmin + 1] >= cut1
-                if done:
-                    break
-            if tst_min:
-                delta = sky[newmin + 1:minimm + 1] - skymid
-            else:
-                delta = sky[minimm + 1:newmin + 1] - skymid
-            delta = delta.astype(np.float64)
-            total -= istep * delta.sum()
-            totalsq -= istep * (delta ** 2).sum()
-            redo = True
-            minimm = newmin
-        newmax = maximm
-        tst_max = sky[maximm] <= cut2
-        done = (maximm == nlast) and tst_max
-        if not done:
-            done = tst_max and sky[min(maximm + 1, nlast)] > cut2
-        if not done:
-            istep = -1 + 2 * int(tst_max)
-            while True:
-                newmax += istep
-                done = newmax == nlast or newmax == -1
-                if not done:
-                    done = sky[newmax] <= cut2 and sky[newmax + 1] >= cut2
-                if done:
-                    break
-            if tst_max:
-                delta = sky[maximm + 1:newmax + 1] - skymid
-            else:
-                delta = sky[newmax + 1:maximm + 1] - skymid
-            delta = delta.astype(np.float64)
-            total += istep * delta.sum()
-            totalsq += istep * (delta ** 2).sum()
-            redo = True
-            maximm = newmax
-        count = maximm - minimm
-        if count < minsky:
-            return np.nan, -1.0
-        skymn = f4(total / count)
-        sigma = f4(np.sqrt(max(totalsq / count - np.float64(skymn) ** 2, 0.0)))
-        skymn = skymn + skymid
-        center = f4((minimm + 1 + maximm) / 2.0)
-        side = f4(_idl_round(f4(0.2) * f4(maximm - minimm)) / 2.0 + 0.25)
-        j = _idl_round(center - side)
-        k = _idl_round(center + side)
-        window = np.cumsum(sky[j:k + 1], dtype=np.float32)[-1]   # IDL TOTAL
-        skymed = f4(window / f4(k - j + 1))
-        dmod = (f4(3.0) * skymed - f4(2.0) * skymn - skymod if skymed < skymn
-                else skymn - skymod)
-        if dmod * old < 0:
-            clamp *= 0.5
-        skymod = f4(skymod + f4(clamp) * dmod)
-        old = dmod
-        if not redo:
-            return float(skymod), float(sigma)
 
 
 def _idl_scat_grid(flux, nbox=51):
@@ -339,7 +221,7 @@ def _idl_scat_grid(flux, nbox=51):
         i1, i2 = max(4, i - half), min(2044, i + half)
         for jj, j in enumerate(centers):
             j1, j2 = max(4, j - half), min(2044, j + half)
-            value, sigma = _idl_mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
+            value, sigma = idl.mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
             if sigma > 0:
                 grid[ii, jj] = value
     ramp = np.arange(nbox, dtype=float)
@@ -404,33 +286,6 @@ def _idl_mean_frames(frames, bits):
         total = flux if total is None else total + flux
     return total / np.float32(len(frames))
 
-def _idl_running_median_x(image, half):
-    """IDL ``zap(image, [2*half, 1])``: running median along x.
-
-    The window is columns x-half..x+half, truncated at the edges; NaNs are
-    skipped and an even count takes the upper middle value (IDL MEDIAN).
-    """
-    from numpy.lib.stride_tricks import as_strided
-    data = np.asarray(image, dtype=float)
-    ny, nx = data.shape
-    width = 2 * int(half) + 1
-    padded = np.full((ny, nx + 2 * int(half)), np.nan)
-    padded[:, half:half + nx] = data
-    result = np.empty_like(data)
-    step = max(1, 2_000_000 // (nx * width))
-    for y0 in range(0, ny, step):
-        block = np.ascontiguousarray(padded[y0:y0 + step])
-        windows = as_strided(block, shape=(block.shape[0], nx, width),
-                             strides=(block.strides[0], block.strides[1],
-                                      block.strides[1]), writeable=False)
-        ordered = np.sort(windows, axis=2)  # NaNs last
-        count = np.isfinite(ordered).sum(axis=2)
-        index = np.minimum(count // 2, width - 1)
-        value = np.take_along_axis(ordered, index[..., None], axis=2)[..., 0]
-        result[y0:y0 + step] = np.where(count > 0, value, np.nan)
-    return result
-
-
 def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
                             average=50, scat=1, bad_pixel_bits=None):
     """Port of the profile part of IDL ``apmkpsf_epsf.pro``.
@@ -454,7 +309,7 @@ def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
         red -= _idl_scat_level(red)
     bits = PixelBitMask().badval() if bad_pixel_bits is None else int(bad_pixel_bits)
     red[(mask.astype(np.uint64) & bits) != 0] = np.nan
-    psf = _idl_running_median_x(red, int(average) // 2)
+    psf = idl.zap(red, (2 * (int(average) // 2), 1))
     # IDL: where(mask[*,j] and badmask() gt 0) -- precedence makes this
     # bit 0 only; rows that are entirely bad are zeroed.
     rowbad = np.all((mask.astype(np.int64) & 1) != 0, axis=1)
@@ -548,6 +403,10 @@ def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
     return output
 
 def _reference_positions(load, chip_index, *, fiberid=None, yshift=0.0):
+    """Reference trace positions of one chip: from the Fiber calibration when
+    given (it must list all 300 fibers), else the default positions, shifted
+    by ``yshift``.
+    """
     if fiberid is not None and int(fiberid) > 0:
         trace = fits.getdata(load.filename(
             "Fiber", num=fiberid, chip=CHIPS[chip_index]))
@@ -596,6 +455,7 @@ def _fill_missing_fibers(solution, nfibers=300):
 
 
 def _write_trace(filename, solution, header):
+    """Write the apETrace file: trace image plus NTRACE/AVGDIST cards."""
     hdr = header.copy()
     hdr["NTRACE"] = len(solution.fibers)
     hdr["AVGDIST"] = solution.mean_distance
@@ -636,6 +496,9 @@ def _combine_profiles(dense_profiles, sparse_profiles):
 
 
 def _write_psf(filename, frame, solution, profiles):
+    """Write the apEPSF file: the trace table (fiber, centre and width
+    coefficients) and one profile image per fiber.
+    """
     nx = frame["flux"].shape[1]
     trace_dtype = np.dtype([
         ("fiber", np.int16), ("coef", np.float64, (3,)),
@@ -808,6 +671,9 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
 
 
 def _validate_model_grid(profiles, labels, offsets):
+    """Check that the model-PSF profile grid, its X/Y labels and the offsets
+    agree; return them as float arrays.
+    """
     profiles = np.asarray(profiles, dtype=float)
     labels = np.asarray(labels, dtype=float)
     offsets = np.asarray(offsets, dtype=float)
@@ -836,6 +702,9 @@ def _validate_model_grid(profiles, labels, offsets):
 
 def _write_model_grid(filename, profiles, labels, offsets, *, apred,
                       sparseid, psfid, nfbin, ncbin):
+    """Write a model-PSF grid file (profiles, labels and offsets) with its
+    provenance cards.
+    """
     profiles, labels, offsets = _validate_model_grid(
         profiles, labels, offsets)
     primary = fits.PrimaryHDU(profiles)

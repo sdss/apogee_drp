@@ -1,3 +1,7 @@
+"""Multi-night wavelength calibration builder, a wrapper around apmultiwavecal
+(IDL MKMULTIWAVE).
+"""
+
 import os
 import subprocess
 

@@ -4,17 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
 from ...utils.bitmask import PixelBitMask, StarBitMask
+from ...utils import records
 from .io import (
     BADERR,
     _as_header,
-    _get,
     _plugmap_metadata,
     _table_hdu,
     plugmap_hdu,
@@ -29,29 +29,24 @@ STAR_BITS = StarBitMask()
 
 @dataclass
 class VisitProductResult:
+    """Files written by :func:`write_visit_products` and the fibers skipped."""
     plate_files: list[str]
     visit_files: list[str]
     skipped_fibers: list[int]
 
 
-def _optional(value: Any, name: str, default: Any = None) -> Any:
-    """Field lookup that accepts the IDL upper-case column names too."""
-    for key in dict.fromkeys((name, name.upper(), name.lower())):
-        try:
-            return _get(value, key)
-        except (KeyError, AttributeError, ValueError):
-            continue
-    return default
-
-
 def _column(fiberdata: Any, name: str, default: Any = None) -> np.ndarray:
-    value = _optional(fiberdata, name, default)
+    """Return a required plugmap column as an array; raise if it is missing."""
+    value = records.optional_field(fiberdata, name, default)
     if value is None:
         raise ValueError(f"required plugmap column {name!r} is missing")
     return np.asarray(value)
 
 
 def _validate_frame(frame: VisitFrame) -> tuple[list[ChipFrame], int, int]:
+    """Check a plate frame has every array apPlate/apVisit need; return (chips,
+    nfiber, npix).
+    """
     frame.validate()
     chips = list(frame)
     shape = chips[0].flux.shape
@@ -73,6 +68,7 @@ def _image_hdu(
     axis2: str,
     dtype: Any,
 ) -> fits.ImageHDU:
+    """Image HDU with the IDL CTYPE1/CTYPE2/BUNIT cards."""
     hdu = fits.ImageHDU(np.asarray(data, dtype=dtype), name=extname)
     hdu.header["CTYPE1"] = "Pixel"
     hdu.header["CTYPE2"] = axis2
@@ -81,6 +77,7 @@ def _image_hdu(
 
 
 def _error_array(values: Any) -> np.ndarray:
+    """Errors scaled to the product flux units; bad values become BADERR."""
     values = np.asarray(values, dtype=np.float32)
     bad = (values == BADERR) | ~np.isfinite(values)
     output = values / np.float32(FLUX_SCALE)
@@ -89,6 +86,9 @@ def _error_array(values: Any) -> np.ndarray:
 
 
 def _flux_array(values: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Flux scaled to the product units; returns (flux, bad) with non-finite
+    values set to 0.
+    """
     output = np.asarray(values, dtype=np.float32) / np.float32(FLUX_SCALE)
     bad = ~np.isfinite(output)
     output[bad] = 0.0
@@ -96,6 +96,8 @@ def _flux_array(values: Any) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _coefficient_hdu(data: Any, extname: str, unit: str) -> fits.ImageHDU:
+    """Wavelength/LSF coefficient HDU in the IDL [coefficient, fiber] layout.
+    """
     array = np.asarray(data, dtype=np.float64)
     # In memory [fiber, coefficient]; IDL writes [coefficient, fiber]
     # in numpy order (NAXIS1 = fiber, as CTYPE1 says).
@@ -118,6 +120,9 @@ def _primary_header(
     reduction_version: str,
     software_version: str,
 ) -> fits.Header:
+    """Primary header of the plate products: the frame header without AP2D/AP3D
+    history, plus plate, MJD, location, telescope and version cards.
+    """
     header = _as_header(source)
     # IDL removes inherited AP2D/AP3D history from the plate products.
     retained = []
@@ -145,6 +150,9 @@ def _primary_header(
 
 
 def _idl_hdu(hdu: fits.BinTableHDU, name: str) -> fits.BinTableHDU:
+    """Rewrite a binary table with the IDL column conventions (see
+    :func:`io.idl_table`).
+    """
     from .io import idl_table
     if not len(hdu.columns):
         return hdu
@@ -152,6 +160,7 @@ def _idl_hdu(hdu: fits.BinTableHDU, name: str) -> fits.BinTableHDU:
 
 
 def _plugmap_header_hdu(plugmap: Any) -> fits.BinTableHDU:
+    """PLUGMAP HEADER table of the plugmap's scalar metadata."""
     name = "PLUGMAP HEADER"
     return _idl_hdu(_table_hdu(_plugmap_metadata(plugmap), name), name)
 
@@ -185,13 +194,14 @@ def write_plate_products(
     if len(files) != 3:
         raise ValueError("files must contain one apPlate filename per chip")
     chips, _, _ = _validate_frame(frame)
-    plate = _optional(plugmap, "plateid", _optional(plugmap, "plate"))
-    mjd = int(_get(plugmap, "mjd"))
-    locid = _optional(plugmap, "locationid", -1)
-    fiberdata = _get(plugmap, "fiberdata")
+    plate = records.optional_field(plugmap, "plateid", records.optional_field(plugmap, "plate"))
+    mjd = int(records.get_field(plugmap, "mjd"))
+    locid = records.optional_field(plugmap, "locationid", -1)
+    fiberdata = records.get_field(plugmap, "fiberdata")
     fluxcorr = frame.metadata.get("fluxcorr")
     written: list[str] = []
 
+    # One apPlate file per chip, in the IDL extension order.
     for chip, filename in zip(chips, files):
         primary = _primary_header(
             chip.header,
@@ -202,6 +212,8 @@ def write_plate_products(
             reduction_version=reduction_version,
             software_version=software_version,
         )
+        # Fluxes in 1e-17 erg/s/cm^2/A; non-finite pixels become 0 and get
+        # BADPIX.
         flux, nonfinite = _flux_array(chip.flux)
         mask = np.asarray(chip.mask, dtype=np.int16).copy()
         mask[nonfinite] |= np.int16(PIXEL_BITS.getval("BADPIX"))
@@ -280,6 +292,8 @@ def write_plate_products(
             _structure_hdu(shiftstr, "SHIFT"),
             _structure_hdu(pairstr, "PAIR"),
         ]
+        # Per-fiber ADU-to-flux factors from the flux calibration (FLUXFLAM
+        # source).
         if fluxcorr is not None:
             hdus.append(
                 fits.ImageHDU(
@@ -304,7 +318,10 @@ def _header_value(value: Any) -> Any:
 
 
 def _fiber_value(fiberdata: Any, name: str, index: int, default: Any = None) -> Any:
-    values = _optional(fiberdata, name)
+    """Value of a plugmap column for one fiber, as a Python scalar, or
+    ``default``.
+    """
+    values = records.optional_field(fiberdata, name)
     if values is None:
         return default
     value = np.asarray(values)[index]
@@ -312,11 +329,14 @@ def _fiber_value(fiberdata: Any, name: str, index: int, default: Any = None) -> 
 
 
 def _magnitude(fiberdata: Any, index: int, band: int) -> float:
+    """J, H or K (band 0, 1, 2) magnitude of one fiber, from JMAG/HMAG/KMAG or
+    the MAG array.
+    """
     direct = ("jmag", "hmag", "kmag")[band]
     value = _fiber_value(fiberdata, direct, index)
     if value is not None:
         return float(value)
-    magnitudes = np.asarray(_optional(fiberdata, "mag"))
+    magnitudes = np.asarray(records.optional_field(fiberdata, "mag"))
     return float(magnitudes[index, band])
 
 
@@ -327,6 +347,9 @@ def _neighbor_delta(
     index: int,
     neighbor_id: int,
 ) -> float:
+    """H-magnitude difference to the neighbouring fiber ``neighbor_id`` (99.99
+    if absent or unmeasured), used for the bright-neighbour flags.
+    """
     found = np.flatnonzero((spectrograph == 2) & (fiberids == neighbor_id))
     if found.size == 0:
         return 99.99
@@ -344,6 +367,9 @@ def _visit_flag(
     hminus: float,
     mtpflux: float | None,
 ) -> tuple[int, float, np.ndarray]:
+    """STARFLAG bits, S/N and per-pixel mask summary of one apVisit spectrum,
+    as IDL AP1DVISIT.
+    """
     middle_good = (
         (flux[1] > 0)
         & (error[1] > 0)
@@ -404,6 +430,9 @@ def _visit_flag(
 
 
 def _relative_fluxes(relflux: Any | None, nfibers: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """Relative fluxes and their per-MTP-block medians (30-fiber blocks, IDL
+    upper median), or None.
+    """
     if relflux is None:
         return None
     relative = np.asarray(relflux, dtype=np.float64).copy()
@@ -435,22 +464,26 @@ def build_visit_hdul(
     chips, nfibers, _ = _validate_frame(frame)
     if not 0 <= fiber_row < nfibers:
         raise IndexError("fiber_row is outside the frame")
-    fiberdata = _get(plugmap, "fiberdata")
+    fiberdata = records.get_field(plugmap, "fiberdata")
     fiberids = _column(fiberdata, "fiberid").astype(int)
     spectrograph = _column(fiberdata, "spectrographid").astype(int)
+    # Detector row r holds fiber 300 - r; find that fiber's plugmap row.
     fiber_id = 300 - fiber_row
     match = np.flatnonzero((spectrograph == 2) & (fiberids == fiber_id))
     if match.size == 0:
         raise ValueError(f"fiber {fiber_id} has no spectrograph-2 plugmap row")
     index = int(match[0])
-    plate = _optional(plugmap, "plateid", _optional(plugmap, "plate"))
-    mjd = int(_get(plugmap, "mjd"))
-    locid = _optional(plugmap, "locationid", -1)
+    plate = records.optional_field(plugmap, "plateid", records.optional_field(plugmap, "plate"))
+    mjd = int(records.get_field(plugmap, "mjd"))
+    locid = records.optional_field(plugmap, "locationid", -1)
+    # H-magnitude contrast with the neighbouring fibers (bright-neighbour
+    # flags).
     hplus = _neighbor_delta(fiberdata, spectrograph, fiberids, index, fiber_id + 1)
     hminus = _neighbor_delta(fiberdata, spectrograph, fiberids, index, fiber_id - 1)
     relative = _relative_fluxes(relflux, nfibers)
     this_mtp = None if relative is None else float(relative[1][fiber_row])
 
+    # This fiber's spectrum, chip by chip ([chip, pixel]).
     raw_flux = np.stack(
         [chip.flux[fiber_row] for chip in chips]
     ).astype(np.float32)
@@ -460,6 +493,7 @@ def build_visit_hdul(
     mask = np.stack(
         [chip.mask[fiber_row] for chip in chips]
     ).astype(np.int16)
+    # STARFLAG bits, S/N and summary mask, as AP1DVISIT computes them.
     visit_flag, snr, mask = _visit_flag(
         raw_flux.copy(),
         raw_error,
@@ -470,6 +504,8 @@ def build_visit_hdul(
         mtpflux=this_mtp,
     )
 
+    # Primary header: exposure cards from the plate frame, then target and
+    # survey cards from the plugmap.
     source_header = _as_header(chips[0].header)
     header = fits.Header()
     for key in ("DATE-OBS", "EXPTIME", "JD-MID", "UT-MID", "NPAIRS"):
@@ -523,6 +559,7 @@ def build_visit_hdul(
             header[output_key] = _header_value(value)
     header["HPLUS"] = hplus
     header["HMINUS"] = hminus
+    # FPS-era (MJD >= 59556) targeting cards.
     if mjd >= 59556:
         for output_key, source_key in (
             ("ASSIGNED", "assigned"),
@@ -541,6 +578,7 @@ def build_visit_hdul(
         header["RELFLUX"] = float(relative[0][fiber_row])
         header["MTPFLUX"] = float(relative[1][fiber_row])
     header["VISITFLG"] = visit_flag
+    # FLUXFLAM: ADU-to-flux conversion of this fiber.
     fluxcorr = frame.metadata.get("fluxcorr")
     if fluxcorr is not None:
         array = np.asarray(fluxcorr)
@@ -553,6 +591,7 @@ def build_visit_hdul(
     header["APRED"] = reduction_version
     header.add_history("AP1DVISIT: Python individual visit product")
 
+    # Image extensions, [chip, pixel], in the IDL apVisit order and units.
     flux, _ = _flux_array(raw_flux)
     wave = np.stack(
         [chip.wavelength[fiber_row] for chip in chips]
@@ -677,7 +716,7 @@ def write_visit_products(
             software_version=software_version,
             overwrite=overwrite,
         )
-    fiberdata = _get(plugmap, "fiberdata")
+    fiberdata = records.get_field(plugmap, "fiberdata")
     fiberids = _column(fiberdata, "fiberid").astype(int)
     spectrograph = _column(fiberdata, "spectrographid").astype(int)
     holetype = np.char.upper(_column(fiberdata, "holetype").astype(str))
@@ -687,8 +726,8 @@ def write_visit_products(
     directory.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
     skipped: list[int] = []
-    plate = _optional(plugmap, "plateid", _optional(plugmap, "plate"))
-    mjd = int(_get(plugmap, "mjd"))
+    plate = records.optional_field(plugmap, "plateid", records.optional_field(plugmap, "plate"))
+    mjd = int(records.get_field(plugmap, "mjd"))
 
     for fiber_row in range(nfibers):
         fiber_id = 300 - fiber_row

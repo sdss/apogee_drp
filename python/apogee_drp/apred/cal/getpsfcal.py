@@ -10,6 +10,9 @@ import numpy as np
 
 
 def _parse_psflibrary(output):
+    """Parse the PSF ID from the "PSF FLAT RESULTS:" block of the psflibrary
+    output (None if absent).
+    """
     lines = output.splitlines()
     try:
         start = next(i for i, line in enumerate(lines)

@@ -36,6 +36,9 @@ def edge_profile(lo, hi, center, fields, horder, derivatives=False):
     """
 
     def basis(width, order):
+        """Pixel-integrated Gauss-Hermite basis functions up to ``order`` for
+        the given widths.
+        """
         l = (lo - center[:, None]) / width[:, None]
         r = (hi - center[:, None]) / width[:, None]
         pl = np.exp(-l * l / 2) / np.sqrt(2 * np.pi)
@@ -86,6 +89,9 @@ def edge_profile(lo, hi, center, fields, horder, derivatives=False):
 
 @dataclass
 class LineWindows:
+    """Pixel windows around the calibration lines used to fit the LSF: edges,
+    flux, error, validity, line centres, doublet separation and chip.
+    """
     lo: np.ndarray
     hi: np.ndarray
     flux: np.ndarray
@@ -100,6 +106,9 @@ class LineWindows:
     provenance: dict
 
     def select(self, mask):
+        """The windows selected by a boolean mask, as a new
+        :class:`LineWindows`.
+        """
         values = {
             k: getattr(self, k)[mask]
             for k in [
@@ -280,6 +289,9 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
 
 @dataclass
 class NativePolynomialLSF:
+    """Continuous LSF model: Gauss-Hermite widths/coefficients as Chebyshev
+    polynomials of position along the chip.
+    """
     coefficients: np.ndarray
     origin: float
     scale: float
@@ -325,6 +337,9 @@ class NativePolynomialLSF:
             )
 
     def fields(self, centers):
+        """LSF fields (width and Hermite coefficients) at the given line
+        centres.
+        """
         return cheb.chebval((centers - self.origin) / self.scale, self.coefficients.T)
 
     def visit_response(self, visit, star_wave, center, output_pixels, chip):
@@ -374,6 +389,9 @@ class NativePolynomialLSF:
         return response / response.sum()
 
     def profile(self, lines, shift, derivatives=False):
+        """Model profiles of the line windows for a common shift (and their
+        derivatives if requested); doublets are the mean of two components.
+        """
         center = lines.centers + shift
         fields = self.fields(center)
         first = center - lines.separation / 2
@@ -475,6 +493,9 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
     cache = {}
 
     def evaluate(parameters):
+        """Residuals and Jacobian for one parameter vector (cached), including
+        the soft constraints that keep the width physical.
+        """
         if "x" in cache and np.array_equal(cache["x"], parameters):
             return cache["r"], cache["j"]
         model.coefficients = parameters[:nshared].reshape(coefs.shape)

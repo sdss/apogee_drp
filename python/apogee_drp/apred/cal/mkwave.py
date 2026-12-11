@@ -1,3 +1,7 @@
+"""Arc-lamp wavelength calibration (apWave) builder, a wrapper that reduces the
+arcs and runs the wavelength fit (IDL MKWAVE).
+"""
+
 import os
 import subprocess
 import numpy as np

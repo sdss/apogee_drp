@@ -1,3 +1,5 @@
+"""Littrow ghost mask (apLittrow) builder (IDL MKLITTROW)."""
+
 import os
 import numpy as np
 from astropy.io import fits

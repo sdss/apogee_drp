@@ -4,14 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-
-def _robust_sigma(values):
-    values = np.asarray(values, dtype=float)
-    values = values[np.isfinite(values)]
-    if values.size == 0:
-        return np.nan
-    center = np.median(values)
-    return 1.4826 * np.median(np.abs(values - center))
+from ...utils import idl
 
 
 def fowler_sample(cube, nfowler):
@@ -86,8 +79,8 @@ def getrn(cubes1, cubes2, *, max_reads=47):
                     continue
                 section2 = image2[y0:y1, x0:x1]
                 difference = image1[y0:y1, x0:x1] - section2
-                rn1 = _robust_sigma(section2)
-                rn2 = _robust_sigma(difference) / np.sqrt(2.0)
+                rn1 = idl.mad(section2)
+                rn2 = idl.mad(difference) / np.sqrt(2.0)
                 result["rn1"][ichip, quadrant, sampling] = rn1
                 result["rn1corr"][ichip, quadrant, sampling] = rn1 * correction
                 result["rn2"][ichip, quadrant, sampling] = rn2
@@ -95,7 +88,7 @@ def getrn(cubes1, cubes2, *, max_reads=47):
                 if sampling == 1:
                     reads = first[y0:y1, x0:x1]
                     result["rn3"][ichip, quadrant, sampling] = (
-                        _robust_sigma(np.diff(reads, axis=-1)) / np.sqrt(2.0)
+                        idl.mad(np.diff(reads, axis=-1)) / np.sqrt(2.0)
                     )
     return result
 

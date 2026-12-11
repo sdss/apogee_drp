@@ -1,3 +1,5 @@
+"""Telluric model calibration (apTelluric) builder wrapper (IDL MKTELLURIC)."""
+
 import os
 
 def mktelluric(tellid, clobber=False, nowait=False, unlock=False):

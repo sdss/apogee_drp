@@ -54,6 +54,7 @@ def subtract_scattered_light(image, *, x_range=(100, 1948),
 
 
 def _fill_nonfinite_nearest(values):
+    """Replace non-finite pixels by the nearest finite one."""
     array = np.asarray(values, dtype=float)
     bad = ~np.isfinite(array)
     if not np.any(bad):
@@ -103,6 +104,9 @@ def make_littrow_mask(flux, model, pixel_mask=None, *, threshold=10.0,
 
 
 def _run_empirical_extraction(load, frameid, *, unlock=False, verbose=False):
+    """Extract the Littrow exposure with its own empirical PSF (ap2dproc) and
+    return the result.
+    """
     from .. import ap2d
 
     twod = load.filename("2D", num=frameid, chip="b")
@@ -117,6 +121,7 @@ def _run_empirical_extraction(load, frameid, *, unlock=False, verbose=False):
 
 
 def _write_littrow(filename, mask, *, apred, frameid, scatter_level):
+    """Write the apLittrow mask file with its provenance cards."""
     header = fits.Header()
     header["EXTNAME"] = "LITTROW MASK"
     header["APRED"] = str(apred)

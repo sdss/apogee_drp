@@ -1,3 +1,7 @@
+"""Daily wavelength solution builder from the arcs of nearby nights, a wrapper
+around apmultiwavecal (IDL MKDAILYWAVE).
+"""
+
 import os
 import subprocess
 import numpy as np

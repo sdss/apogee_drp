@@ -1,3 +1,7 @@
+"""Detector calibration (apDetector) builder: gain, read noise and linearity
+(IDL MKDET).
+"""
+
 import os
 import numpy as np
 from astropy.io import fits

@@ -1,3 +1,7 @@
+"""Persistence calibration (apPersist) builder: map detector persistence from a
+dark following a bright flat (IDL MKPERSIST).
+"""
+
 import os
 import getpass
 import platform

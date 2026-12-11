@@ -1,3 +1,7 @@
+"""FPI wavelength calibration (apWaveFPI) builder, a wrapper around
+apmultiwavecal (IDL MKFPI).
+"""
+
 import os
 import subprocess
 from .. import process

@@ -1,3 +1,7 @@
+"""FPI peaks master calibration builder; run by hand, not in the daily pipeline
+(IDL MKFPIPEAKS).
+"""
+
 import os
 import numpy as np
 

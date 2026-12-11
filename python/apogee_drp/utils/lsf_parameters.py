@@ -16,6 +16,7 @@ def unpack_parameters(values):
     position = 0
 
     def take(n):
+        """Next ``n`` values of the packed array."""
         nonlocal position
         if position + n > len(a):
             raise ValueError("Truncated packed LSF array")
@@ -24,6 +25,7 @@ def unpack_parameters(values):
         return value
 
     def integers(n):
+        """Next ``n`` values as non-negative integer counts or orders."""
         x = take(n)
         if np.any(x != np.floor(x)) or np.any(x < 0) or np.any(x > 100):
             raise ValueError("Invalid packed LSF count or polynomial order")
@@ -34,6 +36,9 @@ def unpack_parameters(values):
     porder = integers(order + 1)
 
     def coefficients(orders):
+        """Next polynomial coefficients for each order, as a zero-padded [term,
+        order] array.
+        """
         result = np.zeros((len(orders), max(orders) + 1))
         for i, p in enumerate(orders):
             result[i, : p + 1] = take(p + 1)

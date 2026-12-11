@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
+from apogee_drp.utils import provenance
 from apogee_drp.apred.cal import flat as flat_module
 from apogee_drp.apred.cal import utils as cal_utils
 
@@ -231,8 +232,8 @@ class FakeLoad:
 def test_add_provenance_records_dark_and_versions(monkeypatch):
     monkeypatch.setattr(flat_module.utils, "software_version", lambda: "git-test")
     monkeypatch.setattr(flat_module.utils, "reduction_version", lambda: "drp-test")
-    monkeypatch.setattr(flat_module.getpass, "getuser", lambda: "observer")
-    monkeypatch.setattr(flat_module.socket, "gethostname", lambda: "flat-host")
+    monkeypatch.setattr(provenance.getpass, "getuser", lambda: "observer")
+    monkeypatch.setattr(provenance.socket, "gethostname", lambda: "flat-host")
     header = fits.Header()
     flat_module._add_provenance(header, "/cal/apDark-a-12.fits", 34)
     assert header["DARKFILE"] == "apDark-a-12.fits"

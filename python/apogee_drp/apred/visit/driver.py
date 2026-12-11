@@ -41,6 +41,13 @@ FULL_REDUCTION_TYPES = {"normal", "single", "twilight"}
 
 @dataclass
 class VisitContext:
+    """Everything the per-plate visit reduction needs once the plan is loaded.
+
+    Built by the driver from the apPlan file: the plan itself, the plugmap
+    and its fiber table, the indices of the science fibers, the wavelength
+    and LSF calibration files for the three chips, and the output
+    directories and run flags.
+    """
     plan: MutableMapping[str, Any]
     plugmap: Any
     fiberdata: Any
@@ -111,33 +118,58 @@ class VisitBackend(Protocol):
     """
 
     # Plan, paths, calibrations, and plug maps.
-    def load_plan(self, planfile: str, *, verbose: bool) -> MutableMapping[str, Any]: ...
-    def directories(self, plan: Mapping[str, Any]) -> Mapping[str, Any]: ...
-    def filename(self, kind: str, **kwargs: Any) -> str | Sequence[str]: ...
+    def load_plan(self, planfile: str, *, verbose: bool) -> MutableMapping[str, Any]:
+        """Read an apPlan file and return it as a mutable mapping."""
+    def directories(self, plan: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Return the site directory layout (telescope, instrument, prefix,
+        visit directory) for a plan.
+        """
+    def filename(self, kind: str, **kwargs: Any) -> str | Sequence[str]:
+        """Return the path of a product of type ``kind`` (an apload file type)
+        for the given keywords.
+        """
     def load_plugmap(
         self,
         plan: Mapping[str, Any],
         *,
         mapper_data: Any = None,
-    ) -> Any: ...
-    def make_lsf(self, lsfid: Any) -> None: ...
+    ) -> Any:
+        """Load the plugmap (plate/fiber design and target data) for the plan's
+        first exposure.
+        """
+    def make_lsf(self, lsfid: Any) -> None:
+        """Make the LSF calibration ``lsfid`` if it does not exist yet."""
     def calibration_files(
         self, plan: Mapping[str, Any], chips: Sequence[str]
-    ) -> tuple[Sequence[str], Sequence[str]]: ...
-    def read_relflux(self, filename: str) -> np.ndarray: ...
+    ) -> tuple[Sequence[str], Sequence[str]]:
+        """Return the (wavelength, LSF) calibration files for the requested
+        chips.
+        """
+    def read_relflux(self, filename: str) -> np.ndarray:
+        """Read the per-fiber relative flux (fiber throughput) array from an
+        apFlux file.
+        """
 
     # Frame I/O and numerical reduction stages.
-    def frame_number(self, exposure: Any, plan: Mapping[str, Any]) -> str: ...
+    def frame_number(self, exposure: Any, plan: Mapping[str, Any]) -> str:
+        """Return the 8-digit frame number of one plan exposure as a string."""
     def one_d_files(
         self, plan: Mapping[str, Any], framenum: str, chips: Sequence[str]
-    ) -> Sequence[str]: ...
+    ) -> Sequence[str]:
+        """Return the ap1D files of one exposure for the requested chips."""
     def cframe_files(
         self, plan: Mapping[str, Any], framenum: str, chips: Sequence[str]
-    ) -> Sequence[str]: ...
+    ) -> Sequence[str]:
+        """Return the apCframe files of one exposure for the requested chips.
+        """
     def validate_files(
         self, files: Sequence[str], *, mjd: int, kind: str
-    ) -> None: ...
-    def load_frame(self, files: Sequence[str], *, kind: str) -> Any: ...
+    ) -> None:
+        """Check that the files exist and belong to MJD ``mjd``; raise
+        otherwise.
+        """
+    def load_frame(self, files: Sequence[str], *, kind: str) -> Any:
+        """Load a three-chip frame (``kind`` is "1D", "cframe" or "plate")."""
     def prepare_frame(
         self,
         frame: Any,
@@ -147,18 +179,26 @@ class VisitBackend(Protocol):
         lsffiles: Sequence[str],
         plate_dir: str,
         newwave: bool,
-    ) -> Any: ...
+    ) -> Any:
+        """Attach the wavelength solution and LSF coefficients to a freshly
+        loaded ap1D frame.
+        """
     def header_value(
         self, frame: Any, keyword: str, default: Any = None, chip: int = 0
-    ) -> Any: ...
+    ) -> Any:
+        """Return a primary-header keyword of chip ``chip`` of a frame, or
+        ``default``.
+        """
     def add_header(
         self,
         frame: Any,
         keyword: str,
         value: Any,
         comment: str | None = None,
-    ) -> None: ...
-    def add_history(self, frame: Any, text: str) -> None: ...
+    ) -> None:
+        """Set a header keyword (with optional comment) on all three chips."""
+    def add_history(self, frame: Any, text: str) -> None:
+        """Append a HISTORY line to all three chip headers."""
     def dither_shift(
         self,
         reference: Any,
@@ -168,7 +208,10 @@ class VisitBackend(Protocol):
         plan: Mapping[str, Any],
         plotfile: str,
         nofit: bool,
-    ) -> Any: ...
+    ) -> Any:
+        """Measure the dither shift of ``frame`` relative to ``reference`` (IDL
+        APDITHERSHIFT).
+        """
     def wavelength_calibrate(
         self,
         frame: Any,
@@ -177,10 +220,14 @@ class VisitBackend(Protocol):
         plan: Mapping[str, Any],
         plotfile: str,
         dithonly: bool,
-    ) -> Any: ...
+    ) -> Any:
+        """Refine the frame's wavelength solution from its sky lines (IDL
+        APSKYWAVECAL / skycal).
+        """
     def sky_subtract(
         self, frame: Any, *, plugmap: Any, force: bool
-    ) -> Any: ...
+    ) -> Any:
+        """Subtract the sky from the frame (IDL APSKYSUB)."""
     def telluric_correct(
         self,
         frame: Any,
@@ -190,15 +237,22 @@ class VisitBackend(Protocol):
         plots_dir: str,
         test: bool,
         force: bool,
-    ) -> tuple[Any, Any]: ...
+    ) -> tuple[Any, Any]:
+        """Fit and divide out the telluric absorption (IDL APTELLURIC); returns
+        (frame, telluric-star info).
+        """
     def write_cframes(
         self, frame: Any, plugmap: Any, files: Sequence[str]
-    ) -> None: ...
-    def shift_result(self, frame: Any) -> Mapping[str, Any]: ...
+    ) -> None:
+        """Write the frame as three apCframe files."""
+    def shift_result(self, frame: Any) -> Mapping[str, Any]:
+        """Return the dither-shift result stored on a frame as a mapping."""
     def chip_pixel_arrays(
         self, frame: Any, chip: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
-    def chip_arrays(self, frame: Any, chip: int) -> tuple[np.ndarray, np.ndarray]: ...
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (flux, error, mask) arrays of one chip."""
+    def chip_arrays(self, frame: Any, chip: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return (flux, error) arrays of one chip."""
     def combine_dithers(
         self,
         frames: Sequence[Any],
@@ -206,8 +260,14 @@ class VisitBackend(Protocol):
         *,
         plugmap: Any,
         nodither: bool,
-    ) -> tuple[Any, Any]: ...
-    def flux_calibrate(self, frame: Any, *, plugmap: Any) -> Any: ...
+    ) -> tuple[Any, Any]:
+        """Combine the dithered frames into one plate frame (IDL APDITHERCOMB);
+        returns (frame, pairs).
+        """
+    def flux_calibrate(self, frame: Any, *, plugmap: Any) -> Any:
+        """Apply the relative flux calibration from the telluric stars (IDL
+        AP1DFLUXING).
+        """
     def write_visit_products(
         self,
         frame: Any,
@@ -218,12 +278,17 @@ class VisitBackend(Protocol):
         pairs: Any,
         survey: str,
         relflux: np.ndarray,
-    ) -> str: ...
+    ) -> str:
+        """Write the apPlate files and per-star apVisit files; returns the
+        plate file name.
+        """
 
     # Summary/RV metadata.  RV measurement itself is performed downstream,
     # matching the current IDL routine, which only assembles visit metadata.
-    def plate_file(self, plan: Mapping[str, Any]) -> str: ...
-    def visit_summary_file(self, plan: Mapping[str, Any], plugmap: Any) -> str: ...
+    def plate_file(self, plan: Mapping[str, Any]) -> str:
+        """Return the path of the apPlate file of the plan."""
+    def visit_summary_file(self, plan: Mapping[str, Any], plugmap: Any) -> str:
+        """Return the path of the apVisitSum file of the plan."""
     def build_visit_rows(
         self,
         *,
@@ -233,7 +298,8 @@ class VisitBackend(Protocol):
         survey: str,
         nframes: int,
         relflux: np.ndarray,
-    ) -> Any: ...
+    ) -> Any:
+        """Build the apVisitSum rows (one per science fiber) for the plan."""
     def write_visit_summary(
         self,
         filename: str,
@@ -241,15 +307,22 @@ class VisitBackend(Protocol):
         *,
         plan: Mapping[str, Any],
         source_frame: Any,
-    ) -> None: ...
-    def ingest_visits(self, rows: Any) -> None: ...
+    ) -> None:
+        """Write the apVisitSum file."""
+    def ingest_visits(self, rows: Any) -> None:
+        """Load the apVisitSum rows into the database (IDL DBINGEST_VISIT),
+        when enabled.
+        """
 
     # Small compatibility hooks for heterogeneous legacy containers.
-    def fiber_data(self, plugmap: Any) -> Any: ...
-    def set_plugmap_mjd(self, plugmap: Any, mjd: int) -> None: ...
+    def fiber_data(self, plugmap: Any) -> Any:
+        """Return the fiber table of a plugmap."""
+    def set_plugmap_mjd(self, plugmap: Any, mjd: int) -> None:
+        """Set the MJD recorded in the plugmap."""
     def write_tellstar_summary(
         self, plan: Mapping[str, Any], tellstars: Sequence[Any]
-    ) -> None: ...
+    ) -> None:
+        """Write the apTellstar summary of the telluric-star fits."""
 
 
 def _value(row: Any, name: str, default: Any = None) -> Any:
@@ -273,6 +346,8 @@ def _column(rows: Any, name: str, default: Any = None) -> np.ndarray:
 
 
 def _string_column(rows: Any, name: str, default: str = "") -> np.ndarray:
+    """Return a plugmap column as stripped strings (``default`` where missing).
+    """
     values = _column(rows, name, default)
     return np.char.strip(values.astype(str))
 
@@ -333,6 +408,12 @@ def sanitize_frame(
 
 
 def _science_indices(fiberdata: Any, *, single: bool) -> np.ndarray:
+    """Indices of the science fibers of the APOGEE spectrograph, as AP1DVISIT
+    selects them.
+
+    Non-sky fibers on spectrograph 2; for normal plates also brighter than
+    H=7.5 is excluded and fiber 195 (a known bad fiber) is dropped.
+    """
     objtype = _string_column(fiberdata, "objtype")
     spectrograph = _column(fiberdata, "spectrographid", 0).astype(int)
     keep = (objtype != "SKY") & (spectrograph == 2)
@@ -387,6 +468,9 @@ def _shift_record(
     framenum: str,
     score: float,
 ) -> ShiftRecord:
+    """Collect one frame's dither-shift measurement into a
+    :class:`ShiftRecord`.
+    """
     result = backend.shift_result(frame)
     shiftfit = np.asarray(result.get("shiftfit", (0.0, 0.0)), dtype=np.float32)
     return ShiftRecord(
@@ -444,6 +528,7 @@ def calibrate_exposure(
     cfiles = list(backend.cframe_files(plan, framenum, CHIPS))
     wavefiles, lsffiles = context.wavefiles, context.lsffiles
 
+    # Nothing to do if the apCframe files exist and clobber is off.
     if not clobber and all(Path(f).exists() for f in cfiles):
         if verbose:
             log.info('  {:s} exposure files exist already'.format(framenum))
@@ -460,6 +545,8 @@ def calibrate_exposure(
     frame = backend.prepare_frame(raw, plan=plan, wavefiles=wavefiles,
                                   lsffiles=lsffiles, plate_dir=context.plate_dir,
                                   newwave=newwave)
+    # A change of commanded dither position (DITHPIX) means the visit is
+    # dithered.
     commanded = float(backend.header_value(frame, "DITHPIX", 0.0))
     log.info('  dither_commanded: {:.4f}'.format(commanded))
     if (j > 0 and commanded != 0 and context.reference_command is not None and

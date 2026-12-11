@@ -8,13 +8,18 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import numpy as np
-from scipy.ndimage import maximum_filter1d, median_filter
+
 from scipy.optimize import curve_fit
 from scipy.special import erf, hermitenorm
+
+from ...utils import idl
 
 
 @dataclass(frozen=True)
 class AirglowLine:
+    """One airglow line of the line list: id, wavelength, species (OH, O2 ...),
+    and doublet separation if any.
+    """
     id: int
     wave: float
     species: str
@@ -25,6 +30,9 @@ class AirglowLine:
 
 @dataclass
 class MeasuredSkyLine:
+    """Flux of one airglow line measured in one sky fiber, with the
+    normalizations applied later.
+    """
     skyfiber: int
     fiber: int
     chip: int
@@ -40,6 +48,9 @@ class MeasuredSkyLine:
 
 @dataclass
 class AirglowModel:
+    """Plate-wide airglow model: per-line median fluxes and scatter, and per-
+    species 2-D spatial fits over the plate.
+    """
     lines: list[AirglowLine]
     median_flux: dict[int, float]
     line_scatter: dict[int, float]
@@ -129,10 +140,15 @@ def poly2d_basis(x: Any, y: Any) -> np.ndarray:
 
 
 def evaluate_poly2d(x: Any, y: Any, coefficients: Any) -> np.ndarray:
+    """Evaluate the 11-term 2-D polynomial of :func:`poly2d_basis` at (x, y).
+    """
     return poly2d_basis(x, y) @ np.asarray(coefficients, dtype=np.float64)
 
 
 def _unpack_lsf(parameters: Any, center: float) -> tuple[float, np.ndarray, int, np.ndarray]:
+    """Unpack a Gauss-Hermite LSF parameter vector at pixel ``center``: (sigma,
+    Hermite coefficients, wing type, wing parameters).
+    """
     pars = np.asarray(parameters, dtype=np.float64).ravel()
     if pars.size < 5:
         raise ValueError("LSF coefficient vector is incomplete")
@@ -165,6 +181,9 @@ def _unpack_lsf(parameters: Any, center: float) -> tuple[float, np.ndarray, int,
 
 
 def _power_integrals(w1: np.ndarray, w2: np.ndarray, maximum: int) -> np.ndarray:
+    """Integrals of x**k exp(-x**2/2) from w1 to w2 for k = 0..maximum (by
+    recursion), used to integrate the LSF over pixels.
+    """
     integrals = np.zeros((maximum + 1, w1.size), dtype=np.float64)
     e1, e2 = np.exp(-0.5 * w1**2), np.exp(-0.5 * w2**2)
     integrals[0] = np.sqrt(np.pi / 2) * (
@@ -226,38 +245,45 @@ def lsf_gh(x: Any, center: float, parameters: Any) -> np.ndarray:
     return profile
 
 
+def _grow_mask(mask: np.ndarray) -> np.ndarray:
+    """IDL ``mask = convol(mask, indgen(5)); mask = mask/(mask>1)``.
+
+    CONVOL correlates with the kernel [0,1,2,3,4] centred on the pixel, so a
+    flagged pixel at j flags pixels j-2..j+1 (weight 0 for the j+2 neighbour).
+    Without an edge keyword CONVOL sets the first and last two outputs to 0.
+    """
+    flags = mask.astype(np.int64)
+    n = flags.size
+    grown = np.zeros(n, dtype=bool)
+    for offset, weight in zip(range(-2, 3), range(5)):
+        if weight == 0:
+            continue
+        shifted = np.zeros(n, dtype=bool)
+        lo, hi = max(0, -offset), min(n, n - offset)
+        shifted[lo:hi] = flags[lo + offset:hi + offset] > 0
+        grown |= shifted
+    grown[:2] = False
+    grown[n - 2:] = False
+    return grown
+
+
 def _continuum_removed(flux: np.ndarray) -> np.ndarray:
-    first = median_filter(flux, size=101, mode="nearest")
-    scatter = np.median(np.abs(flux - np.median(flux)))
-    temporary = flux.copy()
-    bad = maximum_filter1d(
-        (np.abs(temporary - first) > 2 * scatter).astype(np.uint8),
-        size=5,
-        mode="nearest",
-    ).astype(bool)
-    temporary[bad] = np.nan
+    """Continuum-subtracted sky spectrum, as ``APSKYSUB_SKYLINEFIT``.
 
-    def fill(values):
-        values = values.copy()
-        missing = ~np.isfinite(values)
-        if np.any(missing) and np.any(~missing):
-            values[missing] = np.interp(
-                np.flatnonzero(missing),
-                np.flatnonzero(~missing),
-                values[~missing],
-            )
-        return values
-
-    second = median_filter(fill(temporary), size=101, mode="nearest")
+    Three passes of a 101-pixel ``MEDFILT1D(/edge)``: the second and third
+    ignore pixels more than 2 ``mad()`` from the previous continuum (grown by
+    the IDL kernel), so the sky lines do not pull the continuum up.
+    """
+    flux = np.asarray(flux, dtype=np.float64)
+    med0 = idl.medfilt1d(flux, 101, edge_copy=1)
+    sig1 = idl.mad(flux)
     temporary = flux.copy()
-    bad = maximum_filter1d(
-        (np.abs(temporary - second) > 2 * scatter).astype(np.uint8),
-        size=5,
-        mode="nearest",
-    ).astype(bool)
-    temporary[bad] = np.nan
-    final = median_filter(fill(temporary), size=101, mode="nearest")
-    return flux - final
+    temporary[_grow_mask(np.abs(flux - med0) > 2 * sig1)] = np.nan
+    med1 = idl.medfilt1d(temporary, 101, edge_copy=1)
+    temporary = flux.copy()
+    temporary[_grow_mask(np.abs(flux - med1) > 2 * sig1)] = np.nan
+    med2 = idl.medfilt1d(temporary, 101, edge_copy=1)
+    return flux - med2
 
 
 def fit_sky_lines(
@@ -276,8 +302,9 @@ def fit_sky_lines(
             wavelength = np.asarray(field(chip, "wavelength"), dtype=np.float64)[row]
             lsfcoef = np.asarray(field(chip, "lsfcoef"), dtype=np.float64)[row]
             clean = _continuum_removed(flux)
+            # IDL: sig = MAD(shift(flux,1)-flux, /zero)
             difference = np.roll(flux, 1) - flux
-            difference_scatter = np.median(np.abs(difference))
+            difference_scatter = idl.mad(difference, zero=True)
             median_error = np.median(error)
             added_error = np.sqrt(
                 max(difference_scatter**2 - median_error**2, 0.0)
@@ -340,9 +367,18 @@ def fit_sky_lines(
     return measurements
 
 
-def _weighted_location(values: np.ndarray, errors: np.ndarray) -> tuple[float, float]:
-    center = np.median(values)
-    mad = max(np.median(np.abs(values - center)), 1.0)
+def _weighted_location(
+    values: np.ndarray, errors: np.ndarray, floor: float | None = None
+) -> tuple[float, float]:
+    """Weighted mean and scatter of ``values`` after a 3-sigma cut.
+
+    IDL: ``sig0 = MAD(values) [> floor]``, keep ``|values - median| < 3*sig0``.
+    The line-flux ratios use ``floor=1``; the fiber flux fractions none.
+    """
+    center = idl.median(values, even=True)
+    mad = idl.mad(values)
+    if floor is not None:
+        mad = max(mad, floor)
     good = np.abs(values - center) < 3 * mad
     valid_error = np.isfinite(errors) & (errors > 0)
     good &= valid_error
@@ -357,25 +393,35 @@ def _weighted_location(values: np.ndarray, errors: np.ndarray) -> tuple[float, f
 def _spatial_fit(
     zeta: np.ndarray, eta: np.ndarray, values: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, float]:
+    """Fit an 11-term 2-D polynomial over the plate, as APSKYSUB_AIRGLOWMODEL.
+
+    With fewer than 11 points only the median is used and the scatter is
+    ``mad(values - median)``. Otherwise the fit is repeated once without
+    points beyond 2.5 ``mad()`` of the residuals, and the scatter is
+    ``mad(residual, /zero)``. Returns (coefficients, errors, scatter).
+    """
     design = poly2d_basis(zeta, eta)
     if values.size < 11:
         coefficients = np.zeros(11)
         coefficients[0] = np.median(values)
-        scatter = float(np.median(np.abs(values - coefficients[0])))
+        scatter = idl.mad(values - coefficients[0])     # IDL MAD(zz-median(zz))
         errors = np.zeros(11)
         errors[0] = scatter
         return coefficients, errors, scatter
     good = np.isfinite(values)
     coefficients, *_ = np.linalg.lstsq(design[good], values[good], rcond=None)
     residual = values - design @ coefficients
-    scatter = np.median(np.abs(residual[good] - np.median(residual[good])))
+    scatter = idl.mad(residual[good])                    # IDL sig = mad(diff)
     if scatter > 0:
         good &= np.abs(residual) <= 2.5 * scatter
         coefficients, *_ = np.linalg.lstsq(
             design[good], values[good], rcond=None
         )
         residual = values[good] - design[good] @ coefficients
-        scatter = float(np.median(np.abs(residual - np.median(residual))))
+    else:
+        residual = residual[good]
+    # IDL: sig = MAD(zz-yfit, /zero), taken about zero
+    scatter = idl.mad(residual, zero=True)
     dof = max(np.count_nonzero(good) - 11, 1)
     covariance = np.linalg.pinv(design[good].T @ design[good])
     variance = float(np.sum(residual**2) / dof)
@@ -401,7 +447,12 @@ def build_airglow_model(
     line_lookup = {line.id: line for line in lines}
     threshold = nsky / 2
     previous = None
+    # Iterate (at most 11 times, until changes < 0.01%) between per-line median
+    # fluxes and per-fiber, per-species normalizations, as
+    # APSKYSUB_AIRGLOWMODEL.
     for _ in range(11):
+        # Median flux of each line over the sky fibers, after dividing out each
+        # fiber's normalization.
         for line_id in sorted({measurement.model_id for measurement in measurements}):
             selected = [
                 measurement
@@ -432,8 +483,11 @@ def build_airglow_model(
                 ]
             )
             median_flux[line_id], line_scatter[line_id] = _weighted_location(
-                values, errors
+                values, errors, floor=1.0
             )
+        # Normalization of each sky fiber and species from its lines relative
+        # to the medians, using lines seen in more than half the fibers (chip c
+        # of fibers above row 200 excluded).
         for species_index, name in enumerate(species):
             for sky_number in range(nsky):
                 selected = [
@@ -477,6 +531,7 @@ def build_airglow_model(
                 break
         previous = state.copy()
 
+    # Spatial (zeta, eta) fit of each species' normalization over the plate.
     coefficients: dict[str, np.ndarray] = {}
     coefficient_errors: dict[str, np.ndarray] = {}
     species_scatter: dict[str, float] = {}

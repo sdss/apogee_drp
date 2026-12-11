@@ -11,6 +11,7 @@ from .driver import ap1dvisit
 
 
 def parser() -> argparse.ArgumentParser:
+    """Command-line parser of the native visit-reduction runner."""
     result = argparse.ArgumentParser(prog="python -m apogee_drp.apred.visit.run")
     result.add_argument("planfiles", nargs="+")
     result.add_argument("--apred", required=True)
@@ -24,6 +25,9 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run the visit reduction (AP1DVISIT) on one or more apPlan files; returns
+    the exit status.
+    """
     args = parser().parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,

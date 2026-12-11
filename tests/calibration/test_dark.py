@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
+from apogee_drp.utils import provenance
 from apogee_drp.apred.cal import dark
 from apogee_drp.apred.cal import utils as cal_utils
 
@@ -247,8 +248,8 @@ def test_add_provenance_records_versions(monkeypatch, tmp_path):
     load = FakeLoad(tmp_path)
     monkeypatch.setattr(dark.utils, "software_version", lambda: "git-test")
     monkeypatch.setattr(dark.utils, "reduction_version", lambda: "drp-test")
-    monkeypatch.setattr(dark.getpass, "getuser", lambda: "observer")
-    monkeypatch.setattr(dark.socket, "gethostname", lambda: "reduction-host")
+    monkeypatch.setattr(provenance.getpass, "getuser", lambda: "observer")
+    monkeypatch.setattr(provenance.socket, "gethostname", lambda: "reduction-host")
     header = fits.Header()
     dark._add_provenance(header, 123, load)
     assert header["DARKID"] == 123

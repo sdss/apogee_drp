@@ -34,6 +34,9 @@ __all__ = [
 
 
 def _sanitize_frame(frame):
+    """Copy a frame's flux/err/mask; bad pixels (non-finite or non-positive
+    error) get zero flux and BADERR.
+    """
     flux = np.asarray(frame["flux"], dtype=float).copy()
     err = np.asarray(frame["err"], dtype=float).copy()
     mask = np.asarray(frame.get("mask", np.zeros_like(flux)), dtype=np.uint32).copy()
@@ -67,6 +70,7 @@ def combine_frames(frames):
 
 
 def remove_continuum(flux, width=101):
+    """Subtract a running-median continuum of odd ``width`` from each row."""
     if int(width) < 3 or int(width) % 2 == 0:
         raise ValueError("continuum width must be an odd integer of at least 3")
     values = np.asarray(flux, dtype=float)
@@ -198,6 +202,9 @@ def pack_ghlsf_parameters(binsize, xoffset, porder, ghcoefs, *,
             "Doppler-compatible APOGEE LSFs require two wing parameters")
 
     def flatten_coefficients(values, orders, name):
+        """Flatten per-order polynomial coefficients, checking each order has
+        ``order + 1`` terms.
+        """
         values = np.asarray(values, dtype=float)
         required = int(np.sum(orders + 1))
         if values.ndim == 1:
@@ -485,6 +492,10 @@ def _fit_gh_fiber(residual, error, mask, *, porder, wporder,
     ngh = len(gh0)
 
     def residual_function(values):
+        """Normalized residuals of all line segments for one parameter vector
+        (line areas, centres and backgrounds, then the Gauss-Hermite and
+        wing coefficients).
+        """
         gh = values[3 * nlines:3 * nlines + ngh]
         wings = values[3 * nlines + ngh:]
         packed = pack_ghlsf_parameters(
@@ -629,6 +640,9 @@ def fit_gauss_hermite_chip(
 
 def _write_chip(filename, parameters, array, header, *, apred, frameid,
                 method):
+    """Write one apLSF chip file: the parameter table (LSFPARS) and the sampled
+    LSF array.
+    """
     primary = fits.PrimaryHDU(parameters.T.astype(np.float32), header=header.copy())
     primary.header["EXTNAME"] = "LSFPARS"
     primary.header["LSFMETH"] = str(method)

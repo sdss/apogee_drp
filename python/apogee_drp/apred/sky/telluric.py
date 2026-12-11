@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 from scipy.ndimage import median_filter
 from scipy.interpolate import CubicSpline
 from scipy.optimize import least_squares, minimize_scalar
 
+from ...utils import idl
 from ...utils.bitmask import PixelBitMask
+from ...utils import records
 
 SPECIES = ("CH4", "CO2", "H2O")
 TELLURIC_BIT = int(PixelBitMask().getval("SIG_TELLURIC"))
@@ -42,6 +44,9 @@ def _spatial_basis(x: Any, y: Any, npars: int) -> np.ndarray:
 
 @dataclass
 class TelluricStarFit:
+    """Fit of the telluric models to one telluric star: species scales, S/N,
+    reduced chi-square, status and the best model.
+    """
     fiber: int
     scale: np.ndarray
     snr: float
@@ -54,6 +59,9 @@ class TelluricStarFit:
 
 @dataclass
 class TelluricSpatialFit:
+    """Plate-wide polynomial fit of one species' scale factors, with IDL-style
+    errors ([sig, 0, ...]), scatter and number of stars.
+    """
     species: str
     coefficients: np.ndarray
     errors: np.ndarray
@@ -64,6 +72,9 @@ class TelluricSpatialFit:
 
 @dataclass
 class TelluricCorrection:
+    """Telluric-corrected flux and error of one fiber, with the transmission,
+    its error, and the scales used.
+    """
     flux: np.ndarray
     error: np.ndarray
     transmission: np.ndarray
@@ -74,6 +85,9 @@ class TelluricCorrection:
 
 @dataclass
 class TelluricFrameResult:
+    """Result of telluric-correcting a frame: the corrected frame, the
+    apTellstar summary and the individual fits.
+    """
     frame: Any
     tellstar: dict[str, Any]
     star_fits: list[TelluricStarFit]
@@ -90,13 +104,10 @@ def telluric_transmission(models: Any, scales: Any) -> np.ndarray:
     return np.prod(1.0 + scales * (models - 1.0), axis=-1)
 
 
-def _mad(values: np.ndarray) -> float:
-    values = np.asarray(values, dtype=np.float64)
-    med = np.nanmedian(values)
-    return float(np.nanmedian(np.abs(values - med)))
 
 
 def _smooth(values: np.ndarray, width: int) -> np.ndarray:
+    """Running median of odd width (at most the array length)."""
     width = max(1, min(int(width), values.size))
     if width % 2 == 0:
         width = width - 1 if width == values.size else width + 1
@@ -129,21 +140,28 @@ def fit_telluric_star(
         models = models[..., None]
     if models.shape[:2] != (flux.size, 3):
         raise ValueError("models must have shape (pixel, 3[, nmodel])")
+    # Pixels usable for the fit: finite, positive and unmasked.
     good = np.isfinite(flux) & np.isfinite(error) & (flux > 0)
     if mask is not None:
         good &= np.asarray(mask) == 0
+    # Sky-line residue (sky minus its running median); pixels where it is large
+    # are kept out of the fit.
     if sky is not None:
         sky = np.asarray(sky, dtype=np.float64)
         sky_lines = sky - _smooth(sky, 51)
     else:
         sky_lines = np.zeros_like(flux)
     snr = float(np.nanmedian(flux[good] / error[good])) if good.any() else 0.0
+    # Too faint or too few good pixels: return a failed fit (status 0).
     if good.sum() < 10 or snr < 10:
         blank = np.ones_like(flux)
         return TelluricStarFit(
             fiber, np.ones(3), snr, np.inf, 0, np.full(3, -1), blank, blank
         )
 
+    # Step 1: pick the best model of each species' grid against a rough
+    # continuum-normalized spectrum (minimum median |residual| over the
+    # absorbed pixels).
     continuum0 = np.maximum(_smooth(flux, 101), 1.0)
     normalized0 = flux / continuum0
     best = np.zeros(3, dtype=int)
@@ -171,6 +189,9 @@ def fit_telluric_star(
         best[species] = int(np.argmin(scores))
         selected[:, species] = models[:, species, best[species]]
 
+    # Step 2: iterate a continuum (running median of flux/transmission) and a
+    # least-squares fit of the three species scales, until the scales converge
+    # to 0.1%.
     scales = np.ones(3)
     continuum = continuum0
     fit_pixels = good
@@ -201,6 +222,7 @@ def fit_telluric_star(
         scales = result.x
         if change < 1e-3:
             break
+    # Reduced chi-square of the final fit over the fitted pixels.
     transmission = telluric_transmission(selected, scales)
     residual = (flux / continuum - transmission) / np.maximum(
         error / continuum, 0.02
@@ -219,51 +241,87 @@ def fit_spatial_scales(
     single: bool = False,
     reject_sigma: float = 2.5,
 ) -> list[TelluricSpatialFit]:
-    """Fit the plate-wide scale surfaces used by ``APTELLURIC``."""
+    """Fit the plate-wide scale surface of each species, as ``APTELLURIC``.
+
+    For each species (CH4, CO2, H2O) the per-star scale factors are fit with a
+    2D polynomial in the plate coordinates (zeta, eta): linear (3 terms) for
+    CH4 and CO2, quadratic (6 terms) for H2O when there are at least 10 stars,
+    and a constant for a single star.  Outliers beyond ``reject_sigma`` times
+    the IDL ``mad()`` of the residuals are removed and the surface refit.
+
+    As in IDL, the reported uncertainties are not covariance errors: the
+    scatter is ``sig = mad(zz - median(zz))`` of the stars kept, and the
+    parameter errors are ``[sig, 0, 0, ...]`` (IDL sets ``status=0`` before
+    its error refit, so it always takes this branch).  ``npoints`` is the
+    number of stars before rejection, as IDL stores it.
+
+    Parameters
+    ----------
+    zeta, eta : array_like
+        Plate coordinates of the stars, shape ``(nstar,)``.
+    scales : array_like
+        Fitted scale factors, shape ``(nstar, 3)``.
+    single : bool
+        One star only (``/single``): fit a constant.
+    reject_sigma : float
+        Outlier threshold in units of the residual ``mad()``.
+
+    Returns
+    -------
+    list of TelluricSpatialFit
+        One per species, in ``SPECIES`` order.
+
+    Raises
+    ------
+    ValueError
+        Too few stars, more than half of them outliers, or fewer than 4 left
+        after rejection (the cases where IDL returns an error).
+    """
 
     x = np.asarray(zeta, dtype=np.float64)
     y = np.asarray(eta, dtype=np.float64)
     values = np.asarray(scales, dtype=np.float64)
     if values.shape != (x.size, 3):
         raise ValueError("scales must have shape (nstar, 3)")
+    nstar = x.size
     output = []
     for species in range(3):
-        npars = 1 if single else (6 if species == 2 and x.size >= 10 else 3)
+        # Linear surface for CH4/CO2, quadratic for H2O; linear for <10 stars
+        npars = 1 if single else (6 if species == 2 and nstar >= 10 else 3)
         design = _spatial_basis(x, y, npars)
-        good = np.isfinite(values[:, species]) & np.all(
-            np.isfinite(design), axis=1
-        )
+        good = np.isfinite(values[:, species]) & np.all(np.isfinite(design), axis=1)
         if good.sum() < npars:
             raise ValueError(f"not enough stars to fit {SPECIES[species]}")
         coefficients, _, _, _ = np.linalg.lstsq(
             design[good], values[good, species], rcond=None
         )
+        # Reject outliers (IDL: sig = mad(diff); bd = |diff| > 2.5*sig) and refit
         residual = values[:, species] - design @ coefficients
-        scatter = _mad(residual[good])
-        if scatter > 0 and good.sum() > npars:
-            clipped = good & (np.abs(residual) <= reject_sigma * scatter)
-            if clipped.sum() >= npars:
-                good = clipped
-                coefficients, _, _, _ = np.linalg.lstsq(
-                    design[good], values[good, species], rcond=None
-                )
-                residual = values[:, species] - design @ coefficients
-                scatter = _mad(residual[good])
-        dof = good.sum() - npars
-        covariance = np.linalg.pinv(design[good].T @ design[good])
-        variance = (
-            np.sum(residual[good] ** 2) / dof
-            if dof > 0
-            else scatter**2
-        )
-        errors = np.sqrt(np.maximum(np.diag(covariance) * variance, 0))
+        sig = idl.mad(residual[good])
+        bad = good & (np.abs(residual) > reject_sigma * sig)
+        nbad = int(bad.sum())
+        if nbad > nstar // 2:
+            raise ValueError("More than half the fits are outliers!")
+        if nstar - nbad < 4 and npars > 1:
+            raise ValueError(
+                f"Not enough good telluric spectrum fits after rejection: {nstar - nbad}"
+            )
+        if nbad > 0:
+            good &= ~bad
+            coefficients, _, _, _ = np.linalg.lstsq(
+                design[good], values[good, species], rcond=None
+            )
+        # Scatter about the median, and the error vector IDL uses downstream
+        sig = idl.mad(values[good, species] - idl.median(values[good, species], even=True))
+        errors = np.zeros(npars)
+        errors[0] = sig
         output.append(
             TelluricSpatialFit(
                 SPECIES[species],
                 coefficients,
                 errors,
-                scatter,
-                int(good.sum()),
+                float(sig),
+                int(nstar),
                 1,
             )
         )
@@ -273,6 +331,9 @@ def fit_spatial_scales(
 def evaluate_spatial_scales(
     zeta: float, eta: float, fits: Sequence[TelluricSpatialFit]
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Species scale factors and their errors at plate position (zeta, eta)
+    from the spatial fits.
+    """
     scales = np.empty(3)
     errors = np.empty(3)
     for index, fit in enumerate(fits):
@@ -323,39 +384,6 @@ def apply_telluric_correction(
     )
 
 
-def _field(value: Any, name: str) -> Any:
-    if isinstance(value, Mapping):
-        for key in value:
-            if str(key).lower() == name.lower():
-                return value[key]
-    names = getattr(value, "colnames", None)
-    if names is None:
-        names = getattr(getattr(value, "dtype", None), "names", None)
-    if names is not None:
-        for key in names:
-            if str(key).lower() == name.lower():
-                return value[key]
-    for key in (name, name.lower(), name.upper()):
-        if hasattr(value, key):
-            return getattr(value, key)
-    raise ValueError(f"required field {name!r} is missing")
-
-
-def _set_field(value: Any, name: str, data: Any) -> None:
-    if isinstance(value, dict):
-        for key in value:
-            if str(key).lower() == name.lower():
-                value[key] = data
-                return
-        value[name] = data
-    else:
-        setattr(value, name, data)
-
-
-def _chips(frame: Any) -> list[Any]:
-    return [_field(frame, f"chip{letter}") for letter in "abc"]
-
-
 def normalize_preconvolved_models(
     models: Any, *, nfibers: int, npix: int
 ) -> np.ndarray:
@@ -400,15 +428,15 @@ def load_preconvolved_telluric(
 
     if len(files) != 3:
         raise ValueError("exactly three chip telluric files are required")
-    chips = _chips(frame)
-    nfibers, npix = np.asarray(_field(chips[0], "flux")).shape
+    chips = records.chips(frame)
+    nfibers, npix = np.asarray(records.get_field(chips[0], "flux")).shape
     selected_fibers = (
         np.arange(nfibers, dtype=int)
         if fibers is None
         else np.asarray(fibers, dtype=int)
     )
     altitude = 60.0
-    header = _field(chips[0], "header")
+    header = records.get_field(chips[0], "header")
     try:
         altitude = float(header.get("ALT", 60.0))
     except AttributeError:
@@ -459,7 +487,7 @@ def load_preconvolved_telluric(
             elif result.shape[-1] != nmodel:
                 raise ValueError("telluric files have inconsistent model counts")
             target_wavelength = np.asarray(
-                _field(chips[chip_index], "wavelength"), dtype=np.float64
+                records.get_field(chips[chip_index], "wavelength"), dtype=np.float64
             )
             for fiber in selected_fibers:
                 order = np.argsort(wavelength_grid[:, fiber])
@@ -494,11 +522,11 @@ def select_telluric_standards(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return plug-map rows and zero-based detector rows used by APTELLURIC."""
 
-    fiberdata = _field(plugmap, "fiberdata")
-    spectrograph = np.asarray(_field(fiberdata, "spectrographid"), dtype=int)
-    holetype = np.char.upper(np.asarray(_field(fiberdata, "holetype")).astype(str))
-    objtype = np.char.upper(np.asarray(_field(fiberdata, "objtype")).astype(str))
-    fiberid = np.asarray(_field(fiberdata, "fiberid"), dtype=int)
+    fiberdata = records.get_field(plugmap, "fiberdata")
+    spectrograph = np.asarray(records.get_field(fiberdata, "spectrographid"), dtype=int)
+    holetype = np.char.upper(np.asarray(records.get_field(fiberdata, "holetype")).astype(str))
+    objtype = np.char.upper(np.asarray(records.get_field(fiberdata, "objtype")).astype(str))
+    fiberid = np.asarray(records.get_field(fiberdata, "fiberid"), dtype=int)
     if starfitopt == 1:
         allowed = objtype == "HOT_STD"
     elif starfitopt == 2:
@@ -531,6 +559,12 @@ def select_telluric_standards(
 
 
 def _good_star_fits(fits: Sequence[TelluricStarFit]) -> np.ndarray:
+    """Select the telluric-star fits used for the spatial fit, as APTELLURIC.
+
+    Fits must have succeeded; stars whose reduced chi-square is more than 3
+    sigma (``mad()``, at least 1) above the median, or whose scales are more
+    than 4 ``mad()`` from the median, are dropped.
+    """
     status = np.asarray([fit.status for fit in fits])
     snr = np.asarray([fit.snr for fit in fits])
     rchisq = np.asarray([fit.rchisq for fit in fits])
@@ -539,9 +573,14 @@ def _good_star_fits(fits: Sequence[TelluricStarFit]) -> np.ndarray:
     if not valid.any():
         return valid
     medchi = np.median(rchisq[valid])
-    sigchi = max(_mad(rchisq[valid]), 1.0)
-    medscale = np.median(scales[valid], axis=0)
-    sigscale = np.median(np.abs(scales[valid] - medscale), axis=0)
+    # IDL: sig_rchisq = mad(rchisq) > 1.0; sigpar = mad(par, dim=2)
+    sigchi = max(idl.mad(rchisq[valid]), 1.0)
+    if valid.sum() >= 2:
+        medscale = np.median(scales[valid], axis=0)
+        sigscale = idl.mad(scales[valid], axis=0)
+    else:
+        medscale = scales[valid][0]
+        sigscale = np.full(3, 2.0)
     scale_ok = np.all(
         np.abs(scales - medscale)
         < 4 * np.maximum(sigscale, np.finfo(float).eps),
@@ -568,23 +607,28 @@ def telluric_correct_frame(
 ) -> TelluricFrameResult:
     """Run the native preconvolved-model APTELLURIC path on a full frame."""
 
+    # Output frame and blank TELLURIC/TELLURIC ERROR arrays (1 and 0).
     output = copy.deepcopy(frame) if copy_frame else frame
-    chips = _chips(output)
-    fluxes = [np.asarray(_field(chip, "flux")) for chip in chips]
+    chips = records.chips(output)
+    fluxes = [np.asarray(records.get_field(chip, "flux")) for chip in chips]
     nfibers, npix = fluxes[0].shape
     if any(flux.shape != (nfibers, npix) for flux in fluxes):
         raise ValueError("all chip flux arrays must share [fiber,pixel] shape")
     for chip in chips:
         for name in ("err", "mask", "sky"):
-            if np.asarray(_field(chip, name)).shape != (nfibers, npix):
+            if np.asarray(records.get_field(chip, name)).shape != (nfibers, npix):
                 raise ValueError(f"{name} must match the flux shape")
-        _set_field(chip, "telluric", np.ones((nfibers, npix), np.float32))
-        _set_field(chip, "telluricerr", np.zeros((nfibers, npix), np.float32))
+        records.set_field(chip, "telluric", np.ones((nfibers, npix), np.float32))
+        records.set_field(chip, "telluricerr", np.zeros((nfibers, npix), np.float32))
 
+    # Model grids sampled on each fiber's wavelengths and LSF, [fiber, pixel,
+    # species, model].
     models = normalize_preconvolved_models(
         preconvolved_models, nfibers=nfibers, npix=npix
     )
-    fiberdata = _field(plugmap, "fiberdata")
+    fiberdata = records.get_field(plugmap, "fiberdata")
+    # Telluric standards (hot stars) on the plate, as plugmap and detector
+    # rows.
     plug_rows, detector_rows = select_telluric_standards(
         plugmap,
         starfitopt=starfitopt,
@@ -597,7 +641,7 @@ def telluric_correct_frame(
             # IDL APTELLURIC: no telluric stars, /force set and fewer than two
             # stars with decent flux (e.g. an all-sky configuration):
             # "Cannot perform telluric correction", telluric = 1, no error.
-            magnitude = np.asarray(_field(fiberdata, "mag"), dtype=float)
+            magnitude = np.asarray(records.get_field(fiberdata, "mag"), dtype=float)
             nmag = magnitude.shape[1] if magnitude.ndim == 2 else 5
             tellstar = {
                 "im": np.int32(0),
@@ -613,23 +657,25 @@ def telluric_correct_frame(
                 "eta": np.zeros(nfibers, np.float32),
                 "mag": np.zeros((nfibers, nmag), np.float32),
             }
-            _set_field(output, "tellstar", tellstar)
+            records.set_field(output, "tellstar", tellstar)
             return TelluricFrameResult(output, tellstar, [], [])
         raise ValueError("not enough telluric standards")
 
+    # Fit every telluric star with the full model grids, all three chips
+    # joined.
     star_fits = []
     for detector in detector_rows:
         combined_flux = np.concatenate(
-            [np.asarray(_field(chip, "flux"))[detector] for chip in chips]
+            [np.asarray(records.get_field(chip, "flux"))[detector] for chip in chips]
         )
         combined_error = np.concatenate(
-            [np.asarray(_field(chip, "err"))[detector] for chip in chips]
+            [np.asarray(records.get_field(chip, "err"))[detector] for chip in chips]
         )
         combined_mask = np.concatenate(
-            [np.asarray(_field(chip, "mask"))[detector] for chip in chips]
+            [np.asarray(records.get_field(chip, "mask"))[detector] for chip in chips]
         )
         combined_sky = np.concatenate(
-            [np.asarray(_field(chip, "sky"))[detector] for chip in chips]
+            [np.asarray(records.get_field(chip, "sky"))[detector] for chip in chips]
         )
         star_fits.append(
             fit_telluric_star(
@@ -644,6 +690,8 @@ def telluric_correct_frame(
     successful = [fit for fit in star_fits if fit.status > 0]
     if not successful:
         raise ValueError("no good telluric spectrum fits")
+    # Adopt the median best model of each species over the stars and refit
+    # every star with only that model (IDL does the same second pass).
     best_model = np.rint(
         np.median(np.asarray([fit.best_model for fit in successful]), axis=0)
     ).astype(int)
@@ -656,16 +704,16 @@ def telluric_correct_frame(
         refitted = []
         for plug_row, detector in zip(plug_rows, detector_rows):
             combined_flux = np.concatenate(
-                [np.asarray(_field(chip, "flux"))[detector] for chip in chips]
+                [np.asarray(records.get_field(chip, "flux"))[detector] for chip in chips]
             )
             combined_error = np.concatenate(
-                [np.asarray(_field(chip, "err"))[detector] for chip in chips]
+                [np.asarray(records.get_field(chip, "err"))[detector] for chip in chips]
             )
             combined_mask = np.concatenate(
-                [np.asarray(_field(chip, "mask"))[detector] for chip in chips]
+                [np.asarray(records.get_field(chip, "mask"))[detector] for chip in chips]
             )
             combined_sky = np.concatenate(
-                [np.asarray(_field(chip, "sky"))[detector] for chip in chips]
+                [np.asarray(records.get_field(chip, "sky"))[detector] for chip in chips]
             )
             refitted.append(
                 fit_telluric_star(
@@ -679,12 +727,14 @@ def telluric_correct_frame(
             )
         star_fits = refitted
 
+    # Drop outlying star fits, then fit the scale of each species across the
+    # plate in (zeta, eta).
     good = _good_star_fits(star_fits)
     minimum = 1 if single else 4
     if good.sum() < minimum:
         raise ValueError(f"not enough good telluric spectrum fits: {good.sum()}")
-    zeta_all = np.asarray(_field(fiberdata, "zeta"), dtype=float)
-    eta_all = np.asarray(_field(fiberdata, "eta"), dtype=float)
+    zeta_all = np.asarray(records.get_field(fiberdata, "zeta"), dtype=float)
+    eta_all = np.asarray(records.get_field(fiberdata, "eta"), dtype=float)
     fit_scales = np.asarray([fit.scale for fit in star_fits])
     spatial_fits = fit_spatial_scales(
         zeta_all[plug_rows][good],
@@ -693,12 +743,13 @@ def telluric_correct_frame(
         single=single,
     )
 
-    fiberid = np.asarray(_field(fiberdata, "fiberid"), dtype=int)
-    spectrograph = np.asarray(_field(fiberdata, "spectrographid"), dtype=int)
-    objtype = np.char.upper(np.asarray(_field(fiberdata, "objtype")).astype(str))
-    magnitude = np.asarray(_field(fiberdata, "mag"), dtype=float)
-    mjd = int(np.asarray(_field(plugmap, "mjd")).ravel()[0])
+    fiberid = np.asarray(records.get_field(fiberdata, "fiberid"), dtype=int)
+    spectrograph = np.asarray(records.get_field(fiberdata, "spectrographid"), dtype=int)
+    objtype = np.char.upper(np.asarray(records.get_field(fiberdata, "objtype")).astype(str))
+    magnitude = np.asarray(records.get_field(fiberdata, "mag"), dtype=float)
+    mjd = int(np.asarray(records.get_field(plugmap, "mjd")).ravel()[0])
     fpi = (87, 218) if telescope.lower() == "lco25m" else (75, 225)
+    # apTellstar summary of this frame, filled below.
     tellstar = {
         "im": np.int32(0),
         "scale": np.zeros((nfibers, 3), np.float32),
@@ -713,15 +764,20 @@ def telluric_correct_frame(
         "eta": np.zeros(nfibers, np.float32),
         "mag": np.zeros((nfibers, magnitude.shape[1]), np.float32),
     }
+    # Spatial-fit coefficients and errors go to the TLPR/TLER header cards.
     for species, fit in enumerate(spatial_fits):
         tellstar["fitpars"][species, : fit.coefficients.size] = fit.coefficients
         for chip in chips:
-            header = _field(chip, "header")
-            for coefficient, value in enumerate(fit.coefficients):
-                header[f"TLPR{species + 1}_{coefficient + 1}"] = float(value)
-                header[f"TLER{species + 1}_{coefficient + 1}"] = float(
-                    fit.errors[coefficient]
-                )
+            header = records.get_field(chip, "header")
+            # IDL stores the fit in maxpars=6 slots and writes all of them,
+            # zero-padded for the 3-term species.
+            pars = np.zeros(6)
+            pars[: fit.coefficients.size] = fit.coefficients
+            perrs = np.zeros(6)
+            perrs[: fit.errors.size] = fit.errors
+            for coefficient in range(6):
+                header[f"TLPR{species + 1}_{coefficient + 1}"] = float(pars[coefficient])
+                header[f"TLER{species + 1}_{coefficient + 1}"] = float(perrs[coefficient])
             try:
                 header.add_history(
                     f"APTELLURIC: {fit.species} spatial fit "
@@ -741,6 +797,9 @@ def telluric_correct_frame(
         tellstar["rchisq"][fit.fiber] = fit.rchisq
         tellstar["status"][fit.fiber] = fit.status
 
+    # Correct every non-sky fiber of the APOGEE spectrograph (the FPI fibers
+    # are skipped after MJD 59556) with the models and the scales evaluated at
+    # its plate position.
     row_by_detector = {
         300 - int(fid): row
         for row, fid in enumerate(fiberid)
@@ -759,10 +818,10 @@ def telluric_correct_frame(
             axis=1,
         )
         combined_flux = np.concatenate(
-            [np.asarray(_field(chip, "flux"))[detector] for chip in chips]
+            [np.asarray(records.get_field(chip, "flux"))[detector] for chip in chips]
         )
         combined_error = np.concatenate(
-            [np.asarray(_field(chip, "err"))[detector] for chip in chips]
+            [np.asarray(records.get_field(chip, "err"))[detector] for chip in chips]
         )
         corrected = apply_telluric_correction(
             combined_flux,
@@ -778,16 +837,18 @@ def telluric_correct_frame(
         tellstar["mag"][detector] = magnitude[plug_row]
         for chip_index, chip in enumerate(chips):
             section = slice(chip_index * npix, (chip_index + 1) * npix)
-            np.asarray(_field(chip, "flux"))[detector] = corrected.flux[section]
-            np.asarray(_field(chip, "err"))[detector] = corrected.error[section]
-            np.asarray(_field(chip, "telluric"))[detector] = corrected.transmission[
+            np.asarray(records.get_field(chip, "flux"))[detector] = corrected.flux[section]
+            np.asarray(records.get_field(chip, "err"))[detector] = corrected.error[section]
+            np.asarray(records.get_field(chip, "telluric"))[detector] = corrected.transmission[
                 section
             ]
-            np.asarray(_field(chip, "telluricerr"))[
+            np.asarray(records.get_field(chip, "telluricerr"))[
                 detector
             ] = corrected.transmission_error[section]
+            # Flag pixels in deep telluric absorption (smoothed transmission <
+            # 0.9).
             deep = _smooth(corrected.transmission[section], 5) < 0.9
-            mask = np.asarray(_field(chip, "mask"))
+            mask = np.asarray(records.get_field(chip, "mask"))
             mask[detector, deep] |= TELLURIC_BIT
-    _set_field(output, "tellstar", tellstar)
+    records.set_field(output, "tellstar", tellstar)
     return TelluricFrameResult(output, tellstar, star_fits, spatial_fits)

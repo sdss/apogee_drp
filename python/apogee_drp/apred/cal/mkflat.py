@@ -1,16 +1,13 @@
 """Build APOGEE superflat calibration products."""
 
-import getpass
 import os
-import platform
-import socket
-from datetime import datetime
 
 import numpy as np
 from astropy.io import fits
 from scipy.ndimage import binary_dilation, uniform_filter
 
 from ...utils import apload, lock, utils
+from ...utils import provenance
 from ...utils.bitmask import PixelBitMask
 from .. import ap3d
 from .flathtml import flathtml
@@ -245,25 +242,10 @@ def _combine_flat_frames(load, images, nrep):
 
 def _add_provenance(header, darkfile, flatid):
     """Add calibration and software provenance to a FITS header."""
-    header["DARKFILE"] = (os.path.basename(darkfile), "dark file")
-    header["FLATID"] = (int(flatid), "flat calibration ID")
-
-    gitvers = utils.software_version()
-    softvers = utils.reduction_version()
-    header["V_APRED"] = (gitvers, "apogee software version")
-    header["APRED"] = (softvers, "apogee reduction version")
-
-    module = __name__.split(".")[-1]
-    header.add_history(
-        f"{module}: "
-        + datetime.now().astimezone().strftime("%a %b %d %H:%M:%S %Y")
-    )
-    header.add_history(f"{module}: {getpass.getuser()} on {socket.gethostname()}")
-    header.add_history(
-        f"{module}: Python {platform.python_version()} "
-        f"{platform.system().lower()} {platform.machine()}"
-    )
-    header.add_history(f"{module}: APOGEE Reduction Pipeline Version: {softvers}")
+    provenance.add_provenance(header, __name__.split(".")[-1], {
+        "DARKFILE": (os.path.basename(darkfile), "dark file"),
+        "FLATID": (int(flatid), "flat calibration ID"),
+    })
 
 
 def mkflat(images,apred="daily",telescope="apo25m",detid=None,darkid=None,
