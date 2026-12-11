@@ -1176,13 +1176,13 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
             rvtab['autoccf'] = rvtab['autoccf'][:,gdccf]
             apstar.comb_rvtab = rvtab
         except ValueError as err:
-            logger.error('Exception raised in visitcomb RV for: ', apstar.header['FIELD'],apstar.header['OBJID'])
+            logger.error('Exception raised in visitcomb RV fit for: %s %s', apstar.header.get('FIELD'), apstar.header.get('OBJID'))
             logger.error("ValueError: {0}".format(err))
         except RuntimeError as err:
-            logger.error('Exception raised in visitcomb RV for: ', apstar.header['FIELD'],apstar.header['OBJID'])
+            logger.error('Exception raised in visitcomb RV fit for: %s %s', apstar.header.get('FIELD'), apstar.header.get('OBJID'))
             logger.error("Runtime error: {0}".format(err))
         except: 
-            logger.error('Exception raised in visitcomb RV fit for: ',apstar.header['FIELD'],apstar.header['OBJID'])
+            logger.error('Exception raised in visitcomb RV fit for: %s %s', apstar.header.get('FIELD'), apstar.header.get('OBJID'))
             
     # Write the spectrum to file
     if write:

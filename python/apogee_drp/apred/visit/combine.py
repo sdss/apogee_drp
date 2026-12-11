@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import copy
+import functools
 from pathlib import Path
 from typing import Any
 
@@ -364,6 +365,56 @@ def pix2wave(pixels: Any, coefficients: Any) -> np.ndarray:
     return sine + polynomial
 
 
+def _idl_medfilt_edge2(values: np.ndarray, width: int) -> np.ndarray:
+    """IDL ``MEDFILT1D(values, width, EDGE_COPY=2)``.
+
+    Interior pixels are a plain running median.  Within half a window of
+    either end IDL fills the window by reusing the first (last) pixels, so a
+    run of bad values at the chip edge cannot take over the median, as it
+    does when the edge value is replicated.
+    """
+    n = values.size
+    result = median_filter(values, size=width, mode="nearest")
+    half = width // 2
+    if width < 3 or n < width:
+        return result
+    left, right = _medfilt_edge_index(n, width)
+    result[:half] = np.median(values[left], axis=1)
+    result[n - (width - half):] = np.median(values[right], axis=1)
+    return result
+
+
+@functools.lru_cache(maxsize=8)
+def _medfilt_edge_index(n: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Index windows of IDL MEDFILT1D EDGE_COPY=2 for the edge pixels."""
+    half = width // 2
+    tail = width - half
+    # Left edge, i < half: values[0:ngood+1] + values[0:nleft], ngood = i+half+1
+    left = np.asarray([
+        np.concatenate((np.arange(i + half + 2), np.arange(width - (i + half + 1))))
+        for i in range(half)])
+    # Right edge, i >= n-tail: values[i-half:n] + values[n-nleft:n]
+    right = []
+    for i in range(n - tail, n):
+        start = i - half
+        nleft = width - (n - start)
+        right.append(np.concatenate((np.arange(start, n), np.arange(n - nleft, n))))
+    return left, np.asarray(right)
+
+
+def _idl_smooth(values: np.ndarray, width: int) -> np.ndarray:
+    """IDL ``SMOOTH(values, width)``: boxcar of odd width (even widths are
+    increased by one); the edge points within half a box are left unchanged."""
+    width = width + 1 if width % 2 == 0 else width
+    n = values.size
+    if width < 3 or n < width:
+        return values.copy()
+    half = width // 2
+    result = values.copy()
+    result[half:n - half] = uniform_filter1d(values, size=width)[half:n - half]
+    return result
+
+
 def estimate_continuum(
     flux: Any,
     mask: Any | None = None,
@@ -371,6 +422,7 @@ def estimate_continuum(
     bad_mask: int = 0,
     median_width: int = 501,
     smooth_width: int = 100,
+    positive: bool = True,
 ) -> np.ndarray:
     """Approximate IDL ``SMOOTH(MEDFILT1D(...,501,EDGE=2),100,/NAN)``.
 
@@ -394,10 +446,9 @@ def estimate_continuum(
     # IDL requires odd MEDFILT width.  Reduce it for short synthetic spectra.
     width = min(int(median_width), work.size if work.size % 2 else work.size - 1)
     width = max(width, 1)
-    continuum = median_filter(work, size=width, mode="nearest")
-    swidth = min(max(int(smooth_width), 1), work.size)
-    continuum = uniform_filter1d(continuum, size=swidth, mode="nearest")
-    if np.any(continuum < 0):
+    continuum = _idl_medfilt_edge2(work, width)
+    continuum = _idl_smooth(continuum, int(smooth_width))
+    if positive and np.any(continuum < 0):
         continuum = np.ones_like(continuum)
     return np.asarray(continuum, dtype=dtype)
 
@@ -539,15 +590,30 @@ def interlace_frame_pair(
             f1, f2 = chip1.flux[ifiber].copy(), chip2.flux[ifiber].copy()
             e1, e2 = chip1.err[ifiber].copy(), chip2.err[ifiber].copy()
             m1, m2 = chip1.mask[ifiber], chip2.mask[ifiber]
-            scale1 = scale2 = None
-            if types[ifiber].strip() != "SKY" and not no_scale:
-                scale1 = estimate_continuum(f1, m1, bad_mask=bad_mask)
-                scale2 = estimate_continuum(f2, m2, bad_mask=bad_mask)
+            if median_scale:
+                # APDITHERCOMB /median, on every fiber (sky included): bad
+                # pixels get the smoothed flux AND the smoothed error, so
+                # BADERR does not leak into neighbours through the sinc
+                # interpolation.  (IDL gives frame 2 frame 1's smoothed
+                # error, a tmperr/temperr typo; each frame's own is used.)
+                scale1 = estimate_continuum(f1, m1, bad_mask=bad_mask, positive=False)
+                scale2 = estimate_continuum(f2, m2, bad_mask=bad_mask, positive=False)
                 bad1 = (m1.astype(np.int64) & bad_mask) != 0
                 bad2 = (m2.astype(np.int64) & bad_mask) != 0
-                if median_scale:
-                    f1[bad1] = scale1[bad1]
-                    f2[bad2] = scale2[bad2]
+                f1[bad1] = scale1[bad1]
+                e1[bad1] = estimate_continuum(e1, positive=False)[bad1]
+                f2[bad2] = scale2[bad2]
+                e2[bad2] = estimate_continuum(e2, positive=False)[bad2]
+            else:
+                scale1 = estimate_continuum(f1, m1, bad_mask=bad_mask, positive=False)
+                scale2 = estimate_continuum(f2, m2, bad_mask=bad_mask, positive=False)
+            # IDL: if either scale goes negative, both become 1
+            if np.any(scale1 < 0) or np.any(scale2 < 0):
+                scale1 = np.ones_like(scale1)
+                scale2 = np.ones_like(scale2)
+            if types[ifiber].strip() == "SKY" or no_scale:
+                scale1 = scale2 = None      # sky fibers are not normalized
+            else:
                 f1 /= scale1
                 e1 /= scale1
                 f2 /= scale2
@@ -575,10 +641,12 @@ def interlace_frame_pair(
             )
             bad = (outchip.mask[ifiber].astype(np.int64) & bad_mask) != 0
             outchip.err[ifiber, bad] *= 10
+            # VERY_NEGATIVE (bit 15, the int16 sign bit).  Set it by value:
+            # the mask is big-endian when read from FITS, and a uint16 view
+            # of it set bit 7 (NOSKY) instead.
             negative = outchip.flux[ifiber] < -5 * outchip.err[ifiber]
             if np.any(negative):
-                unsigned = outchip.mask[ifiber].view(np.uint16)
-                unsigned[negative] |= np.uint16(1 << 15)
+                outchip.mask[ifiber, negative] |= np.int16(-32768)
 
             wcoef1, wcoef2 = chip1.wcoef[ifiber], chip2.wcoef[ifiber]
             y = np.arange(npix, dtype=np.float64)
