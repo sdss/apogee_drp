@@ -20,8 +20,7 @@ CHIPS = ("a", "b", "c")
 class ChipFrame:
     """Spectra and calibrations of one chip (a, b or c) of one frame.
 
-    Supports dict-style access (``chip["flux"]``, ``chip.get("sky")``);
-    ``error`` is an alias of ``err`` (IDL spelling).
+    ``error`` is an alias of ``err`` (the IDL spelling).
 
     Attributes
     ----------
@@ -39,6 +38,8 @@ class ChipFrame:
         Wavelengths in Angstroms (vacuum).
     sky, skyerr : ndarray, optional
         Sky spectrum subtracted, and its error.
+    skyscale : float, optional
+        Scale applied to the sky spectrum by the sky subtraction.
     telluric, telluricerr : ndarray, optional
         Telluric absorption divided out, and its error.
     wcoef : ndarray, shape (nfiber, ncoef), optional
@@ -66,19 +67,7 @@ class ChipFrame:
     wavefile: str | None = None
     lsffile: str | None = None
     wave_dir: str | None = None
-
-    def __getitem__(self, key: str) -> Any:
-        """Dict-style access to a field (``error`` is an alias of ``err``)."""
-        return getattr(self, "err" if key == "error" else key)
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        """Dict-style assignment to a field (``error`` is an alias of ``err``).
-        """
-        setattr(self, "err" if key == "error" else key, value)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        """Return a field, or ``default`` if the chip has no such attribute."""
-        return getattr(self, "err" if key == "error" else key, default)
+    skyscale: float | None = None
 
     @property
     def error(self) -> np.ndarray:
@@ -105,16 +94,18 @@ class ChipFrame:
 class VisitFrame:
     """One exposure, or a combined visit, on the three chips.
 
-    Index it with a chip letter or number (``frame["a"]``, ``frame[0]``,
-    ``frame["chipa"]``), a field name, or a key of ``metadata``.
-    Iterating gives the chips in order a, b, c.
+    Iterating gives the chips in order a, b, c; :meth:`chip` returns one
+    chip by letter or index.  The header helpers (:meth:`header_value`,
+    :meth:`add_header`, :meth:`add_history`) work on the chip headers.
 
     Attributes
     ----------
     chipa, chipb, chipc : ChipFrame
         The chips; a is the reddest, c the bluest.
-    shift : dict or astropy.table.Table
-        Dither-shift result (the SHIFT table of an apCframe).
+    shift : dict
+        Dither-shift result, the SHIFT table of an apCframe: ``type``,
+        ``shiftfit`` (2), ``shifterr``, ``chipshift`` (3, 2) and
+        ``chipfit`` (4).  Empty if not measured.
     tellstar : optional
         Telluric-star fit results of the exposure.
     metadata : dict
@@ -132,35 +123,19 @@ class VisitFrame:
         """Iterate over the chips in a, b, c order."""
         return iter((self.chipa, self.chipb, self.chipc))
 
-    def __getitem__(self, key: str | int) -> Any:
-        """Access a chip (by index, letter or ``chipX``), a field, or a
-        metadata entry.
-        """
-        if isinstance(key, int):
-            return self.chip(CHIPS[key])
-        if key in CHIPS:
-            return self.chip(key)
-        if key.startswith("chip") and key[-1] in CHIPS:
-            return self.chip(key[-1])
-        if hasattr(self, key):
-            return getattr(self, key)
-        return self.metadata[key]
+    def header_value(self, keyword: str, default: Any = None) -> Any:
+        """Return a keyword from the chip-a header, or ``default``."""
+        return self.chipa.header.get(keyword, default)
 
-    def __setitem__(self, key: str, value: Any) -> None:
-        """Set a chip, a field or a metadata entry."""
-        if key.startswith("chip") and key[-1] in CHIPS:
-            setattr(self, key, value)
-        elif hasattr(self, key):
-            setattr(self, key, value)
-        else:
-            self.metadata[key] = value
+    def add_header(self, keyword: str, value: Any, comment: str | None = None) -> None:
+        """Set a keyword in all three chip headers."""
+        for chip in self:
+            chip.header[keyword] = (value, comment) if comment else value
 
-    def get(self, key: str, default: Any = None) -> Any:
-        """Return ``self[key]`` or ``default``."""
-        try:
-            return self[key]
-        except (KeyError, AttributeError):
-            return default
+    def add_history(self, text: str) -> None:
+        """Add a HISTORY line to all three chip headers."""
+        for chip in self:
+            chip.header.add_history(text)
 
     def chip(self, chip: str | int) -> ChipFrame:
         """Return a chip by letter or zero-based index."""

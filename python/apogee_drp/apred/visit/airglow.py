@@ -429,8 +429,7 @@ def fit_sky_lines(
     lines : list of AirglowLine
         Line list.
     field : callable
-        ``field(chip, name)`` returns a chip array (e.g.
-        :func:`apogee_drp.utils.records.get_field`).
+        ``field(chip, name)`` returns a chip array (e.g. :func:`getattr`).
 
     Returns
     -------

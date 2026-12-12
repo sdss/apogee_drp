@@ -13,15 +13,19 @@ def chip(value=1.0, nfiber=2, npix=4):
 def test_visit_frame_accesses_chips_by_name_and_index():
     frame = VisitFrame(chip(1), chip(2), chip(3))
     assert frame.chip("b") is frame.chipb
-    assert frame[2] is frame.chipc
-    assert frame["chipa"] is frame.chipa
+    assert frame.chip(2) is frame.chipc
+    assert list(frame) == [frame.chipa, frame.chipb, frame.chipc]
 
 
-def test_visit_frame_preserves_extra_metadata():
+def test_visit_frame_header_helpers_set_all_chips():
     frame = VisitFrame(chip(), chip(), chip())
-    frame["plugmap"] = {"name": "test"}
-    assert frame.get("plugmap") == {"name": "test"}
-    assert frame.get("missing", 12) == 12
+    frame.add_header("DITHSH", 0.5)
+    frame.add_history("APDITHERSHIFT: test")
+    assert frame.header_value("DITHSH") == 0.5
+    assert frame.header_value("MISSING", 12) == 12
+    for value in frame:
+        assert value.header["DITHSH"] == 0.5
+        assert "APDITHERSHIFT: test" in str(value.header["HISTORY"])
 
 
 def test_visit_frame_converts_legacy_mapping():

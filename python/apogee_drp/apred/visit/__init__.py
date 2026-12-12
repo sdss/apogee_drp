@@ -1,35 +1,36 @@
-"""APOGEE visit reduction (ap1dvisit): ap1D exposures to apCframe, apPlate and apVisit.
+"""The steps of the visit reduction (ap1dvisit): ap1D exposures to apVisit spectra.
 
-Python port of IDL ``ap1dvisit.pro`` and its helpers.  Entry point:
-:func:`ap1dvisit` with an :class:`ApLoadVisitBackend` (what ``apred``
-runs).  The steps live in separate modules so each can be compared with
-its IDL routine:
+The driver is :func:`apogee_drp.apred.ap1dvisit.ap1dvisit` (what ``apred``
+runs).  This package holds the steps it calls, in pipeline order, so each
+can be compared with its IDL routine:
 
-==================  ==========================================  ======================
-Module              Does                                        IDL
-==================  ==========================================  ======================
-driver              Control flow, one plan                      ap1dvisit.pro
-apload_backend      File access via ApLoad, summary, database   (ap1dvisit.pro)
-backend             Numerical steps for a backend               -
-shift               Dither shift between exposures              apdithershift.pro
-dither              Pairing of dithered exposures               apditherpairs.pro
-combine             Interlacing and combination                 apdithercomb.pro
-flux                Approximate flux calibration                ap1dfluxing.pro
-io                  apCframe files                              apvisit_outcframe.pro
-output              apPlate and apVisit files                   apvisit_output.pro
-models              VisitFrame and ChipFrame                    -
-==================  ==========================================  ======================
-
-Sky subtraction and telluric correction are in :mod:`apogee_drp.apred.sky`.
+==========  ===============================================  =====================
+Module      Does                                             IDL
+==========  ===============================================  =====================
+visit       Visit settings and file names from the apPlan    ap1dvisit.pro
+models      VisitFrame and ChipFrame                         -
+read        Read plugmap, ap1D, calibrations, apCframe       ap1dvisit.pro
+shift       Dither shift between exposures                   apdithershift.pro
+sky         Sky subtraction                                  apskysub.pro
+airglow     Airglow line model (alternative sky method)      -
+telluric    Telluric correction                              aptelluric.pro
+io          apCframe files                                   apvisit_outcframe.pro
+dither      Exposure shifts and dither pairs                 apditherpairs.pro
+combine     Interlacing and combination                      apdithercomb.pro
+flux        Approximate flux calibration                     ap1dfluxing.pro
+output      apPlate and apVisit files                        apvisit_output.pro
+summary     apVisitSum, apTellstar and database rows         ap1dvisit.pro
+==========  ===============================================  =====================
 
 Examples
 --------
->>> from apogee_drp.apred.visit import ap1dvisit, ApLoadVisitBackend
->>> backend = ApLoadVisitBackend(apred="daily", telescope="apo25m")   # doctest: +SKIP
->>> ap1dvisit("apPlan-12345-61377.yaml", backend)      # doctest: +SKIP
+>>> from apogee_drp.apred.ap1dvisit import ap1dvisit
+>>> ap1dvisit("apPlan-12345-61377.yaml", ingest=True)      # doctest: +SKIP
 """
 
-from .dither import DitherPair, dither_pairs, find_dither_pairs
+from .models import ChipFrame, VisitFrame
+from .visit import Visit
+from .dither import DitherPair, ShiftRecord, dither_pairs, find_dither_pairs
 from .combine import (
     CombinedSpectrum,
     combine_pair_frames,
@@ -42,20 +43,11 @@ from .combine import (
     interlace_pair,
     sinc_interlaced,
 )
-from .driver import (
-    FrameFailure,
-    PlanFailure,
-    ShiftRecord,
-    VisitBackend,
-    VisitResult,
-    ap1dvisit,
-)
 from .io import BADERR, read_cframes, write_cframes
-from .models import ChipFrame, VisitFrame
-from .backend import NativeVisitBackendMixin
-from .apload_backend import ApLoadVisitBackend
 from .flux import BADMASK, H_ZEROPOINT_FLAMBDA, flux_calibrate
 from .shift import DitherShiftResult, LinePeak, dither_shift
+from .sky import SkyMetrics, sky_subtract
+from .telluric import load_preconvolved_telluric, telluric_correct_frame
 from .output import (
     VisitProductResult,
     build_visit_hdul,
@@ -66,22 +58,17 @@ from .output import (
 __all__ = [
     "BADERR",
     "BADMASK",
-    "CombinedSpectrum",
     "ChipFrame",
+    "CombinedSpectrum",
     "DitherPair",
     "DitherShiftResult",
-    "FrameFailure",
     "H_ZEROPOINT_FLAMBDA",
-    "PlanFailure",
     "LinePeak",
-    "NativeVisitBackendMixin",
-    "ApLoadVisitBackend",
     "ShiftRecord",
-    "VisitBackend",
+    "SkyMetrics",
+    "Visit",
     "VisitFrame",
     "VisitProductResult",
-    "VisitResult",
-    "ap1dvisit",
     "build_visit_hdul",
     "combine_pair_frames",
     "combine_spectra",
@@ -89,14 +76,17 @@ __all__ = [
     "convert_wcoef_to_half_pixel",
     "dither_combine",
     "dither_pairs",
-    "find_dither_pairs",
     "dither_shift",
     "estimate_continuum",
+    "find_dither_pairs",
     "flux_calibrate",
     "interlace_frame_pair",
     "interlace_pair",
+    "load_preconvolved_telluric",
     "read_cframes",
     "sinc_interlaced",
+    "sky_subtract",
+    "telluric_correct_frame",
     "write_cframes",
     "write_plate_products",
     "write_visit_products",

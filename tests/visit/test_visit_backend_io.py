@@ -27,7 +27,7 @@ def _frame():
             "lsfcoef": np.arange(12.0).reshape(2, 6),
         }
     frame["chipa"]["err"][0, 0] = np.nan
-    return frame
+    return VisitFrame.from_mapping(frame)
 
 
 def test_cframe_hdu_contract_and_roundtrip(tmp_path):
@@ -60,5 +60,5 @@ def test_cframe_hdu_contract_and_roundtrip(tmp_path):
     restored = read_cframes(files)
     assert isinstance(restored, VisitFrame)
     np.testing.assert_array_equal(
-        restored["chipb"]["flux"], _frame()["chipb"]["flux"]
+        restored.chipb.flux, _frame().chipb.flux
     )

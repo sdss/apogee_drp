@@ -27,7 +27,8 @@ from scipy.optimize import least_squares, minimize_scalar
 
 from ...utils import idl
 from ...utils.bitmask import PixelBitMask
-from ...utils import records
+
+from .models import VisitFrame
 
 SPECIES = ("CH4", "CO2", "H2O")
 TELLURIC_BIT = int(PixelBitMask().getval("SIG_TELLURIC"))
@@ -138,7 +139,7 @@ class TelluricFrameResult:
 
     Attributes
     ----------
-    frame : VisitFrame or dict
+    frame : VisitFrame
         Corrected exposure, with ``telluric`` and ``telluricerr`` arrays.
     tellstar : dict
         Summary for the apTellstar file and the apCframe TELLURIC table:
@@ -150,7 +151,7 @@ class TelluricFrameResult:
     spatial_fits : list of TelluricSpatialFit
         One per species.
     """
-    frame: Any
+    frame: VisitFrame
     tellstar: dict[str, Any]
     star_fits: list[TelluricStarFit]
     spatial_fits: list[TelluricSpatialFit]
@@ -580,7 +581,7 @@ def normalize_preconvolved_models(
 
 def load_preconvolved_telluric(
     files: Sequence[str],
-    frame: Any,
+    frame: VisitFrame,
     *,
     fibers: Any | None = None,
 ) -> np.ndarray:
@@ -599,7 +600,7 @@ def load_preconvolved_telluric(
     ----------
     files : sequence of str
         apTelluric files of chips a, b, c.
-    frame : VisitFrame or dict
+    frame : VisitFrame
         Exposure with flux, wavelength and header per chip.
     fibers : array-like of int, optional, keyword-only
         Detector rows to fill.  Default all; others are left at 1.
@@ -619,15 +620,15 @@ def load_preconvolved_telluric(
 
     if len(files) != 3:
         raise ValueError("exactly three chip telluric files are required")
-    chips = records.chips(frame)
-    nfibers, npix = np.asarray(records.get_field(chips[0], "flux")).shape
+    chips = list(frame)
+    nfibers, npix = np.asarray(chips[0].flux).shape
     selected_fibers = (
         np.arange(nfibers, dtype=int)
         if fibers is None
         else np.asarray(fibers, dtype=int)
     )
     altitude = 60.0
-    header = records.get_field(chips[0], "header")
+    header = chips[0].header
     try:
         altitude = float(header.get("ALT", 60.0))
     except AttributeError:
@@ -678,7 +679,7 @@ def load_preconvolved_telluric(
             elif result.shape[-1] != nmodel:
                 raise ValueError("telluric files have inconsistent model counts")
             target_wavelength = np.asarray(
-                records.get_field(chips[chip_index], "wavelength"), dtype=np.float64
+                chips[chip_index].wavelength, dtype=np.float64
             )
             for fiber in selected_fibers:
                 order = np.argsort(wavelength_grid[:, fiber])
@@ -720,7 +721,7 @@ def select_telluric_standards(
 
     Parameters
     ----------
-    plugmap : dict or object
+    plugmap : dict
         Plugmap with ``fiberdata``.
     starfitopt : {1, 2}, optional, keyword-only
         Which stars, see above.  Default 1.
@@ -743,11 +744,11 @@ def select_telluric_standards(
         If ``starfitopt`` is not 1 or 2.
     """
 
-    fiberdata = records.get_field(plugmap, "fiberdata")
-    spectrograph = np.asarray(records.get_field(fiberdata, "spectrographid"), dtype=int)
-    holetype = np.char.upper(np.asarray(records.get_field(fiberdata, "holetype")).astype(str))
-    objtype = np.char.upper(np.asarray(records.get_field(fiberdata, "objtype")).astype(str))
-    fiberid = np.asarray(records.get_field(fiberdata, "fiberid"), dtype=int)
+    fiberdata = plugmap["fiberdata"]
+    spectrograph = np.asarray(fiberdata["spectrographid"], dtype=int)
+    holetype = np.char.upper(np.asarray(fiberdata["holetype"]).astype(str))
+    objtype = np.char.upper(np.asarray(fiberdata["objtype"]).astype(str))
+    fiberid = np.asarray(fiberdata["fiberid"], dtype=int)
     if starfitopt == 1:
         allowed = objtype == "HOT_STD"
     elif starfitopt == 2:
@@ -816,7 +817,7 @@ def _good_star_fits(fits: Sequence[TelluricStarFit]) -> np.ndarray:
 
 
 def telluric_correct_frame(
-    frame: Any,
+    frame: VisitFrame,
     plugmap: Any,
     preconvolved_models: Any,
     *,
@@ -847,10 +848,10 @@ def telluric_correct_frame(
 
     Parameters
     ----------
-    frame : VisitFrame or dict
+    frame : VisitFrame
         Sky-subtracted exposure: flux, err, mask, sky, wavelength and
         header per chip.
-    plugmap : dict or object
+    plugmap : dict
         Plugmap with ``mjd`` and ``fiberdata`` (including zeta, eta, mag).
     preconvolved_models : array-like
         Model transmissions at the frame's pixels, from
@@ -883,24 +884,24 @@ def telluric_correct_frame(
 
     # Output frame and blank TELLURIC/TELLURIC ERROR arrays (1 and 0).
     output = copy.deepcopy(frame) if copy_frame else frame
-    chips = records.chips(output)
-    fluxes = [np.asarray(records.get_field(chip, "flux")) for chip in chips]
+    chips = list(output)
+    fluxes = [np.asarray(chip.flux) for chip in chips]
     nfibers, npix = fluxes[0].shape
     if any(flux.shape != (nfibers, npix) for flux in fluxes):
         raise ValueError("all chip flux arrays must share [fiber,pixel] shape")
     for chip in chips:
         for name in ("err", "mask", "sky"):
-            if np.asarray(records.get_field(chip, name)).shape != (nfibers, npix):
+            if np.asarray(getattr(chip, name)).shape != (nfibers, npix):
                 raise ValueError(f"{name} must match the flux shape")
-        records.set_field(chip, "telluric", np.ones((nfibers, npix), np.float32))
-        records.set_field(chip, "telluricerr", np.zeros((nfibers, npix), np.float32))
+        chip.telluric = np.ones((nfibers, npix), np.float32)
+        chip.telluricerr = np.zeros((nfibers, npix), np.float32)
 
     # Model grids sampled on each fiber's wavelengths and LSF, [fiber, pixel,
     # species, model].
     models = normalize_preconvolved_models(
         preconvolved_models, nfibers=nfibers, npix=npix
     )
-    fiberdata = records.get_field(plugmap, "fiberdata")
+    fiberdata = plugmap["fiberdata"]
     # Telluric standards (hot stars) on the plate, as plugmap and detector
     # rows.
     plug_rows, detector_rows = select_telluric_standards(
@@ -915,7 +916,7 @@ def telluric_correct_frame(
             # IDL APTELLURIC: no telluric stars, /force set and fewer than two
             # stars with decent flux (e.g. an all-sky configuration):
             # "Cannot perform telluric correction", telluric = 1, no error.
-            magnitude = np.asarray(records.get_field(fiberdata, "mag"), dtype=float)
+            magnitude = np.asarray(fiberdata["mag"], dtype=float)
             nmag = magnitude.shape[1] if magnitude.ndim == 2 else 5
             tellstar = {
                 "im": np.int32(0),
@@ -931,7 +932,7 @@ def telluric_correct_frame(
                 "eta": np.zeros(nfibers, np.float32),
                 "mag": np.zeros((nfibers, nmag), np.float32),
             }
-            records.set_field(output, "tellstar", tellstar)
+            output.tellstar = tellstar
             return TelluricFrameResult(output, tellstar, [], [])
         raise ValueError("not enough telluric standards")
 
@@ -940,16 +941,16 @@ def telluric_correct_frame(
     star_fits = []
     for detector in detector_rows:
         combined_flux = np.concatenate(
-            [np.asarray(records.get_field(chip, "flux"))[detector] for chip in chips]
+            [np.asarray(chip.flux)[detector] for chip in chips]
         )
         combined_error = np.concatenate(
-            [np.asarray(records.get_field(chip, "err"))[detector] for chip in chips]
+            [np.asarray(chip.err)[detector] for chip in chips]
         )
         combined_mask = np.concatenate(
-            [np.asarray(records.get_field(chip, "mask"))[detector] for chip in chips]
+            [np.asarray(chip.mask)[detector] for chip in chips]
         )
         combined_sky = np.concatenate(
-            [np.asarray(records.get_field(chip, "sky"))[detector] for chip in chips]
+            [np.asarray(chip.sky)[detector] for chip in chips]
         )
         star_fits.append(
             fit_telluric_star(
@@ -978,16 +979,16 @@ def telluric_correct_frame(
         refitted = []
         for plug_row, detector in zip(plug_rows, detector_rows):
             combined_flux = np.concatenate(
-                [np.asarray(records.get_field(chip, "flux"))[detector] for chip in chips]
+                [np.asarray(chip.flux)[detector] for chip in chips]
             )
             combined_error = np.concatenate(
-                [np.asarray(records.get_field(chip, "err"))[detector] for chip in chips]
+                [np.asarray(chip.err)[detector] for chip in chips]
             )
             combined_mask = np.concatenate(
-                [np.asarray(records.get_field(chip, "mask"))[detector] for chip in chips]
+                [np.asarray(chip.mask)[detector] for chip in chips]
             )
             combined_sky = np.concatenate(
-                [np.asarray(records.get_field(chip, "sky"))[detector] for chip in chips]
+                [np.asarray(chip.sky)[detector] for chip in chips]
             )
             refitted.append(
                 fit_telluric_star(
@@ -1007,8 +1008,8 @@ def telluric_correct_frame(
     minimum = 1 if single else 4
     if good.sum() < minimum:
         raise ValueError(f"not enough good telluric spectrum fits: {good.sum()}")
-    zeta_all = np.asarray(records.get_field(fiberdata, "zeta"), dtype=float)
-    eta_all = np.asarray(records.get_field(fiberdata, "eta"), dtype=float)
+    zeta_all = np.asarray(fiberdata["zeta"], dtype=float)
+    eta_all = np.asarray(fiberdata["eta"], dtype=float)
     fit_scales = np.asarray([fit.scale for fit in star_fits])
     spatial_fits = fit_spatial_scales(
         zeta_all[plug_rows][good],
@@ -1017,11 +1018,11 @@ def telluric_correct_frame(
         single=single,
     )
 
-    fiberid = np.asarray(records.get_field(fiberdata, "fiberid"), dtype=int)
-    spectrograph = np.asarray(records.get_field(fiberdata, "spectrographid"), dtype=int)
-    objtype = np.char.upper(np.asarray(records.get_field(fiberdata, "objtype")).astype(str))
-    magnitude = np.asarray(records.get_field(fiberdata, "mag"), dtype=float)
-    mjd = int(np.asarray(records.get_field(plugmap, "mjd")).ravel()[0])
+    fiberid = np.asarray(fiberdata["fiberid"], dtype=int)
+    spectrograph = np.asarray(fiberdata["spectrographid"], dtype=int)
+    objtype = np.char.upper(np.asarray(fiberdata["objtype"]).astype(str))
+    magnitude = np.asarray(fiberdata["mag"], dtype=float)
+    mjd = int(np.asarray(plugmap["mjd"]).ravel()[0])
     fpi = (87, 218) if telescope.lower() == "lco25m" else (75, 225)
     # apTellstar summary of this frame, filled below.
     tellstar = {
@@ -1042,7 +1043,7 @@ def telluric_correct_frame(
     for species, fit in enumerate(spatial_fits):
         tellstar["fitpars"][species, : fit.coefficients.size] = fit.coefficients
         for chip in chips:
-            header = records.get_field(chip, "header")
+            header = chip.header
             # IDL stores the fit in maxpars=6 slots and writes all of them,
             # zero-padded for the 3-term species.
             pars = np.zeros(6)
@@ -1092,10 +1093,10 @@ def telluric_correct_frame(
             axis=1,
         )
         combined_flux = np.concatenate(
-            [np.asarray(records.get_field(chip, "flux"))[detector] for chip in chips]
+            [np.asarray(chip.flux)[detector] for chip in chips]
         )
         combined_error = np.concatenate(
-            [np.asarray(records.get_field(chip, "err"))[detector] for chip in chips]
+            [np.asarray(chip.err)[detector] for chip in chips]
         )
         corrected = apply_telluric_correction(
             combined_flux,
@@ -1111,18 +1112,18 @@ def telluric_correct_frame(
         tellstar["mag"][detector] = magnitude[plug_row]
         for chip_index, chip in enumerate(chips):
             section = slice(chip_index * npix, (chip_index + 1) * npix)
-            np.asarray(records.get_field(chip, "flux"))[detector] = corrected.flux[section]
-            np.asarray(records.get_field(chip, "err"))[detector] = corrected.error[section]
-            np.asarray(records.get_field(chip, "telluric"))[detector] = corrected.transmission[
+            np.asarray(chip.flux)[detector] = corrected.flux[section]
+            np.asarray(chip.err)[detector] = corrected.error[section]
+            np.asarray(chip.telluric)[detector] = corrected.transmission[
                 section
             ]
-            np.asarray(records.get_field(chip, "telluricerr"))[
+            np.asarray(chip.telluricerr)[
                 detector
             ] = corrected.transmission_error[section]
             # Flag pixels in deep telluric absorption (smoothed transmission <
             # 0.9).
             deep = _smooth(corrected.transmission[section], 5) < 0.9
-            mask = np.asarray(records.get_field(chip, "mask"))
+            mask = np.asarray(chip.mask)
             mask[detector, deep] |= TELLURIC_BIT
-    records.set_field(output, "tellstar", tellstar)
+    output.tellstar = tellstar
     return TelluricFrameResult(output, tellstar, star_fits, spatial_fits)

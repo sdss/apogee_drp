@@ -4,6 +4,14 @@ apogee\_drp.apred package
 Submodules
 ----------
 
+apogee\_drp.apred.ap1dvisit module
+----------------------------------
+
+.. automodule:: apogee_drp.apred.ap1dvisit
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 apogee\_drp.apred.bc module
 ---------------------------
 
@@ -80,14 +88,6 @@ apogee\_drp.apred.rv module
 ---------------------------
 
 .. automodule:: apogee_drp.apred.rv
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.sky module
-----------------------------
-
-.. automodule:: apogee_drp.apred.sky
    :members:
    :undoc-members:
    :show-inheritance:

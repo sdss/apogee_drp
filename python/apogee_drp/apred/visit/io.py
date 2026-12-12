@@ -41,7 +41,6 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
-from ...utils import records
 
 from .models import ChipFrame, VisitFrame
 
@@ -307,18 +306,15 @@ def write_cframes(
 
     if len(outfiles) != 3:
         raise ValueError("outfiles must contain exactly three chip filenames")
-    tellstar = records.get_field(frame, "tellstar")
-    shift = records.get_field(frame, "shift")
-    fiberdata = records.get_field(plugmap, "fiberdata")
+    tellstar = frame.tellstar
+    shift = frame.shift
+    fiberdata = plugmap["fiberdata"]
     plugmeta = _plugmap_metadata(plugmap)
     written: list[str] = []
 
     for index, filename in enumerate(outfiles):
-        chip = records.chip(frame, index)
-        for field, *_ in IMAGE_EXTENSIONS:
-            records.get_field(chip, field)
-
-        header = _as_header(records.get_field(chip, "header"))
+        chip = frame.chip(index)
+        header = _as_header(chip.header)
         lead = "AP1DVISIT: "
         header.add_history(
             lead + datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -334,7 +330,7 @@ def write_cframes(
 
         hdus: list[fits.hdu.base.ExtensionHDU] = [fits.PrimaryHDU(header=header)]
         for field, dtype, extname, bunit in IMAGE_EXTENSIONS:
-            data = records.get_field(chip, field)
+            data = getattr(chip, field)
             if field == "err":
                 data = _clean_error(data)
             hdus.append(

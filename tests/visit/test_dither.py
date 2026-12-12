@@ -1,7 +1,7 @@
 import numpy as np
 
 from apogee_drp.apred.visit.dither import dither_pairs
-from apogee_drp.apred.visit.driver import ShiftRecord
+from apogee_drp.apred.visit.dither import ShiftRecord
 
 
 def _shifts(values, sn=None):

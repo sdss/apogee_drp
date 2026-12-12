@@ -60,15 +60,8 @@ if __name__ == '__main__' :
             subprocess.call(['ap2d','--planfile',planfile,'--clobber'])
         # ap1dvisit, with the visit rows loaded into the database
         if (bits & 4) != 0:
-            from apogee_drp.utils import plan as plan_utils
-            from apogee_drp.apred.visit.driver import ap1dvisit
-            from apogee_drp.apred.visit.apload_backend import ApLoadVisitBackend
-            planstr = plan_utils.load(planfile,np=True)
-            apred = planstr['apred_vers']
-            telescope = planstr['telescope']
-            backend = ApLoadVisitBackend(apred=apred,telescope=telescope,verbose=True,ingest=True)
-            ap1dvisit(planfile,backend,apred=apred,telescope=telescope,
-                      clobber=args.clobber,verbose=True)
+            from apogee_drp.apred.ap1dvisit import ap1dvisit
+            ap1dvisit(planfile,clobber=args.clobber,verbose=True,ingest=True)
     except:
         traceback.print_exc()
         sys.exit(1)

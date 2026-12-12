@@ -85,8 +85,8 @@ def _plugmap():
 
 def test_plate_hdu_contract_and_sentinels(tmp_path):
     frame = _frame()
-    frame["chipa"]["flux"][0, 2] = np.nan
-    frame["chipa"]["err"][0, 3] = BADERR
+    frame.chipa.flux[0, 2] = np.nan
+    frame.chipa.err[0, 3] = BADERR
     files = [tmp_path / f"apPlate-{letter}.fits" for letter in "abc"]
     written = write_plate_products(
         frame,
@@ -125,8 +125,8 @@ def test_plate_hdu_contract_and_sentinels(tmp_path):
 def test_visit_hdu_contract_metadata_and_quality_flags():
     frame = _frame()
     persistence = int(PIXEL_BITS.getval("PERSIST_HIGH"))
-    frame["chipa"]["mask"][0, :30] = persistence
-    frame["chipc"]["flux"][0] = 40e-17
+    frame.chipa.mask[0, :30] = persistence
+    frame.chipc.flux[0] = 40e-17
     hdul = build_visit_hdul(
         frame,
         _plugmap(),
@@ -153,7 +153,7 @@ def test_visit_hdu_contract_metadata_and_quality_flags():
     assert header["NCOMBINE"] == 2
     assert header["HMINUS"] == -6
     assert header["SURVEY"] == "mwm"
-    assert header["FLUXFLAM"] == frame["fluxcorr"][0]
+    assert header["FLUXFLAM"] == frame.metadata["fluxcorr"][0]
     flag = header["VISITFLG"]
     assert flag & int(STAR_BITS.getval("VERY_BRIGHT_NEIGHBOR"))
     assert flag & int(STAR_BITS.getval("PERSIST_HIGH"))

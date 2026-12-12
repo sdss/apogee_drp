@@ -3,7 +3,7 @@
 The production method subtracts, from each fiber, an average of the
 nearest sky fibers with the sky lines scaled to the fiber.  An
 alternative fits a plate-wide model of the airglow lines
-(:mod:`.model`).  ``BADMASK`` (16639 = 0x40FF) are the PIXMASK bits
+(:mod:`.airglow`).  ``BADMASK`` (16639 = 0x40FF) are the PIXMASK bits
 treated as bad.
 """
 
@@ -21,9 +21,9 @@ from scipy.ndimage import median_filter, uniform_filter1d
 
 from ...utils import idl
 from ...utils.bitmask import PixelBitMask
-from ...utils import records
-from ..visit.io import BADERR
-from .model import (
+from .io import BADERR
+from .models import VisitFrame
+from .airglow import (
     AirglowModel,
     build_airglow_model,
     fit_sky_lines,
@@ -65,17 +65,14 @@ class SkyMetrics:
     full_rms: float
 
 
-def _validate(frame: Any) -> tuple[list[Any], int, int]:
-    """Check the frame has a shift and three chips with the arrays sky
-    subtraction needs, all of one 2-D shape; return (chips, nfiber, npix).
+def _validate(frame: VisitFrame) -> tuple[list[Any], int, int]:
+    """Check the three chips have flux, err, mask and wavelength arrays of
+    one 2-D shape; return (chips, nfiber, npix).
     """
-    records.get_field(frame, "shift")
-    chips = records.chips(frame)
+    chips = list(frame)
     shape = None
     for chip in chips:
-        for name in ("header", "flux", "err", "mask", "wavelength", "lsfcoef", "wcoef"):
-            records.get_field(chip, name)
-        flux = np.asarray(records.get_field(chip, "flux"))
+        flux = np.asarray(chip.flux)
         if flux.ndim != 2:
             raise ValueError("flux must have [fiber, pixel] shape")
         if shape is None:
@@ -83,7 +80,7 @@ def _validate(frame: Any) -> tuple[list[Any], int, int]:
         elif flux.shape != shape:
             raise ValueError("all chips must have the same flux shape")
         for name in ("err", "mask", "wavelength"):
-            if np.asarray(records.get_field(chip, name)).shape != flux.shape:
+            if np.asarray(getattr(chip, name)).shape != flux.shape:
                 raise ValueError(f"{name} must have the same shape as flux")
     assert shape is not None
     return chips, shape[0], shape[1]
@@ -212,12 +209,9 @@ def _add_header_metrics(chips: list[Any], metrics: SkyMetrics) -> None:
         "SFULRMS": metrics.full_rms,
     }
     for chip in chips:
-        header = records.get_field(chip, "header")
+        header = chip.header
         for key, value in values.items():
-            if isinstance(header, dict):
-                header[key] = value
-            else:
-                header[key] = value
+            header[key] = value
 
 
 def _metrics(chips: list[Any], sky_rows: np.ndarray) -> SkyMetrics:
@@ -225,10 +219,10 @@ def _metrics(chips: list[Any], sky_rows: np.ndarray) -> SkyMetrics:
     chip b.
     """
     chip = chips[1]
-    mask = np.asarray(records.get_field(chip, "mask"))[sky_rows]
-    model = np.asarray(records.get_field(chip, "sky"))[sky_rows]
-    residual = np.asarray(records.get_field(chip, "flux"))[sky_rows]
-    error = np.asarray(records.get_field(chip, "err"))[sky_rows]
+    mask = np.asarray(chip.mask)[sky_rows]
+    model = np.asarray(chip.sky)[sky_rows]
+    residual = np.asarray(chip.flux)[sky_rows]
+    error = np.asarray(chip.err)[sky_rows]
     med = median_filter(residual, size=(1, 51), mode="nearest")
     with np.errstate(divide="ignore", invalid="ignore"):
         zresidual = residual / error
@@ -259,7 +253,7 @@ def _metrics(chips: list[Any], sky_rows: np.ndarray) -> SkyMetrics:
 
 
 def sky_subtract(
-    frame: Any,
+    frame: VisitFrame,
     plugmap: Any,
     *,
     suboption: int = 1,
@@ -304,10 +298,10 @@ def sky_subtract(
 
     Parameters
     ----------
-    frame : VisitFrame or dict
+    frame : VisitFrame
         Exposure with, per chip, flux, err, mask, wavelength, lsfcoef,
         wcoef and header, plus ``shift``.
-    plugmap : dict or object
+    plugmap : dict
         Plugmap with ``mjd`` and ``fiberdata`` (fiberid, spectrographid,
         holetype, objtype, ra, dec, mag; zeta and eta for
         ``suboption=2``).
@@ -333,7 +327,7 @@ def sky_subtract(
 
     Returns
     -------
-    frame : VisitFrame or dict
+    frame : VisitFrame
         Sky-subtracted exposure; each chip also gets ``sky``, ``skyerr``
         and ``skyscale`` (sky-line scale of the last fiber).
     metrics : SkyMetrics
@@ -370,20 +364,20 @@ def sky_subtract(
     source_frame = frame if copy_frame else copy.deepcopy(frame)
     source_chips, nfibers, npix = _validate(source_frame)
     output = copy.deepcopy(frame) if copy_frame else frame
-    chips = records.chips(output)
+    chips = list(output)
     for chip in chips:
-        records.set_field(chip, "sky", np.zeros((nfibers, npix), dtype=np.float32))
-        records.set_field(chip, "skyerr", np.zeros((nfibers, npix), dtype=np.float32))
-        records.set_field(chip, "skyscale", np.float32(0))
+        chip.sky = np.zeros((nfibers, npix), dtype=np.float32)
+        chip.skyerr = np.zeros((nfibers, npix), dtype=np.float32)
+        chip.skyscale = np.float32(0)
 
-    fiberdata = records.get_field(plugmap, "fiberdata")
-    fiberid = np.asarray(records.get_field(fiberdata, "fiberid"), dtype=int)
-    spectrograph = np.asarray(records.get_field(fiberdata, "spectrographid"), dtype=int)
-    holetype = np.char.upper(np.asarray(records.get_field(fiberdata, "holetype")).astype(str))
-    objtype = np.char.upper(np.asarray(records.get_field(fiberdata, "objtype")).astype(str))
-    ra = np.asarray(records.get_field(fiberdata, "ra"), dtype=float)
-    dec = np.asarray(records.get_field(fiberdata, "dec"), dtype=float)
-    magnitude = np.asarray(records.get_field(fiberdata, "mag"), dtype=float)
+    fiberdata = plugmap["fiberdata"]
+    fiberid = np.asarray(fiberdata["fiberid"], dtype=int)
+    spectrograph = np.asarray(fiberdata["spectrographid"], dtype=int)
+    holetype = np.char.upper(np.asarray(fiberdata["holetype"]).astype(str))
+    objtype = np.char.upper(np.asarray(fiberdata["objtype"]).astype(str))
+    ra = np.asarray(fiberdata["ra"], dtype=float)
+    dec = np.asarray(fiberdata["dec"], dtype=float)
+    magnitude = np.asarray(fiberdata["mag"], dtype=float)
     # Sky fibers: SKY targets of the APOGEE spectrograph.
     if sky_selector is None:
         selected_sky = objtype == "SKY"
@@ -395,7 +389,7 @@ def sky_subtract(
     # /force without sky fibers: use the 31 faintest fibers (median chip-b
     # flux) as skies.
     if sky_indices.size == 0 and force:
-        middle = np.asarray(records.get_field(source_chips[1], "flux"))
+        middle = np.asarray(source_chips[1].flux)
         lo, hi = min(900, npix - 1), min(1101, npix)
         med = np.median(middle[:, lo:hi], axis=1)
         plug_rows = 300 - fiberid
@@ -418,11 +412,11 @@ def sky_subtract(
     # plate-wide variation, and subtract a synthesized sky from every fiber.
     if suboption == 2:
         lines = load_airglow_lines(airglow)
-        measurements = fit_sky_lines(source_chips, sky_rows, lines, records.get_field)
+        measurements = fit_sky_lines(source_chips, sky_rows, lines, getattr)
         if not measurements:
             raise ValueError("no airglow lines could be fitted in the sky fibers")
-        zeta = np.asarray(records.get_field(fiberdata, "zeta"), dtype=np.float64)[sky_indices]
-        eta = np.asarray(records.get_field(fiberdata, "eta"), dtype=np.float64)[sky_indices]
+        zeta = np.asarray(fiberdata["zeta"], dtype=np.float64)[sky_indices]
+        eta = np.asarray(fiberdata["eta"], dtype=np.float64)[sky_indices]
         airglow_model = build_airglow_model(
             measurements, lines, sky_rows, zeta, eta
         )
@@ -433,26 +427,26 @@ def sky_subtract(
             for index, fid in enumerate(fiberid)
             if spectrograph[index] == 2
         }
-        all_zeta = np.asarray(records.get_field(fiberdata, "zeta"), dtype=np.float64)
-        all_eta = np.asarray(records.get_field(fiberdata, "eta"), dtype=np.float64)
+        all_zeta = np.asarray(fiberdata["zeta"], dtype=np.float64)
+        all_eta = np.asarray(fiberdata["eta"], dtype=np.float64)
         for row in range(nfibers):
             plug_index = lookup.get(300 - row)
             if plug_index is None:
                 continue
             for chip, source_chip in zip(chips, source_chips):
                 model_spectrum, model_error = synthesize_airglow(
-                    np.asarray(records.get_field(source_chip, "wavelength"))[row],
-                    np.asarray(records.get_field(source_chip, "lsfcoef"))[row],
+                    np.asarray(source_chip.wavelength)[row],
+                    np.asarray(source_chip.lsfcoef)[row],
                     all_zeta[plug_index],
                     all_eta[plug_index],
                     airglow_model,
                 )
-                source_flux = np.asarray(records.get_field(source_chip, "flux"))[row]
-                records.get_field(chip, "flux")[row] = source_flux - model_spectrum
-                records.get_field(chip, "sky")[row] = model_spectrum
-                records.get_field(chip, "skyerr")[row] = model_error
+                source_flux = np.asarray(source_chip.flux)[row]
+                chip.flux[row] = source_flux - model_spectrum
+                chip.sky[row] = model_spectrum
+                chip.skyerr[row] = model_error
         for chip in chips:
-            header = records.get_field(chip, "header")
+            header = chip.header
             for species_index, species in enumerate(("OH", "O2"), start=1):
                 if species not in airglow_model.species_coefficients:
                     continue
@@ -471,7 +465,7 @@ def sky_subtract(
 
     # Nearest-sky branch (APSKYSUB): for each fiber, average up to 5 nearby sky
     # fibers on its wavelength grid and scale the sky lines to the fiber's own.
-    fps = int(records.get_field(plugmap, "mjd")) >= 59556
+    fps = int(plugmap["mjd"]) >= 59556
     fpi_rows = (87, 218) if telescope == "lco25m" else (75, 225)
     lookup = {
         int(fid): int(index)
@@ -506,10 +500,10 @@ def sky_subtract(
         chosen_rows = 300 - fiberid[chosen]
 
         for chip, source_chip in zip(chips, source_chips):
-            fiber = np.asarray(records.get_field(source_chip, "flux"))[row].astype(np.float64)
-            fiber_error = np.asarray(records.get_field(source_chip, "err"))[row].astype(np.float64)
-            mask = np.asarray(records.get_field(chip, "mask"))[row]
-            wavelength = np.asarray(records.get_field(source_chip, "wavelength"))[row]
+            fiber = np.asarray(source_chip.flux)[row].astype(np.float64)
+            fiber_error = np.asarray(source_chip.err)[row].astype(np.float64)
+            mask = np.asarray(chip.mask)[row]
+            wavelength = np.asarray(source_chip.wavelength)[row]
             # The fiber's own line spectrum (minus a 150-pixel running median),
             # bad pixels zeroed.
             fiber_lines = fiber - median_filter(fiber, size=150, mode="nearest")
@@ -520,11 +514,11 @@ def sky_subtract(
             total = np.zeros(npix, dtype=np.float64)
             total_weight = np.zeros(npix, dtype=np.float64)
             for sky_row in chosen_rows:
-                sky_flux = np.asarray(records.get_field(source_chip, "flux"))[sky_row]
-                sky_error = np.asarray(records.get_field(source_chip, "err"))[sky_row]
-                sky_wave = np.asarray(records.get_field(source_chip, "wavelength"))[sky_row]
+                sky_flux = np.asarray(source_chip.flux)[sky_row]
+                sky_error = np.asarray(source_chip.err)[sky_row]
+                sky_wave = np.asarray(source_chip.wavelength)[sky_row]
                 sky_bad = (
-                    np.asarray(records.get_field(source_chip, "mask"))[sky_row].astype(np.int64)
+                    np.asarray(source_chip.mask)[sky_row].astype(np.int64)
                     & BADMASK
                 ) > 0
                 interpolated, interpolated_error, interpolated_bad = _interpolate_sky(
@@ -572,18 +566,18 @@ def sky_subtract(
             combined_error[~valid] = BADERR
             sky_error[~valid] = BADERR
             mask[~valid] |= nosky_bit
-            records.get_field(chip, "flux")[row] = subtracted
-            records.get_field(chip, "err")[row] = combined_error
-            records.get_field(chip, "sky")[row] = sky_spectrum
-            records.get_field(chip, "skyerr")[row] = sky_error
-            records.set_field(chip, "skyscale", np.float32(scale))
+            chip.flux[row] = subtracted
+            chip.err[row] = combined_error
+            chip.sky[row] = sky_spectrum
+            chip.skyerr[row] = sky_error
+            chip.skyscale = np.float32(scale)
             # Flag strong sky-line pixels of non-sky fibers (SIG_SKYLINE).
             if objtype[plug_index] != "SKY":
-                header = records.get_field(chip, "header")
-                exptime = float(records.optional_field(header, "EXPTIME", 373))
+                header = chip.header
+                exptime = float(header.get("EXPTIME", 373))
                 high = _skyline_pixels(
-                    np.asarray(records.get_field(chip, "flux"))[row],
-                    np.asarray(records.get_field(chip, "sky"))[row],
+                    np.asarray(chip.flux)[row],
+                    np.asarray(chip.sky)[row],
                     threshold=1.5,
                     minimum=100 * exptime / 373,
                 )

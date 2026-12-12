@@ -7,10 +7,58 @@ interlaced into one spectrum on a twice-finer pixel grid.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 import numpy as np
+
+
+@dataclass
+class ShiftRecord:
+    """Dither shift and quality of one exposure (IDL ``shiftstr``).
+
+    One per exposure of a visit, used to pair and combine the dithers.
+
+    Attributes
+    ----------
+    index : int
+        Position of the exposure in the plan (0-based).  -1 if unset.
+    framenum : str
+        Exposure number as an 8-digit string.
+    shift : float
+        Measured dither shift in pixels relative to the reference
+        (first) exposure (header DITHSH).  999999 if unset.
+    shifterr : float
+        Its uncertainty (EDITHSH).  999999 if unset.
+    shiftfit : ndarray, shape (2,)
+        Shift at the detector center and its slope with fiber.
+    chipshift : ndarray, shape (3, 2)
+        Shift and error measured on each chip.
+    chipfit : ndarray, shape (4,)
+        Fit of the shift across chips.
+    pixshift : float
+        Median wavelength shift from the sky lines (MEDWSH), in pixels.
+    sn : float
+        Ranking statistic: median S/N of the brightest star for "single"
+        plates, otherwise the median zeropoint, H + 2.5 log10(flux), of
+        the science fibers.  -1 if it could not be computed.
+    """
+
+    index: int = -1
+    framenum: str = ""
+    shift: float = 999999.0
+    shifterr: float = 999999.0
+    shiftfit: np.ndarray = field(
+        default_factory=lambda: np.zeros(2, dtype=np.float32)
+    )
+    chipshift: np.ndarray = field(
+        default_factory=lambda: np.zeros((3, 2), dtype=np.float32)
+    )
+    chipfit: np.ndarray = field(
+        default_factory=lambda: np.zeros(4, dtype=np.float32)
+    )
+    pixshift: float = 0.0
+    sn: float = -1.0
 
 
 @dataclass
@@ -108,7 +156,7 @@ def find_dither_pairs(
 
     Examples
     --------
-    >>> from apogee_drp.apred.visit.driver import ShiftRecord
+    >>> from apogee_drp.apred.visit.dither import ShiftRecord
     >>> recs = [ShiftRecord(framenum=f"{61000010 + i}", shift=s, sn=50.0)
     ...         for i, s in enumerate([0.0, 0.5, 0.0, 0.5])]
     >>> [list(p.framenum) for p in find_dither_pairs(recs)]

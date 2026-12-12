@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -23,7 +24,6 @@ from astropy.io import fits
 from astropy.table import Table
 
 from ...utils.bitmask import PixelBitMask, StarBitMask
-from ...utils import records
 from .io import (
     BADERR,
     _as_header,
@@ -57,9 +57,22 @@ class VisitProductResult:
     skipped_fibers: list[int]
 
 
+def _optional_column(fiberdata: Any, name: str) -> Any:
+    """Column ``name`` of the fiber table (dict, Table or structured array),
+    or None if it has no such column.
+    """
+    if isinstance(fiberdata, Mapping):
+        names = fiberdata.keys()
+    else:
+        names = getattr(fiberdata, "colnames", None) or fiberdata.dtype.names or ()
+    return fiberdata[name] if name in names else None
+
+
 def _column(fiberdata: Any, name: str, default: Any = None) -> np.ndarray:
     """Return a required plugmap column as an array; raise if it is missing."""
-    value = records.optional_field(fiberdata, name, default)
+    value = _optional_column(fiberdata, name)
+    if value is None:
+        value = default
     if value is None:
         raise ValueError(f"required plugmap column {name!r} is missing")
     return np.asarray(value)
@@ -257,10 +270,10 @@ def write_plate_products(
     if len(files) != 3:
         raise ValueError("files must contain one apPlate filename per chip")
     chips, _, _ = _validate_frame(frame)
-    plate = records.optional_field(plugmap, "plateid", records.optional_field(plugmap, "plate"))
-    mjd = int(records.get_field(plugmap, "mjd"))
-    locid = records.optional_field(plugmap, "locationid", -1)
-    fiberdata = records.get_field(plugmap, "fiberdata")
+    plate = plugmap.get("plateid", plugmap.get("plate"))
+    mjd = int(plugmap["mjd"])
+    locid = plugmap.get("locationid", -1)
+    fiberdata = plugmap["fiberdata"]
     fluxcorr = frame.metadata.get("fluxcorr")
     written: list[str] = []
 
@@ -384,7 +397,7 @@ def _fiber_value(fiberdata: Any, name: str, index: int, default: Any = None) -> 
     """Value of a plugmap column for one fiber, as a Python scalar, or
     ``default``.
     """
-    values = records.optional_field(fiberdata, name)
+    values = _optional_column(fiberdata, name)
     if values is None:
         return default
     value = np.asarray(values)[index]
@@ -399,7 +412,7 @@ def _magnitude(fiberdata: Any, index: int, band: int) -> float:
     value = _fiber_value(fiberdata, direct, index)
     if value is not None:
         return float(value)
-    magnitudes = np.asarray(records.optional_field(fiberdata, "mag"))
+    magnitudes = np.asarray(_optional_column(fiberdata, "mag"))
     return float(magnitudes[index, band])
 
 
@@ -568,7 +581,7 @@ def build_visit_hdul(
     chips, nfibers, _ = _validate_frame(frame)
     if not 0 <= fiber_row < nfibers:
         raise IndexError("fiber_row is outside the frame")
-    fiberdata = records.get_field(plugmap, "fiberdata")
+    fiberdata = plugmap["fiberdata"]
     fiberids = _column(fiberdata, "fiberid").astype(int)
     spectrograph = _column(fiberdata, "spectrographid").astype(int)
     # Detector row r holds fiber 300 - r; find that fiber's plugmap row.
@@ -577,9 +590,9 @@ def build_visit_hdul(
     if match.size == 0:
         raise ValueError(f"fiber {fiber_id} has no spectrograph-2 plugmap row")
     index = int(match[0])
-    plate = records.optional_field(plugmap, "plateid", records.optional_field(plugmap, "plate"))
-    mjd = int(records.get_field(plugmap, "mjd"))
-    locid = records.optional_field(plugmap, "locationid", -1)
+    plate = plugmap.get("plateid", plugmap.get("plate"))
+    mjd = int(plugmap["mjd"])
+    locid = plugmap.get("locationid", -1)
     # H-magnitude contrast with the neighbouring fibers (bright-neighbour
     # flags).
     hplus = _neighbor_delta(fiberdata, spectrograph, fiberids, index, fiber_id + 1)
@@ -870,7 +883,7 @@ def write_visit_products(
             software_version=software_version,
             overwrite=overwrite,
         )
-    fiberdata = records.get_field(plugmap, "fiberdata")
+    fiberdata = plugmap["fiberdata"]
     fiberids = _column(fiberdata, "fiberid").astype(int)
     spectrograph = _column(fiberdata, "spectrographid").astype(int)
     holetype = np.char.upper(_column(fiberdata, "holetype").astype(str))
@@ -880,8 +893,8 @@ def write_visit_products(
     directory.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
     skipped: list[int] = []
-    plate = records.optional_field(plugmap, "plateid", records.optional_field(plugmap, "plate"))
-    mjd = int(records.get_field(plugmap, "mjd"))
+    plate = plugmap.get("plateid", plugmap.get("plate"))
+    mjd = int(plugmap["mjd"])
 
     for fiber_row in range(nfibers):
         fiber_id = 300 - fiber_row

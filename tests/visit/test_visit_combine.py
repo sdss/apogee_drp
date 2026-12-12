@@ -10,7 +10,7 @@ from apogee_drp.apred.visit.combine import (
     interlace_pair,
     sinc_interlaced,
 )
-from apogee_drp.apred.visit.driver import ShiftRecord
+from apogee_drp.apred.visit.dither import ShiftRecord
 from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
 
 
@@ -113,11 +113,11 @@ def test_interlace_frame_pair_complete_fields():
         no_scale=True,
         npad=0,
     )
-    assert out["chipa"]["flux"].shape == (1, 8)
-    np.testing.assert_array_equal(out["chipa"]["flux"][0, 0::2], 10)
-    np.testing.assert_array_equal(out["chipa"]["flux"][0, 1::2], 20)
-    np.testing.assert_array_equal(out["chipa"]["sky"][0, 0::2], 2)
-    assert out["chipa"]["wcoef"][0, 0] == 0
+    assert out.chipa.flux.shape == (1, 8)
+    np.testing.assert_array_equal(out.chipa.flux[0, 0::2], 10)
+    np.testing.assert_array_equal(out.chipa.flux[0, 1::2], 20)
+    np.testing.assert_array_equal(out.chipa.sky[0, 0::2], 2)
+    assert out.chipa.wcoef[0, 0] == 0
 
 
 def test_dither_combine_no_dither_sums_frames():
@@ -128,7 +128,7 @@ def test_dither_combine_no_dither_sums_frames():
         frames, shifts, no_dither=True, no_scale=True
     )
     assert pairs is None
-    np.testing.assert_allclose(out["chipa"]["flux"], 24)
-    np.testing.assert_allclose(out["chipa"]["err"], np.sqrt(2))
-    np.testing.assert_allclose(out["chipa"]["sky"], 4)
-    np.testing.assert_allclose(out["chipa"]["telluric"], 0.9)
+    np.testing.assert_allclose(out.chipa.flux, 24)
+    np.testing.assert_allclose(out.chipa.err, np.sqrt(2))
+    np.testing.assert_allclose(out.chipa.sky, 4)
+    np.testing.assert_allclose(out.chipa.telluric, 0.9)
