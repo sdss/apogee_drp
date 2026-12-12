@@ -4,7 +4,7 @@ Calibration Exposures
 
 This page describes the APOGEE calibration exposures:
 
-There several types of calibration exposures:
+There are several types of calibration exposures:
 
 - darks
 - internal flats
@@ -14,7 +14,7 @@ There several types of calibration exposures:
 - FPI
 - sky flats (on sky, all stars offset by XX arcsec)
   
-These calibrations can be taken in either the regular FullPak (illuminates all 300 fibers) or the SparsePak configuration (50 fibers, every 6th fiber). There is a separate gang cconnector port in the cal box for these two configurations.
+These calibrations can be taken in either the regular FullPak (illuminates all 300 fibers) or the SparsePak configuration (50 fibers, every 6th fiber). There is a separate gang connector port in the cal box for these two configurations.
 
 **These pages describe the current calibrations taken during SDSS-V.**
 
@@ -74,7 +74,7 @@ One 60 read dark starts the sequence.  Another 60 read dark is also taken betwee
 Quartzflat
 ----------
 A 3-read quartz flat exposure is taken.  The quartz lamp is bright and will quickly saturate the image with a longer exposure.  Fowler sampling is used to process these images, not up-the-ramp.
-These illuminate 298 fibers (excluding the 2 decided FPI fibers) and the data are used to determine the PSF.
+These illuminate 298 fibers (excluding the 2 dedicated FPI fibers) and the data are used to determine the PSF.
 
 Arcs
 ----

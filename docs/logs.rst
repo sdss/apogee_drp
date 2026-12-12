@@ -14,7 +14,7 @@ Daily APOGEE reduction processing is started from an automatic cron job that run
 
 The log file for each cron job is located: ``$APOGEE_REDUX/APRED/OBSERVATORY/cron/`` with names ``YYYY-MM-DD-HH:MM:SS-runapogee_cron.log``.  For example, ``2022-03-11-12:00:09-runapogee_cron.log``.
 
-Most log files will either day "No data for MJD5=60096" or "One process of runapogeeapo already running.  Will try again when it is finished."
+Most log files will either say "No data for MJD5=60096" or "One process of runapogeeapo already running.  Will try again when it is finished."
 
 Here are some example cron log files:
 
@@ -112,13 +112,13 @@ The products from the AP3D (collapsing the 3D cube to a 2D image) step are saved
 
 `as3D-43450003_pbs.20221124131409.log <_static/as3D-43450003_pbs.20221124131409.log>`_
 
-Again, if you know there was an issue at the AP3D level procelling, then it's straightward to go the exposurs logs directory to find the relevant log file.
+Again, if you know there was an issue at the AP3D level processing, then it's straightforward to go to the exposure logs directory to find the relevant log file.
 
 
 Visit Logs
 ==========
 
-Much of the processing of the science exposures is done in ``visit`` directories.  This does the AP2D level processing (spectral extraction) and AP1DVISIT processing (wavelength calibration, dither combination, etc.).  The products and log files live in ``$APOGEE_REDUX/APRED/visit/TELESCOPE/FIELD/CONFIGID/MJD/`` where TELESCOPE is "apo25m" or "lco25m". For example, ``redux/daily/visit/apo25m/103490/7980/59935/``.  The log files have names like ``apPLan-CONFIGID-MJD_pbs.YYYYMMDDHHMMSS.log``.
+Much of the processing of the science exposures is done in ``visit`` directories.  This does the AP2D level processing (spectral extraction) and AP1DVISIT processing (wavelength calibration, dither combination, etc.).  The products and log files live in ``$APOGEE_REDUX/APRED/visit/TELESCOPE/FIELD/CONFIGID/MJD/`` where TELESCOPE is "apo25m" or "lco25m". For example, ``redux/daily/visit/apo25m/103490/7980/59935/``.  The log files have names like ``apPlan-CONFIGID-MJD_pbs.YYYYMMDDHHMMSS.log``.
 
 Here's an example:
 
@@ -132,11 +132,11 @@ During the QA process, visit-level QA files are produced.  They are in the same 
 RV Logs
 =======
 
-Durig the ``RV`` step the visit spectra get combined and ``Doppler`` is run to determine the radial velocities.  The products of the ``RV`` step live in ``$APOGEE_REDUX/APRED/stars/TELESCOPE/HEALPIXGRP/HEALPIX/``  Where ``HEALPIX`` is the nside=128 HEALPix number of the star's coordinates and ``HEALPIXGRP`` is ``HEALPIX`` divided by 1000.  For example, ``redux/daily/stars/apo25m/15/15634/``
+During the ``RV`` step the visit spectra get combined and ``Doppler`` is run to determine the radial velocities.  The products of the ``RV`` step live in ``$APOGEE_REDUX/APRED/stars/TELESCOPE/HEALPIXGRP/HEALPIX/``  Where ``HEALPIX`` is the nside=128 HEALPix number of the star's coordinates and ``HEALPIXGRP`` is ``HEALPIX`` divided by 1000.  For example, ``redux/daily/stars/apo25m/15/15634/``
 
 Here are some example log files:
 
-`apStar-daily-apo25m-2M21593609+5716051-59829_pbs.20220907184232.log <_static/apStar-daily-apo25m-2M21593609+5716051-59829_pbs.20220907184232.log>`_
+`apStar-daily-apo25m-2M21593049+5714408-59893_pbs.20230111091414.log <_static/apStar-daily-apo25m-2M21593049+5714408-59893_pbs.20230111091414.log>`_
 
 `apStar-daily-apo25m-2M21593609+5716051-59829_pbs.20220907184232.log <_static/apStar-daily-apo25m-2M21593609+5716051-59829_pbs.20220907184232.log>`_
 

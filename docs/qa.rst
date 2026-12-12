@@ -8,7 +8,7 @@ can be used to ascertain the quality of the data and the reduction.
 Note, you need the sdss username and password to access the online QA pages.
 
 MJD and Fields Lists
---------
+--------------------
 
 One good starting points is the
 `MJD view <https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux/daily/qa/mjd.html>`_
@@ -26,7 +26,7 @@ of the field centers observed to date are provided at the top of the page along 
 instrument monitoring plots and full-survey allVisit and allStar files.
 
 Instrument Level
-----------
+----------------
 
 Each of the APOGEE instruments has its own QA monitoring page showing plots of the long-term trends in things like quartz lamp
 and dome flat brightness, wavelength calibration line positions, sky brightness, etc. The page for the APOGEE-N instrument is
@@ -35,7 +35,7 @@ and the page for the APOGEE-S instrument is here
 `apogee-s-monitor.html <https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux/daily/monitor/apogee-s-monitor.html>`_.
 
 Night Level
-----------
+-----------
 
 For each night an APOGEE instrument observes, there is a Nightly QA page that summarizes all of the exposures and their
 reduction status, e.g. `59591.html <https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux/daily/exposures/apogee-n/59591/html/59591.html>`_. 
@@ -56,7 +56,7 @@ Star Level
 ----------
 
 Each observed star has its own star-level QA page that gives useful summary information in a table at the top, a plot
-of the combined spectrum and best fitting Doppler Cannon Model, and a table giving information about an a plot of each
+of the combined spectrum and best fitting Doppler Cannon Model, and a table giving information about and a plot of each
 individual observation.  Here's an example:
 `2M06482624+0357058.html <https://data.sdss5.org/sas/sdsswork/mwm/apogee/spectro/redux/daily/stars/apo25m/91/91537/html/2M06482624+0357058.html>`_.
 Links to these pages are provided in the "apPlate" QA pages described in the Visit Level section of this page.

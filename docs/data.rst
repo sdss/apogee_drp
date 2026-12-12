@@ -2,10 +2,10 @@
 Data
 ****
 
-There are a large number of APOGEE data products and directores.  The structure of the data products themselves
+There are a large number of APOGEE data products and directories.  The structure of the data products themselves
 is called the "data model".  There is a new `SDSS-V data model product <https://wiki.sdss.org/pages/viewpage.action?spaceKey=DATAMODEL&title=.Datamodel+vsdsswork>`_
-product (you need SDSS-V wiki authentication to access this) that is now used to describe all of the data files.
-This is still incomplete, but the older `SDSS data model <https://data.sdss.org/datamodel/files/>`_ is still useful during the transition period 
+(you need SDSS-V wiki authentication to access this) that is now used to describe all of the data files.
+This is still incomplete, but the older `SDSS data model <https://data.sdss.org/datamodel/files/>`_ is still useful during the transition period.
 
 The directory structure and file names are set by the ``tree`` product.  The SDSS-V settings are available
 `here <https://github.com/sdss/tree/blob/sdss5/data/sdss5.cfg>`_.  Some examples are::
@@ -35,7 +35,7 @@ Note that the base directory for the APOGEE reduction can be accessed at Utah wi
 environmental variable.  Right now this points to
 ``/uufs/chpc.utah.edu/common/home/sdss50/sdsswork/mwm/apogee/spectro/redux``, but this may change in the future.
 It is always ``mwm/apogee/spectro/redux/`` relative to the base SDSS directory.  Likewise, the raw data directory is
-always ``data/apogee/apo/`` for APO and ``data/apogee/lco/`` relative to the base SDSS directory.
+always ``data/apogee/apo/`` for APO and ``data/apogee/lco/`` for LCO relative to the base SDSS directory.
 
 
 Raw files
@@ -96,7 +96,7 @@ Each visit has an apQA and apVisit QA pages that give useful summary pages and s
 Star files
 ----------
 
-The Star files are the combined spectra for each star and have names of ``apStar-2MASSNAME-TELESCOPE-REDUX.fits``.  For example,
+The Star files are the combined spectra for each star and have names of ``apStar-REDUX-TELESCOPE-2MASSNAME.fits``.  For example,
 ``apStar-daily-apo25m-2M06482624+0357058.fits`` is the daily-processed, star-level spectrum taken at APO for star "2M06482624+0357058".
 Note, that the RV code and visit-combination is run each time a new observation of a star is made.  Therefore, there will be
 multiple versions of each apStar file, denoted by the MJD of the last observation, e.g. ``apStar-daily-apo25m-2M06482624+0357058-59238.fits``.

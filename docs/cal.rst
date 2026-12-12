@@ -5,15 +5,18 @@ Calibration Products
 The APOGEE pipeline has a number of calibration products that it uses for the processing.  There are master/super
 calibration products that are made every year or so, and daily calibration products that are made every day.
 
-The ``makecal.pro`` program can be used to make all of these calibration files.
+The ``makecal`` program (a command-line wrapper around ``makecal.pro``) can be used to make all of these calibration files.
 
 
 Master Calibrations
 ===================
 
 There is a master list of calibration products for each APOGEE instrument, e.g.
-`apogee-n.par <https://github.com/sdss/apogee_drp/blob/daily/data/cal/apogee-n.par>`_ for APO.
-This specifies the type, name and files to use to generate a given master calibration product.
+`apogee-n.par <https://github.com/sdss/apogee_drp/blob/1.6/data/cal/apogee-n.par>`_ for APO and
+`apogee-s.par <https://github.com/sdss/apogee_drp/blob/1.6/data/cal/apogee-s.par>`_ for LCO.
+This specifies the type, name, valid MJD range, and files to use to generate a given master calibration product.
+Not every calibration type is used for both instruments: in version 1.6 the Littrow and persistence
+masks are only used for APOGEE-N.
 
 
 Dark
@@ -57,25 +60,25 @@ Note, currently the linearity correction is not used.
 The ``apLinearity`` files are made by ``mklinearity.pro``.
 
 
-Persistance
+Persistence
 -----------
 
-The persistence calibration file is generated from a flat and dark exposures.  It it used to flag pixels that suffer from
+The persistence calibration file is generated from flat and dark exposures.  It is used to flag pixels that suffer from
 "superpersistence".  The ``apPersist`` files are made by ``mkpersist.pro``.
 
 
-Persistance Model
+Persistence Model
 -----------------
 
 The persistence model calibration file was generated with special software written by Duy Nguyen and special exposure sequences
 with an internal lamp exposure followed by many hours of darks to measure the persistence.  The pipeline uses these model files
 to attempt to correct for the superpersistence effect, with some moderate success.  These were only generated once for the
-green and blue detectors.
+green and blue detectors, and are only applied to historical APOGEE-N data (before MJD 56861).
 
 Littrow
 -------
 
-The "Littrow ghost" (described in `Burgh et al. (2007) <https://iopscience.iop.org/article/10.1086/522058>`_ is an optical effect
+The "Littrow ghost" (described in `Burgh et al. (2007) <https://iopscience.iop.org/article/10.1086/522058>`_) is an optical effect
 of a spectrograph operating in Littrow configuration (the diffracted beam is back-reflected into the direction of the incident beam).
 From Wilson et al. 2019::
 
@@ -84,7 +87,7 @@ From Wilson et al. 2019::
   detector arrays at the location of the Littrow wavelength.
 
 A domeflat or quartzflat exposure is used to determine the pixels affected by the Littrow ghost.  The Littrow calibration product
-is used to flag pixels during the reduction process.  The master littrow files are only made very rarely.
+is used to flag pixels (``LITTROW_GHOST``) on the green detector of APOGEE-N during the reduction process.  The master Littrow files are only made very rarely.
 The ``apLittrow`` files are made by ``mklittrow.pro``.
 
 
@@ -96,6 +99,23 @@ line models to the airglow emission lines in a "sky flat" (all fibers on sky) ex
 every couple of years especially after any instrument maintenance.  The ``apLSF`` files are made by ``mklsf.pro``.
 
 
+Fiber
+-----
+
+The fiber calibration product gives the reference trace positions of the fibers on each detector, so that each extracted
+spectrum can be assigned to the correct fiber.  It is made from a dome flat or quartz flat exposure and is specified
+with ``fiber`` entries in the master calibration list.
+
+
+Sparse and Model PSF
+--------------------
+
+SparsePak exposures illuminate only every sixth fiber, so the extended wings of each fiber's profile can be measured
+without overlap from its neighbors.  The ``apPSFModel`` files combine empirical flat-field profiles with these SparsePak
+measurements into a model of the PSF that is used for extraction in AP2D.  They are made by ``mkmodelpsf.pro``, a
+wrapper around the Python ``mkmodelpsf`` program.
+
+
 Daily Calibrations
 ==================
 
@@ -104,7 +124,7 @@ Daily calibration products do not need to be specified in the master calibration
 PSF
 ---
 
-The PSF calibration files are made from either domeflat or quartzflat exposures.  The traces of the fibers are determined
+The PSF calibration files are made from either dome flat or quartz flat exposures.  The traces of the fibers are determined
 and Gaussians are fit to each fiber/column.  Empirical profiles are produced and saved in the ``apEPSF`` files.
 The information is used to help in the spectral extraction process in ``ap2D``.
 The ``apPSF/apEPSF/apETrace`` files are made by ``mkpsf.pro``.
@@ -112,7 +132,7 @@ The ``apPSF/apEPSF/apETrace`` files are made by ``mkpsf.pro``.
 Flux
 ----
 
-The flux calibration files are generated by smoothing domeflat exposures.  They correct for fiber-to-fiber
+The flux calibration files are generated by smoothing dome flat exposures.  They correct for fiber-to-fiber
 throughput and spectral response variations.
 See `Flux Calibration <fluxcal.html>`_ for more information on the APOGEE flux calibration.
 The ``apFlux`` files are made by ``mkflux.pro``.
@@ -123,31 +143,34 @@ Wave
 
 Daily wavelength solutions are made using generally a single ThArNe and UNe arclamp exposures.  This identifies and
 fits Gaussians to all of the lines and fits a ~5th order polynomial (plus detector offsets) to the lines for all three chips
-and each fiber.  The ``apWave` files are made by ``apwave.pro``.
+and each fiber.  The ``apWave`` files are made by ``mkwave.pro``.
 
 DailyWave
 ---------
 
-A wavelength solution is generated by fitting many arclamp exposures simultaneously allowing for dither shifts between each group.
-Arc lamp exposures are selected from +/-3 days which ends up being roughly 60 exposures.
-The ``apWave-?-MJD.fits`` files are made by ``mkdailywave.pro``.
+The daily wavelength solution is generated by fitting the arc lamp exposures from several nights simultaneously,
+allowing for dither shifts between each group of exposures.  In version 1.6, the nights are chosen from a window of
++/-10 days around the requested night, keeping up to the 7 nights closest to it.
+The ``apWave-?-MJD.fits`` files are made by ``mkdailywave.pro``, which calls the Python ``apdailywavecal`` program
+(``wave.dailywave()``).
 
 FPI
 ---
 
-The daily FPI calibration product is generated using a full-frame (all 300 fibers) FPI exposure and a set of ThArNe and UNe
-arclamps taken at the exact same dither position (with no dithers in between).  Arclamps taken over the last week are also used
-included to better constrain the wavelength solution.  This is then used to determine the wavelengths for all lines in the
-FPI exposure.  The wavelengths of each unique FPI line are determined by averaging over the values of the 300 fibers.  These average
-FPI wavelength values are then used to redetermine the wavelength solution for each fiber with high precision.
-The ``apWaveFPI`` files are made by ``mkfpi.pro`.
+The daily FPI calibration product is generated using the first full-frame (all 300 fibers) FPI exposure of the night
+and the daily wavelength solution (see DailyWave above), which provides the absolute wavelength reference.  The daily
+wavelength solution is used to determine the wavelengths for all lines in the FPI exposure.  The wavelength of each unique
+FPI line is then the median over the fibers (with outlier rejection).  These FPI wavelengths are used to redetermine the
+wavelength solution for each fiber with high precision.
+The ``apWaveFPI`` files are made by ``mkfpi.pro``, which calls the Python ``fpi.dailyfpiwave()`` function.
+See `FPI <fpi.html>`_ for more details.
 
 
 Telluric
 --------
 
 A separate set of files, ``apTelluric``, are used by the pipeline, but they aren't officially calibration products.  They are
-more mostly a time-saving device.  They are generated by convolving the telluric models for CH4, CO2 and H2O by a particular
+mostly a time-saving device.  They are generated by convolving the telluric models for CH4, CO2 and H2O by a particular
 LSF calibration product and later used during the telluric correction process.  The convolving is performed automatically
 (as needed) when ap1dvisit.pro is run using ``aptelluric_convolve.pro``.
 

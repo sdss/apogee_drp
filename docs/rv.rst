@@ -18,7 +18,12 @@ These are the steps taken by ``rv.py``:
  5) Each visit CCF is Gaussian Decomposed and the number of components saved in N_COMPONENTS. If N_COMPONENTS=0, that means gausspy did not detect a peak or it crashed. 
  6) After extra quality cuts, the spectra and RVs are used to create the apStar combined spectrum.
 
-Each time a star is observed, all of the existing visit spectra for that star are refit with Doppler. This means that there
+When more than one of the visits being fit has S/N<10 and these low-S/N visits make up more than 10% of them, an extra
+step is done first: the visits are combined using only their barycentric corrections, Doppler is fit to that provisional
+combined spectrum, and the joint fit in step 3 is then restricted to +/-50 km/s around that velocity.  If this preliminary
+fit fails, a wider velocity range is searched.
+
+In daily processing, each time a star is observed, all of the existing visit spectra for that star are refit with Doppler. This means that there
 are multiple versions of RVs for each visit spectrum based on the latest visit MJD (Modified Julian Date) and sets the "STARVER"
 value.
 
@@ -28,12 +33,19 @@ RV Columns and Flags
 ~~~~~~~~~~~~~~~~~~~~
 
 Visit spectra must pass through QA checks to be used in the final spectral combination:
- 1) Initial QA check: STARFLAG should not have any of the BAD flags set (BAD_PIXELS,VERY_BRIGHT_NEIGHBOR,BAD_RV_COMBINATION,RV_FAIL) and must have S/N>2. These are the visits that Doppler is run on and the ones that are counted in NGOODVISITS at the STAR level.
+ 1) Initial QA check: the visit-level VISITFLAG should not have any of the BAD flags set (BAD_PIXELS, VERY_BRIGHT_NEIGHBOR, BAD_RV_COMBINATION, RV_FAIL) and the visit must have S/N>3. These are the visits that Doppler is run on and the ones that are counted in NGOODVISITS at the STAR level.
  2) RV check: After Doppler has been run on all of the visits that passed the initial QA cut, then an additional selection is made for visits that do not have RV_REJECT set.  These visits are used to determine the mean RV, RV scatter, and make the combined spectrum.  These are the visits that have GOODVISIT=True set and are counted in NGOODRVS at the STAR level.
 
+RV_REJECT compares the two RV estimates for the *same* visit; it is not a cut on the RV difference between visits.  A large
+visit-to-visit RV change (for example, in a binary) does not by itself exclude a visit from the combination.  RV_SUSPECT is a
+warning only and does not exclude a visit.
 
-Relevant RV flags in STARFLAG:
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+During the combination, visits flagged MTPFLUX_LT_50 have their uncertainties multiplied by three, which reduces their weight
+by a factor of nine.
+
+
+Relevant RV flags in VISITFLAG and STARFLAG:
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. list-table::
    :widths: 30 70
@@ -61,8 +73,13 @@ Relevant RV flags in STARFLAG:
    * - RV_FAIL
      - RV failure. No good visits or RVs for this star
 
+   * - SUSPECT_BROAD_LINES
+     - Cross-correlation peak with template significantly broader
+       than autocorrelation of template: WARN (RV_AUTOFWHM > 300 km/s).
+       Set again in version 1.6.
 
-DR17 also had:
+
+DR17 also had (not set by version 1.6):
 
 .. list-table::
    :widths: 30 70
@@ -73,11 +90,6 @@ DR17 also had:
 
    * - SUSPECT_ROTATION
      - CCFWHM > 2 * AUTOFWHM
-
-   * - SUSPECT_BROAD_LINES
-     - Cross-correlation peak with template significantly broader
-       than autocorrelation of template:
-       WARN (AUTOFWHM > 300) (will be restarted in 1.6)
 
 
 Before DR17 we also had (when we used synthetic and combined templates):
@@ -108,8 +120,9 @@ Relevant Visit-level columns:
    * - Column
      - Description
 
-   * - STARFLAG
-     - Quality flags for this visit spectrum
+   * - VISITFLAG
+     - Quality flags for this visit spectrum (STARFLAG bit definitions;
+       stored as VISITFLG in the apVisit header)
        
    * - STARVER
      - Version of the Doppler processing for this star.  Generally,
@@ -160,7 +173,14 @@ Relevant Visit-level columns:
        or it failed for the visit
 
    * - RV_COMPONENTS
-     - Number of Gaussian components for each of the 3 detectors
+     - Velocities of up to 3 Gaussian components of the
+       cross-correlation function (km/s)
+
+   * - RV_CCPFWHM
+     - FWHM of the cross-correlation peak of the spectrum and best-fit Cannon model (km/s)
+
+   * - RV_AUTOFWHM
+     - FWHM of the cross-correlation peak of best-fit Cannon model with itself (km/s)
 
 
 Relevant Star-level columns:
@@ -187,7 +207,7 @@ Relevant Star-level columns:
      - Total number of visits for this star (no QA cuts)
 
    * - NGOODVISITS
-     - Number of visits passing the initial QA cuts (no BAD STARFLAG flags and S/N>2)
+     - Number of visits passing the initial QA cuts (no BAD VISITFLAG flags and S/N>3)
 
    * - NGOODRVS
      - Number of visits passing all QA cuts and used in determining the

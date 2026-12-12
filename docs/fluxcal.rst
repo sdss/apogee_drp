@@ -33,12 +33,12 @@ The figure below shows the spectral response of two apFlat calibration products.
 
 The next step that affects the relative spectral response is using the apFlux calibration product that is made from smoothed versions of
 domeflat exposures.  This takes into account the fiber-to-fiber throughput variations and tries to remove variations in spectral response.
-After this point, the spectral response should be fairly uniform across the fibers, althought it might not be "correct".
+After this point, the spectral response should be fairly uniform across the fibers, although it might not be "correct".
 The apFlux calibration is performed at the end of ap2dproc.pro.
 
-The two figures below show how a stellar looks before and after calibration with the apFlux calibration product.  The post-calibration
+The two figures below show how a stellar spectrum looks before and after calibration with the apFlux calibration product.  The post-calibration
 product looks "smoother" and various structure has been removed.  The overall "wave" feature from the apFlat spectral response is still
-visible.  Note that the 
+visible.
 
 .. figure:: figures/apCframe-40220010_fiber1_nofluxcorr.png
   :width: 800
@@ -54,19 +54,19 @@ visible.  Note that the
 
 
 
-3.Spectral response correction using Telluric stars
----------------------------------------------------
+3. Spectral response correction using Telluric stars
+----------------------------------------------------
 
 The final spectral response of the APOGEE spectra is set by fitting a 5th order polynomial simultaneously to log(flux) of all of the hot, telluric stars
 in an APOGEE field, then leaving in a 1/lambda^4 dependence as expected for the Rayleigh-Jeans tail.  The response function is then applied to all
-stars in the visit.  This is is done in ap1dfluxing.pro, which is called by ap1dvisit.pro
+stars in the visit.  This is done in ap1dfluxing.pro, which is called by ap1dvisit.pro
 
 
 
 4. Absolute Calibration using 2MASS H-mag
 -----------------------------------------
 
-The last step is to set the absolute scale of the fluxes using the 2MASS H-magnitude.  This is is done in ap1dfluxing.pro, which is called by ap1dvisit.pro
+The last step is to set the absolute scale of the fluxes using the 2MASS H-magnitude.  This is done in ap1dfluxing.pro, which is called by ap1dvisit.pro
 
 .. figure:: figures/apPlate-1279-59584-001.png
   :width: 1200

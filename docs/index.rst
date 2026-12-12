@@ -11,6 +11,13 @@ Introduction
 ============
 |apogee_drp| is the SDSS APOGEE data reduction pipeline.
 
+This documentation describes the APOGEE DRP **version 1.6** (APRED 1.6), the version used to
+reduce the APOGEE data in the SDSS-V **Data Release 21 (DR21)**.  DR21 includes observations
+through MJD 61230.
+
+Spectra taken before SDSS-V (APOGEE-1 and APOGEE-2) were reduced with an earlier version of the
+pipeline and released in DR17; they have not been reprocessed with version 1.6.
+
 - `Installation <install.html>`_
 - `Overview <overview.html>`_
 - `Log Files <logs.html>`_
