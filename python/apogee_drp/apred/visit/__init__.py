@@ -55,17 +55,13 @@ from .models import ChipFrame, VisitFrame
 from .backend import NativeVisitBackendMixin
 from .apload_backend import ApLoadVisitBackend
 from .flux import BADMASK, H_ZEROPOINT_FLAMBDA, flux_calibrate
-try:
-    from .qa import check
-except ImportError:  # The standalone translation bundle omits full Yanny I/O.
-    check = None
 from .shift import DitherShiftResult, LinePeak, dither_shift
-from .products import (
+from .output import (
     VisitProductResult,
     build_visit_hdul,
+    write_plate_products,
     write_visit_products,
 )
-from .plate import write_plate_products
 
 __all__ = [
     "BADERR",
@@ -87,7 +83,6 @@ __all__ = [
     "VisitResult",
     "ap1dvisit",
     "build_visit_hdul",
-    "check",
     "combine_pair_frames",
     "combine_spectra",
     "convert_lsf_to_half_pixel",

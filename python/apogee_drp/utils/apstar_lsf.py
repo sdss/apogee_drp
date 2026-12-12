@@ -47,7 +47,7 @@ def wave_to_pixel(wavelength, native_wave):
 
 
 def sinc_weights(pixel, nres, npix):
-    """Return native indices/weights used by apred.sincint.sincint.
+    """Return native indices/weights used by utils.sincint.sincint.
 
     The existing routine's exact-integer special case is deliberately retained.
     Rows need not sum to precisely one. Out-of-range native indices are assigned

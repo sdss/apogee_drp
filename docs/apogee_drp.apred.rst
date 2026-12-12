@@ -20,18 +20,10 @@ apogee\_drp.apred.cal module
    :undoc-members:
    :show-inheritance:
 
-apogee\_drp.apred.comp module
------------------------------
+apogee\_drp.apred.dither\_history module
+----------------------------------------
 
-.. automodule:: apogee_drp.apred.comp
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.domeFlatPeaks module
---------------------------------------
-
-.. automodule:: apogee_drp.apred.domeFlatPeaks
+.. automodule:: apogee_drp.apred.dither_history
    :members:
    :undoc-members:
    :show-inheritance:
@@ -44,14 +36,6 @@ apogee\_drp.apred.domeFlatTrace module
    :undoc-members:
    :show-inheritance:
 
-apogee\_drp.apred.flux module
------------------------------
-
-.. automodule:: apogee_drp.apred.flux
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 apogee\_drp.apred.fpi module
 ----------------------------
 
@@ -60,42 +44,10 @@ apogee\_drp.apred.fpi module
    :undoc-members:
    :show-inheritance:
 
-apogee\_drp.apred.incremental module
-------------------------------------
-
-.. automodule:: apogee_drp.apred.incremental
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 apogee\_drp.apred.lsf module
 ----------------------------
 
 .. automodule:: apogee_drp.apred.lsf
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.lsfmap module
--------------------------------
-
-.. automodule:: apogee_drp.apred.lsfmap
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.makeskyhtml module
-------------------------------------
-
-.. automodule:: apogee_drp.apred.makeskyhtml
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.mjdcube module
---------------------------------
-
-.. automodule:: apogee_drp.apred.mjdcube
    :members:
    :undoc-members:
    :show-inheritance:
@@ -124,14 +76,6 @@ apogee\_drp.apred.qa module
    :undoc-members:
    :show-inheritance:
 
-apogee\_drp.apred.qa\_orig module
----------------------------------
-
-.. automodule:: apogee_drp.apred.qa_orig
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 apogee\_drp.apred.rv module
 ---------------------------
 
@@ -140,50 +84,10 @@ apogee\_drp.apred.rv module
    :undoc-members:
    :show-inheritance:
 
-apogee\_drp.apred.rvcomp module
--------------------------------
+apogee\_drp.apred.sky module
+----------------------------
 
-.. automodule:: apogee_drp.apred.rvcomp
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.rvgrid module
--------------------------------
-
-.. automodule:: apogee_drp.apred.rvgrid
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.shift module
-------------------------------
-
-.. automodule:: apogee_drp.apred.shift
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.sincint module
---------------------------------
-
-.. automodule:: apogee_drp.apred.sincint
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.through module
---------------------------------
-
-.. automodule:: apogee_drp.apred.through
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-apogee\_drp.apred.vers\_comp module
------------------------------------
-
-.. automodule:: apogee_drp.apred.vers_comp
+.. automodule:: apogee_drp.apred.sky
    :members:
    :undoc-members:
    :show-inheritance:
@@ -203,7 +107,6 @@ apogee\_drp.apred.wave module
    :members:
    :undoc-members:
    :show-inheritance:
-
 
 Module contents
 ---------------

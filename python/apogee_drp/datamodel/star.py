@@ -3,7 +3,8 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 import subprocess
-from ..apred import sincint,wave as wav
+from ..apred import wave as wav
+from ..utils import sincint
 from ..utils import apload
 
 class Star(object):

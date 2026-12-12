@@ -2,9 +2,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import os
 from astropy.io import ascii, fits
-from ..aspcap import aspcap
-from ..speclib import sample, synth, lsf
-from ..utils import spectra
+from ...aspcap import aspcap
+from ...speclib import sample, synth, lsf
+from ...utils import spectra
 from scipy import interpolate, ndimage
 
 import pdb

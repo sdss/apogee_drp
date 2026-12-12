@@ -66,20 +66,28 @@ def _column(fiberdata: Any, name: str, default: Any = None) -> np.ndarray:
 
 
 def _validate_frame(frame: VisitFrame) -> tuple[list[ChipFrame], int, int]:
-    """Check a plate frame has every array apPlate/apVisit need; return (chips,
-    nfiber, npix).
+    """Check that ``frame`` has everything the apPlate/apVisit writers need.
+
+    Parameters
+    ----------
+    frame : VisitFrame
+
+    Returns
+    -------
+    chips : list of ChipFrame
+    nfibers, npixels : int
+
+    Raises
+    ------
+    ValueError
+        If a sky or telluric array is missing or has the wrong shape, or
+        the wavelength or LSF coefficients are missing.
     """
-    frame.validate()
-    chips = list(frame)
-    shape = chips[0].flux.shape
-    for chip in chips:
-        for name in ("wavelength", "sky", "skyerr", "telluric", "telluricerr"):
-            value = getattr(chip, name)
-            if value is None or np.asarray(value).shape != shape:
-                raise ValueError(f"{name} must have the same shape as flux")
-        if chip.lsfcoef is None or chip.wcoef is None:
-            raise ValueError("lsfcoef and wcoef are required")
-    return chips, shape[0], shape[1]
+    chips, nfibers, npixels = frame.require(
+        "wavelength", "sky", "skyerr", "telluric", "telluricerr")
+    if any(chip.lsfcoef is None or chip.wcoef is None for chip in chips):
+        raise ValueError("lsfcoef and wcoef are required")
+    return chips, nfibers, npixels
 
 
 def _image_hdu(

@@ -24,7 +24,8 @@ import sys
 import numpy as np
 import healpy as hp
 
-from ..apred import wave,sincint
+from ..apred import wave
+from . import sincint
 from . import spectra,yanny
 from .apspec import ApSpec
 from ..database import apogeedb

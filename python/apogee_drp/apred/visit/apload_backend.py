@@ -85,7 +85,7 @@ def _hdu_by_name(hdul: fits.HDUList, name: str, fallback: int | None = None) -> 
     return None
 
 
-def _fiber_rows(data, nfiber, name):
+def _fiber_major(data, nfiber, name):
     """Return a two-dimensional calibration array with fibers in rows."""
     array = np.asarray(data, dtype=np.float64)
     if array.ndim != 2:
@@ -449,7 +449,7 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
                     with fits.open(files[index], memmap=False) as hdul:
                         wavepars = _hdu_by_name(hdul, "WAVEPARS")
                     if wavepars is not None:
-                        chip.wcoef = _fiber_rows(
+                        chip.wcoef = _fiber_major(
                             wavepars, chip.flux.shape[0], "ap1D WAVEPARS")
             return frame
         raise ValueError(f"unsupported frame kind {kind!r}")
@@ -552,11 +552,11 @@ class ApLoadVisitBackend(NativeVisitBackendMixin):
                         f"no two-dimensional LSF coefficient array with "
                         f"{nfiber} fibers in {lsffiles[index]}"
                     )
-                chip.lsfcoef = _fiber_rows(lsf_data, nfiber, "LSF coefficients")
+                chip.lsfcoef = _fiber_major(lsf_data, nfiber, "LSF coefficients")
             if newwave or chip.wcoef is None or chip.wavelength is None:
                 with fits.open(wavefiles[index], memmap=False) as hdul:
                     if newwave or chip.wcoef is None:
-                        chip.wcoef = _fiber_rows(
+                        chip.wcoef = _fiber_major(
                             hdul[1].data, nfiber, "wave coefficients")
                     if newwave or chip.wavelength is None:
                         chip.wavelength = _pixel_image(

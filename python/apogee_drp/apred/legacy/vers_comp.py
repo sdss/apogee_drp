@@ -2,7 +2,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from astropy.io import fits
 from holtztools import plots
-from ..utils import apload, yanny
+from ...utils import apload, yanny
 import os
 import pdb
 

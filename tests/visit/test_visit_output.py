@@ -3,8 +3,8 @@ from astropy.io import fits
 
 from apogee_drp.apred.visit.io import BADERR
 from apogee_drp.apred.visit.output import PIXEL_BITS, STAR_BITS
-from apogee_drp.apred.visit.plate import write_plate_products
-from apogee_drp.apred.visit.products import build_visit_hdul, write_visit_products
+from apogee_drp.apred.visit.output import write_plate_products
+from apogee_drp.apred.visit.output import build_visit_hdul, write_visit_products
 from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
 
 

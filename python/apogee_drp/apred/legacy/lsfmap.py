@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 from astropy.io import ascii,fits
 from astropy.modeling import models,fitting
 from astropy.convolution import convolve, Box2DKernel
-from ..utils import apload
+from ...utils import apload
 #from pyvista import image
 from holtztools import plots,html
 import os

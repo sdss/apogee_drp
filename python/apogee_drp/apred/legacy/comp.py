@@ -1,7 +1,7 @@
 import os
 import numpy as np
 from holtztools import plots
-from ..utils import apload, bitmask
+from ...utils import apload, bitmask
 from astropy.io import fits
 
 chips=['a','b','c']

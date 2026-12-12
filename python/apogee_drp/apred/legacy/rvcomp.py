@@ -11,7 +11,7 @@ import esutil
 import pickle
 import yaml
 from astropy.io import fits
-from ..utils import apload, applot, bitmask, spectra, norm, yanny, gaia
+from ...utils import apload, applot, bitmask, spectra, norm, yanny, gaia
 from holtztools import plots, html, match, struct
 from dlnpyutils import utils as dln
 from scipy import interpolate
@@ -1584,7 +1584,7 @@ def overlap(fields) :
     fp.close()
 
 from apogee_drp.apred import wave
-from apogee_drp.apred import sincint
+from apogee_drp.utils import sincint
 
 def visitcomb(allvisit,load=None, apred='r13',telescope='apo25m',nres=[5,4.25,3.5],bconly=False,
               plot=False,write=True,dorvfit=True,apstar_vers='stars',logger=None):

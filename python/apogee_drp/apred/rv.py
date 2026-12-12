@@ -816,7 +816,7 @@ def dop_plot(outdir,obj,dopout,decomp=None) :
 
 
 from apogee_drp.apred import wave
-from apogee_drp.apred import sincint
+from apogee_drp.utils import sincint
 
 def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5,4.25,3.5],bconly=False,
               plot=False,write=True,dorvfit=True,apstar_vers='stars',logger=None):

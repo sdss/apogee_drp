@@ -108,10 +108,26 @@ apogee\_drp.utils.plugmap module
    :undoc-members:
    :show-inheritance:
 
+apogee\_drp.utils.sincint module
+--------------------------------
+
+.. automodule:: apogee_drp.utils.sincint
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 apogee\_drp.utils.spectra module
 --------------------------------
 
 .. automodule:: apogee_drp.utils.spectra
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+apogee\_drp.utils.telluric\_models module
+-----------------------------------------
+
+.. automodule:: apogee_drp.utils.telluric_models
    :members:
    :undoc-members:
    :show-inheritance:
@@ -131,7 +147,6 @@ apogee\_drp.utils.yanny module
    :members:
    :undoc-members:
    :show-inheritance:
-
 
 Module contents
 ---------------

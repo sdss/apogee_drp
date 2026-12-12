@@ -179,6 +179,39 @@ class VisitFrame:
         if len(nfibers) != 1:
             raise ValueError("all chips must have the same number of fibers")
 
+    def require(self, *names: str) -> tuple[list[ChipFrame], int, int]:
+        """Validate the frame and check that each chip has the named arrays.
+
+        Parameters
+        ----------
+        *names : str
+            ChipFrame fields (e.g. ``"err"``, ``"sky"``, ``"telluric"``) that
+            must be present on every chip with the same shape as ``flux``.
+
+        Returns
+        -------
+        chips : list of ChipFrame
+            The three chips, in order a, b, c.
+        nfibers, npixels : int
+            The common ``flux`` shape.
+
+        Raises
+        ------
+        ValueError
+            If :meth:`validate` fails, or a named array is missing or has
+            a different shape from ``flux``.
+        """
+
+        self.validate()
+        chips = list(self)
+        shape = chips[0].flux.shape
+        for chip in chips:
+            for name in names:
+                value = getattr(chip, name)
+                if value is None or np.asarray(value).shape != shape:
+                    raise ValueError(f"{name} must have the same shape as flux")
+        return chips, shape[0], shape[1]
+
     @classmethod
     def from_mapping(cls, frame: Mapping[str, Any]) -> "VisitFrame":
         """Build a VisitFrame from a dict (the older frame form).

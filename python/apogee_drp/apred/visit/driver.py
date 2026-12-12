@@ -850,8 +850,9 @@ def ap1dvisit(
     Returns
     -------
     results : list of VisitResult
-        Currently always empty: the plan's :class:`VisitResult` is filled
-        in but not added to the list.  Failed exposures are only logged.
+        One :class:`VisitResult` for the plan: the output files, the
+        number of exposures processed and failed, and the error messages
+        of failed exposures.
 
     Raises
     ------
@@ -900,10 +901,11 @@ def ap1dvisit(
 
     log.info('')
     log.info('=========================================================================')
-    log.info('Processing Plan file '+planfile)
+    log.info('Processing Plan file '+str(planfile))
     log.info('=========================================================================')
         
-    outcome = VisitResult(planfile=planfile)  # load the plan file
+    outcome = VisitResult(planfile=str(planfile))  # load the plan file
+    results.append(outcome)
     # Loading the plugmap file
     plan = backend.load_plan(planfile, verbose=verbose)
     plate_type = str(plan.get("platetype", "normal")).strip().lower()

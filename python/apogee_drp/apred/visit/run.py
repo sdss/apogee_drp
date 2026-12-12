@@ -66,15 +66,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         telescope=args.telescope,
         verbose=args.verbose,
     )
-    results = ap1dvisit(
-        args.planfiles,
-        backend,
-        clobber=args.clobber,
-        test=args.test,
-        halt=args.halt,
-        dithonly=args.dithonly,
-        verbose=args.verbose,
-    )
+    results = []
+    for planfile in args.planfiles:
+        results += ap1dvisit(
+            planfile,
+            backend,
+            clobber=args.clobber,
+            test=args.test,
+            halt=args.halt,
+            dithonly=args.dithonly,
+            verbose=args.verbose,
+        )
     failed = [result for result in results if result.errors]
     for result in results:
         state = "FAILED" if result.errors else "OK"
