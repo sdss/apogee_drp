@@ -9,6 +9,7 @@ Subpackages
 
    apogee_drp.apred
    apogee_drp.core
+   apogee_drp.datamodel
    apogee_drp.misc
    apogee_drp.plan
    apogee_drp.tests

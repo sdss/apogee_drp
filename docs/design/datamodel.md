@@ -1,0 +1,183 @@
+# Design: a common data model for APOGEE pipeline files
+
+Status: step 1 implemented (uncommitted), 2026-12-11; steps 2-5 to do.
+
+## 1. Goal
+
+One place in the pipeline that knows what each APOGEE file looks like, so that:
+
+- every file type is read and written by the same small engine, from a declared layout;
+- the pipeline passes the same few in-memory classes between steps;
+- a file format change is made in one table, not in several reader and writer functions.
+
+What a file *is called* and *where it lives* stays in `ApLoad` (sdss-tree) and `datamodel/products.py`. This design is about what is *inside* the files.
+
+## 2. Where things stand
+
+**Readers and writers are spread out.** 41 modules in `apred/` and `utils/` open FITS files directly (`monitor` 57 calls, `ApLoad` 27, `qa` 26, `ap2d` 13, `psf` 11, ...). The same format is often handled in more than one place:
+
+| Format | Written by | Read by |
+|---|---|---|
+| ap2D | `ap3d.write_ap2d` (and IDL `ap3d`) | `ApLoad.ap2D`, `ApLoad.frame`, `ap2d` |
+| ap1D | `ap2d.ap2dproc` (inline, HDUs built one by one) | `ApLoad.ap1D`, `ApLoad.spectrum`, `visit/read.read_1d` |
+| apCframe | `visit/io.write_cframes` (and IDL) | `visit/io.read_cframes`, `ApLoad.apCframe`, `ApLoad.cframe` |
+| apPlate | `visit/output.write_plate_products` (and IDL) | `visit/read.read_plate`, `ApLoad.apPlate` |
+| apVisit | `visit/output.build_visit_hdul` (and IDL) | `ApLoad.apVisit` (which returns a `utils/apspec.ApSpec`, used by `rv`) |
+
+`ApLoad`'s older methods (`ap1D`, `apCframe`, ...) return raw `HDUList`s or dicts of arrays; the newer ones (`frame`, `spectrum`, `cframe`) return dicts with lower-case keys. Each caller then knows the HDU numbers itself.
+
+**`datamodel/` today.** `products.py` (which files make up a product) is finished and used by `ApLoad` and the calibration code. The other modules are an unfinished first attempt and are not used anywhere:
+
+- `frame.py` (`Frame`, ap2D): `copy()` uses `copy` without importing it.
+- `ap1d.py`: a second class also named `Frame`; `__getitem__` and `__repr__` use `self.norder`, which is never set; `write` uses `outlong`, `errout` and `self.wave`, none of which are defined.
+- `base.py`: `mainheader` uses an undefined `plan`.
+- `bpm.py`, `detector.py`, `star.py`: each repeats the same `flux`/`err`/`mask` property code.
+
+Outside `datamodel/`, `utils/apspec.ApSpec` is another single-star spectrum class, used by `ApLoad.apVisit`/`apStar` and by `rv`.
+
+**The new visit code** (Phase 2) already has the in-memory shape this design generalizes: `ChipFrame` (one chip's arrays + header) and `VisitFrame` (three chips + frame-level tables), in `apred/visit/models.py`.
+
+## 3. The files, as they are on disk
+
+From production `daily` files (MJD 61376). Shapes are numpy order (NAXIS2, NAXIS1).
+
+| Type | Per chip? | HDUs |
+|---|---|---|
+| ap2D | yes | 0 header; 1 FLUX (2048,2048) f32; 2 ERROR f32; 3 MASK i16 |
+| ap1D | yes | 0; 1 FLUX (300,2048) f32; 2 ERROR f32; 3 MASK i16; 4 WAVELENGTH f64; 5 WAVEPARS (14,300) f64; 6 FPITABLE table |
+| apCframe | yes | 0; 1-4 as ap1D; 5 SKY FLUX; 6 SKY ERROR; 7 TELLURIC; 8 TELLURIC ERROR (all f32); 9 WAVE COEFFICIENTS (14,300) f64; 10 LSF COEFFICIENTS (26,300) f64; 11 plugmap table (300 rows); 12 plugmap header table; 13 telluric-star table; 14 shift table |
+| apPlate | yes | as apCframe but (300,4096); 11 plugmap; 12 plugmap header; 13 SHIFT (one row per exposure); 14 PAIR; 15 flux conversion (300,) |
+| apVisit | no (one per star) | 0; 1-8 (3,4096), one row per chip; 9 WAVE COEFFICIENTS (3,14); 10 LSF COEFFICIENTS (3,26); 11 visit row (80 columns) |
+| apFlux | yes | 0; 1 RELATIVE FLUX (300,2048); 2 THROUGHPUT (300,); 3 REFERENCE SPECTRUM (2048,); 4 MEDIUM REFERENCE SPECTRUM |
+| apWave | yes | 0; 1 WAVEPARS (14,300); 2 WAVELENGTH (300,2048); 3 WAVE PARS (7,300); 4 MEDIAN RMS; 5 MEDIAN SIG; 6 WAVE ORIGINAL ALLPARS; 7 GROUPS TABLE |
+| apLSF | yes | 0; 1 LSFPARS (26,300) f32; 2 LSF ARRAY (25,300,2048) |
+| apFlat | yes | 0; 1 FLAT; 2 SPECTRAL FLAT; 3 MASK u8 |
+| apDark | yes | 0; 1 DARK (100,2048,2048); 2 CHI-SQUARED; 3 MASK u8 |
+| apBPM | yes | 0 BPM (2048,2048) i16 (data in the primary HDU) |
+| apPSF / apEPSF | yes | trace table + images; apEPSF is ~300 one-row tables |
+| apTelluric | yes | 0 WAVELENGTH; 1-7 model grids (4,3,300,4176), no EXTNAMEs |
+
+Things any common reader has to cope with, all seen in real files:
+
+1. **Coefficient arrays are stored transposed.** Per-fiber coefficients are (ncoef, nfiber) on disk but used as (nfiber, ncoef) in Python.
+2. **Same content, different names.** The wavelength coefficients are `WAVEPARS` in ap1D and `WAVE COEFFICIENTS` in apCframe. `ApLoad.spectrum` looks only for the second name and then falls back to HDU 9, which an ap1D file doesn't have, so it silently returns no `wcoef` for ap1D files. `visit/read.read_1d` has its own `WAVEPARS` fallback to work around this. The same positional fallback also fills `sky` with the WAVEPARS array (HDU 5) and `skyerr` with the FPI table (HDU 6) for ap1D files. This is harmless today, because sky subtraction resets both before using them. It shows why a fallback by position should only be used when the layout says what is at that position.
+3. **Some HDUs have no EXTNAME.** Production apCframe and apPlate files written by IDL have no EXTNAME on HDUs 11-15. The new Python writer gives them names (PLUGMAP, PLUGMAP HEADER, TELLURIC, SHIFT, PAIR, FLUX CONVERSION). Readers must accept both.
+4. **Duplicate names.** apCframe has an image `TELLURIC` (HDU 7) and a table `TELLURIC` (HDU 13).
+5. **IDL table conventions.** Columns are upper case, and some array columns are transposed (CHIPSHIFT is (2,3) on disk, (3,2) in Python). The shift table spells one column `SHFITERR` in apCframe but `SHIFTERR` in apPlate.
+6. **Type details.** The mask is int16 in IDL-written ap2D files, but `ap3d.write_ap2d` writes uint16 (stored as int16 with BZERO=32768). Bad-pixel errors are written as 1e10 and non-finite fluxes as 0.
+
+## 4. Design
+
+### 4.1 Package layout (as built in step 1)
+
+```
+datamodel/
+    __init__.py      read(), write(), read_files(), write_files(), filenames(), exists()
+    products.py      which files make up a product (unchanged)
+    layouts.py       the HDU layout of every file type: LAYOUTS
+    fitsio.py        HDU, Layout, IOInfo; read_layout() and write_layout()
+    frame.py         ChipFrame, Frame, ChipSet (moved from apred/visit/models.py)
+    spectrum.py      StarSpectrum (apVisit)
+    calibration.py   one container per calibration file type
+```
+
+The unused first attempt (`ap1d.py`, `bpm.py`, `detector.py`, `base.py`, the old `frame.py` and `star.py`) is removed. `apred/visit/models.py` now only re-exports `ChipFrame` and `Frame` (as `VisitFrame`), so the visit code is unchanged until step 2. The planned `tables.py` and `headers.py` weren't needed for step 1: the engine reuses each table's column definitions and each HDU's header, which covers the IDL conventions exactly. They come with step 2, for building new tables and provenance headers.
+
+### 4.2 Layouts
+
+Each file type is declared once in `layouts.py`. An `HDU` spec has the container field, the EXTNAME for new data and other names accepted when reading, image or table, the on-disk dtype for new data, whether it is stored transposed, whether it is optional, whether it repeats (one HDU per fiber or per airmass), a fill value for non-finite numbers, and header cards and HISTORY lines for new data. `hdus[0]` is the primary HDU, so files with data in the primary HDU (apBPM, apTelluric, ...) need no special case.
+
+26 file types have layouts:
+
+| Group | Types (container) |
+|---|---|
+| Exposures and visits | 2D, 1D, Cframe, Plate (`ChipFrame`; three chips make a `Frame`); Visit (`StarSpectrum`) |
+| Detector | BPM, Dark, DarkRate, Detector, Flat, Littrow, Persist |
+| Traces and PSFs | PSF (`PSFCal`), EPSF (one table per fiber), ETrace and Fiber (`Trace`), PSFModel, Sparse |
+| Spectral | Flux, LSF, Wave, DailyWave (`WaveCal`), WaveFPI, Telluric (`TelluricGrid`, one HDU per airmass), Lines and FPILines (`LineList`) |
+
+Not yet covered: ap2Dmodel, apPersistModel, apResponse and apLSF diagnostics files (none were found in production to check against), apStar, and the old 3-chip apWaveFPI format (`apWaveFPI-<mjd>-<num>`).
+
+### 4.3 The engine (`fitsio.py`)
+
+**Reading** finds each HDU in this order:
+
+1. By exact EXTNAME or alias. `WAVEPARS` and `WAVE PARS` are different HDUs of an apWave file.
+2. By the same names, ignoring spaces.
+3. By position.
+4. By the next unused HDU of the right kind. A missing optional HDU shifts all later positions (e.g. an IDL apVisit without FLUX CONVERSION).
+
+An HDU that has an EXTNAME is only taken by a spec that knows that name. When two HDUs share a name (apCframe's image and table TELLURIC), image or table decides.
+
+Other cases the reader handles:
+
+- **Data in the "wrong" HDU.** A file whose first data array is in the primary HDU while the layout has an empty primary (old apLSF) is detected, the reverse too, and written back the same way.
+- **Empty placeholder HDUs.** IDL writes an empty image for an empty structure (the PAIR table of an undithered apPlate). That field reads as None and the empty HDU is written back in its place.
+- **HDUs the layout doesn't list** are kept and written back at the end.
+
+**What is remembered** is stored in `container.io`: each HDU's header, the on-disk dtypes, the table column definitions (names, formats, TDIM, units), and placeholders. Writing uses it, so a file read and written back is the same file. A container built from scratch is written with the layout's names, dtypes and cards. Unsigned masks (stored as int16 with BZERO) come back as uint16.
+
+**In memory**, per-fiber coefficients are (nfiber, ncoef), spectra are (nfiber, npix), and table columns are lower case.
+
+### 4.4 Containers
+
+**`ChipFrame` / `Frame`** (`frame.py`) are the Phase 2 classes, moved, with `VisitFrame` renamed to `Frame`. `ChipFrame` gained `extra: dict` for the HDUs only one type has: the apCframe/apPlate tables (`plugmap`, `plugmap_header`, `tellstar`, `shift`, `pair`), `fluxcorr`, ap2D's `persist`, and ap1D's `fpitable`. Every table is stored per chip, so a file is always written back exactly. `Frame.table(name)` reads a table from chip a, and `Frame.set_table(name, value)` sets it on all three.
+
+**`ChipSet`** holds the three chip files of a calibration product.
+
+**`StarSpectrum`** (`spectrum.py`) is one star's apVisit, with the chips as rows. `utils/apspec.ApSpec` stays until `rv` is moved over.
+
+**Calibration containers** (`calibration.py`): `BPM`, `DarkCal`, `DarkRate`, `Detector`, `FlatCal`, `Littrow`, `Persist`, `PSFCal`, `EPSF`, `Trace`, `PSFModel`, `Sparse`, `FluxCal`, `LSFCal`, `WaveCal`, `WaveFPI`, `TelluricGrid` and `LineList`. Their field names say what each array is; the docstrings give shapes and, where the files have no EXTNAMEs, which IDL routine wrote them.
+
+### 4.5 Public API
+
+```python
+from apogee_drp import datamodel as dm
+
+frame = dm.read("Cframe", load, num=58140013, plate=28708, mjd=61376, field="104571")
+flux = dm.read("apFlux", load, num=58140051)        # ChipSet of FluxCal
+psf = dm.read_files("PSF", "/path/apPSF-a-58220101.fits")
+dm.write_files(flux, "Flux", ["a.fits", "b.fits", "c.fits"])
+dm.write(frame, "Cframe", load, num=..., plate=..., mjd=..., field=...)
+dm.exists("Flux", load, num=58140051)
+```
+
+File names come from `ApLoad.filename`; DailyWave and Telluric use the resolvers in `products.py`. `ApLoad.read()` comes in step 5, and ApLoad's existing methods keep their return types.
+
+### 4.6 What stays as it is
+
+- File paths: `ApLoad` / sdss-tree and `products.py`.
+- `apred/visit/visit.py` (`Visit`): the settings of one plan, not a file format.
+- Summary tables (apVisitSum, allVisit, allStar, apPlateData) stay plain astropy Tables read where they are used.
+- `monitor`, `qa`, `apzip`: they mostly read summary tables and are left alone.
+
+## 5. Rollout
+
+Each step is merged on its own after a check against real data. All runs write to scratch only.
+
+1. **Engine, layouts, containers and round-trip tests: done.** Layouts cover every file type in section 4.2, calibrations included.
+2. **Visit code.** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
+3. **ap2d and ap3d.** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
+4. **Calibration code**, one product at a time when its code is next touched, reads and writes through `dm`.
+5. **`ApLoad.read()`.**
+
+This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py` (step 2 does it). The other Phase 3 items, splitting the sinc math out of `combine.py` and merging the two dither modules, are independent.
+
+## 6. Decisions (2026-12-11)
+
+1. **Orientation in memory:** (nfiber, npix) for spectra and (nfiber, ncoef) for coefficients.
+2. **Table columns in memory:** lower case. They are written back with the file's own names, or upper case for a new IDL-style table.
+3. **Names IDL didn't write:** new data gets the layout's EXTNAMEs. Data read from a file keeps exactly what the file had, including no EXTNAME, `SHFITERR`, and the mask dtype.
+4. **Calibration containers:** one small typed class per product.
+5. **ApLoad:** add `read()` only.
+6. **Names:** `Frame` and `ChipFrame` in `datamodel`; `VisitFrame` stays as an alias until step 2.
+7. **Scope:** every calibration file type, including apPSF, apEPSF and apTelluric.
+
+## 7. Step 1 results
+
+- **Production round trip.** Every file type was read, written back to scratch, and compared HDU by HDU: header cards, dtypes, shapes, values, and table column names, formats and dims. This covered 238 production files: oldest, middle and newest of each type, both telescopes, plus visits and exposures from six eras (MJD 59317 to 61376, plate and FPS). All 238 are identical, apart from the three accepted differences below. `tests/datamodel/test_roundtrip_production.py` repeats this for the newest file of each type when `APOGEE_DATAMODEL_ROUNDTRIP=1`.
+- **Accepted differences,** none of which affects data or any reader:
+  - Astropy always writes BITPIX = 8 on a primary HDU without data; IDL writes 16.
+  - The stray `SIMPLE = T` that IDL MWRFITS leaves inside some extension headers (apDark, apLSF) is not written back. It is invalid there, and astropy won't write it without disabling verification.
+  - Strings in IDL tables are padded with spaces, in astropy with NULs. Both are stripped on reading.
+- **Unit tests.** `tests/datamodel/test_datamodel.py` covers each reading rule above on small synthetic files.

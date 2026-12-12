@@ -1,0 +1,240 @@
+"""Unit tests of apogee_drp.datamodel on small synthetic files.
+
+The round trip of real production files of every type is in
+test_roundtrip_production.py (run where the production tree is mounted).
+"""
+
+import numpy as np
+import pytest
+from astropy.io import fits
+from astropy.table import Table
+
+from apogee_drp import datamodel as dm
+from apogee_drp.datamodel.fitsio import HDU, Layout
+
+from fitscompare import compare_files
+
+
+def _write(path, hdus):
+    fits.HDUList(hdus).writeto(path)
+    return str(path)
+
+
+def test_layout_lookup():
+    assert dm.layout("Cframe") is dm.layout("apCframe") is dm.layout("cframe")
+    assert dm.layout("asWave").kind == "Wave"
+    with pytest.raises(ValueError, match="unknown file type"):
+        dm.layout("apNothing")
+
+
+def test_every_layout_has_its_container_fields():
+    for kind, lay in dm.LAYOUTS.items():
+        obj = dm.fitsio.empty_container(lay.container)
+        for spec in lay.hdus:
+            if spec.field is None:
+                continue
+            known = spec.field in lay.container.__dataclass_fields__
+            assert known or isinstance(getattr(obj, "extra", None), dict), (kind, spec.field)
+
+
+def test_new_container_gets_layout_names_and_types(tmp_path):
+    flux = dm.FluxCal(relflux=np.ones((3, 5)), throughput=np.arange(3.0),
+                      refspec=np.zeros(5), medrefspec=np.zeros(5))
+    out = dm.write_files(flux, "Flux", tmp_path / "f.fits")[0]
+    with fits.open(out) as hdul:
+        assert [h.header.get("EXTNAME") for h in hdul[1:]] == [
+            "RELATIVE FLUX", "THROUGHPUT", "REFERENCE SPECTRUM", "MEDIUM REFERENCE SPECTRUM"]
+        assert hdul[1].data.dtype == np.dtype(">f4")
+
+
+def test_unnamed_idl_file_is_read_by_position(tmp_path):
+    # IDL apFlux: no EXTNAMEs.
+    f = _write(tmp_path / "idl.fits", [
+        fits.PrimaryHDU(), fits.ImageHDU(np.ones((3, 5), "f4")),
+        fits.ImageHDU(np.arange(3, dtype="f4")), fits.ImageHDU(np.zeros(5, "f4")),
+        fits.ImageHDU(np.zeros(5, "f4"))])
+    flux = dm.read_files("Flux", f)
+    np.testing.assert_array_equal(flux.throughput, [0, 1, 2])
+    out = dm.write_files(flux, "Flux", tmp_path / "out.fits")[0]
+    assert compare_files(f, out) == []        # still unnamed: written as read
+
+
+def test_primary_data_offset_old_lsf(tmp_path):
+    # Old apLSF: LSFPARS in the primary HDU, LSF ARRAY in HDU 1.
+    pars = np.arange(26 * 4, dtype="f4").reshape(26, 4)
+    f = _write(tmp_path / "lsf.fits", [fits.PrimaryHDU(pars),
+                                       fits.ImageHDU(np.ones((2, 4, 6), "f4"))])
+    lsf = dm.read_files("LSF", f)
+    assert lsf.io.primary_offset == -1
+    assert lsf.lsfcoef.shape == (4, 26)               # (nfiber, npar) in memory
+    out = dm.write_files(lsf, "LSF", tmp_path / "out.fits")[0]
+    assert compare_files(f, out) == []
+
+
+def test_exact_names_before_spaceless(tmp_path):
+    # apWave has both WAVEPARS and WAVE PARS.
+    f = _write(tmp_path / "wave.fits", [
+        fits.PrimaryHDU(),
+        fits.ImageHDU(np.full((7, 4), 3.0), name="WAVE PARS"),
+        fits.ImageHDU(np.full((14, 4), 1.0), name="WAVEPARS"),
+        fits.ImageHDU(np.ones((4, 6)), name="WAVELENGTH"),
+        fits.ImageHDU(np.ones((4, 2)), name="MEDIAN RMS"),
+        fits.ImageHDU(np.ones((4, 2)), name="MEDIAN SIG"),
+        fits.ImageHDU(np.ones((9, 4)), name="WAVE ORIGINAL ALLPARS")])
+    wave = dm.read_files("Wave", f)
+    assert wave.wcoef.shape == (4, 14) and np.all(wave.wcoef == 1)
+    assert wave.wavepars.shape == (4, 7) and np.all(wave.wavepars == 3)
+    assert wave.groups is None                         # optional, absent
+
+
+def test_same_name_image_and_table(tmp_path):
+    spectra = [fits.ImageHDU(np.ones((2, 3), "f4"), name=n) for n in (
+        "FLUX", "ERROR", "MASK", "WAVELENGTH", "SKY FLUX", "SKY ERROR",
+        "TELLURIC", "TELLURIC ERROR")]
+    coef = [fits.ImageHDU(np.ones((4, 2)), name="WAVE COEFFICIENTS"),
+            fits.ImageHDU(np.ones((5, 2)), name="LSF COEFFICIENTS")]
+    tables = [fits.BinTableHDU(Table({"FIBERID": [300, 299]}), name="PLUGMAP"),
+              fits.BinTableHDU(Table({"PLATE": [1]}), name="PLUGMAP HEADER"),
+              fits.BinTableHDU(Table({"SCALE": [2.0]}), name="TELLURIC"),
+              fits.BinTableHDU(Table({"TYPE": ["xcorr"]}), name="SHIFT")]
+    f = _write(tmp_path / "cf.fits", [fits.PrimaryHDU()] + spectra + coef + tables)
+    chip = dm.read_files("Cframe", f)
+    assert isinstance(chip.telluric, np.ndarray)
+    assert chip.extra["tellstar"]["scale"][0] == 2.0   # lower-case columns
+    assert chip.wcoef.shape == (2, 4)
+    out = dm.write_files(chip, "Cframe", tmp_path / "out.fits")[0]
+    assert compare_files(f, out) == []
+
+
+def test_missing_optional_shifts_later_positions(tmp_path):
+    # IDL apVisit: no FLUX CONVERSION; HDU 11 is the unnamed visit table.
+    images = [fits.ImageHDU(np.ones((3, 4), "f4")) for _ in range(8)]
+    images += [fits.ImageHDU(np.ones((3, 2))), fits.ImageHDU(np.ones((3, 2)))]
+    f = _write(tmp_path / "v.fits", [fits.PrimaryHDU()] + images +
+               [fits.BinTableHDU(Table({"APOGEE_ID": ["2M00"]}))])
+    star = dm.read_files("Visit", f)
+    assert star.extra.get("fluxcorr") is None
+    assert star.visit["apogee_id"][0] == "2M00"
+    out = dm.write_files(star, "Visit", tmp_path / "out.fits")[0]
+    assert compare_files(f, out) == []
+
+
+def test_repeat_tables_epsf(tmp_path):
+    tabs = [fits.BinTableHDU(Table({"FIBER": [np.int16(i)], "LO": [np.int32(i)],
+                                    "IMG": [np.ones((2 + i, 3), "f4")]})) for i in range(3)]
+    f = _write(tmp_path / "e.fits", [fits.PrimaryHDU()] + tabs)
+    epsf = dm.read_files("EPSF", f)
+    assert len(epsf.fibers) == 3 and epsf.fibers[2]["img"].shape == (1, 4, 3)
+    out = dm.write_files(epsf, "EPSF", tmp_path / "out.fits")[0]
+    assert compare_files(f, out) == []
+
+
+def test_unsigned_mask_and_unknown_hdus_kept(tmp_path):
+    f = _write(tmp_path / "2d.fits", [
+        fits.PrimaryHDU(), fits.ImageHDU(np.ones((4, 4), "f4"), name="FLUX"),
+        fits.ImageHDU(np.ones((4, 4), "f4"), name="ERROR"),
+        fits.ImageHDU(np.full((4, 4), 40000, "u2"), name="MASK"),
+        fits.ImageHDU(np.zeros(3), name="SOMETHING NEW")])
+    chip = dm.read_files("2D", f)
+    assert chip.mask.dtype == np.uint16 and chip.mask[0, 0] == 40000
+    assert len(chip.io.extra_hdus) == 1
+    out = dm.write_files(chip, "2D", tmp_path / "out.fits")[0]
+    assert compare_files(f, out) == []
+
+
+def test_fill_nonfinite_for_new_ap2d(tmp_path):
+    flux = np.ones((2, 2), "f4"); flux[0, 0] = np.nan
+    err = np.ones((2, 2), "f4"); err[1, 1] = np.inf
+    chip = dm.ChipFrame(flux=flux, err=err, mask=np.zeros((2, 2), "i2"))
+    out = dm.write_files(chip, "2D", tmp_path / "2d.fits")[0]
+    with fits.open(out) as hdul:
+        assert hdul["FLUX"].data[0, 0] == 0 and hdul["ERROR"].data[1, 1] == 1e10
+
+
+def test_required_hdu_missing(tmp_path):
+    f = _write(tmp_path / "bad.fits", [fits.PrimaryHDU(), fits.ImageHDU(np.ones(3))])
+    with pytest.raises(ValueError, match="no image HDU"):
+        dm.read_files("Flux", f)
+    with pytest.raises(FileNotFoundError):
+        dm.read_files("Flux", tmp_path / "none.fits")
+
+
+def test_three_chips_make_frame_or_chipset(tmp_path):
+    files = []
+    for c in "abc":
+        flux = dm.FluxCal(relflux=np.ones((2, 3)), throughput=np.ones(2),
+                          refspec=np.ones(3), medrefspec=np.ones(3))
+        files += dm.write_files(flux, "Flux", tmp_path / f"apFlux-{c}-1.fits")
+    cs = dm.read_files("Flux", files)
+    assert isinstance(cs, dm.ChipSet) and cs.chip("b").filename == files[1]
+    written = dm.write_files(cs, "Flux", [tmp_path / f"o{c}.fits" for c in "abc"])
+    assert len(written) == 3
+    chips = [dm.ChipFrame(flux=np.ones((2, 3)), err=np.ones((2, 3)),
+                          mask=np.zeros((2, 3), "i2")) for _ in range(3)]
+    frame_files = dm.write_files(dm.Frame(*chips), "2D",
+                                 [tmp_path / f"2d{c}.fits" for c in "abc"])
+    frame = dm.read_files("2D", frame_files)
+    assert isinstance(frame, dm.Frame)
+    frame.set_table("shift", Table({"a": [1]}))
+    assert frame.table("shift") is frame.chipc.extra["shift"]
+
+
+def test_filenames_use_apload():
+    class FakeLoad:
+        telescope = "apo25m"
+
+        def filename(self, root, chip=None, **kw):
+            return f"/x/ap{root}-{chip}-{kw['num']}.fits" if chip else f"/x/ap{root}-{kw['num']}.fits"
+
+    assert dm.filenames("Flux", FakeLoad(), num=5) == [
+        "/x/apFlux-a-5.fits", "/x/apFlux-b-5.fits", "/x/apFlux-c-5.fits"]
+    assert dm.filenames("Littrow", FakeLoad(), num=5) == ["/x/apLittrow-b-5.fits"]
+    assert dm.filenames("Sparse", FakeLoad(), num=5) == ["/x/apSparse-5.fits"]
+
+
+def test_custom_layout_round_trip(tmp_path):
+    from dataclasses import dataclass, field
+    from apogee_drp.datamodel.fitsio import FileData
+
+    @dataclass
+    class Thing(FileData):
+        image: object = None
+        header: fits.Header = field(default_factory=fits.Header)
+        filename: str = ""
+
+    lay = Layout("Thing", Thing, (HDU(None), HDU("image", "IMG", dtype="i4")))
+    out = dm.write_layout(Thing(image=np.arange(4)), tmp_path / "t.fits", lay)
+    back = dm.read_layout(out, lay)
+    assert back.image.dtype == np.dtype(">i4") and back.io.headers["image"]["EXTNAME"] == "IMG"
+
+
+def test_idl_header_quirks_kept(tmp_path):
+    # IDL: EXTEND = T in a single-HDU file; SIMPLE = T inside an extension.
+    p = fits.PrimaryHDU(np.ones((2, 2), "i2"))
+    p.header["EXTEND"] = True
+    f1 = _write(tmp_path / "bpm.fits", [p])
+    out1 = dm.write_files(dm.read_files("BPM", f1), "BPM", tmp_path / "o1.fits")[0]
+    assert fits.getheader(out1).get("EXTEND") is True
+    ext = fits.ImageHDU(np.ones((2, 3, 4), "f4"))
+    ext.header.insert(1, ("SIMPLE", True))
+    f2 = str(tmp_path / "lsf.fits")
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.ones((26, 3), "f4")), ext]).writeto(
+        f2, output_verify="ignore")
+    out2 = dm.write_files(dm.read_files("LSF", f2), "LSF", tmp_path / "o2.fits")[0]
+    assert "SIMPLE" not in fits.getheader(out2, 2)    # invalid there: dropped
+    assert compare_files(f2, out2) == []
+
+
+def test_empty_hdu_placeholder_idl_plate(tmp_path):
+    # Undithered IDL apPlate: an empty image where the PAIR table goes,
+    # then FLUX CONVERSION.
+    hdus = [fits.PrimaryHDU()] + [fits.ImageHDU(np.ones((2, 3), "f4")) for _ in range(8)]
+    hdus += [fits.ImageHDU(np.ones((4, 2))), fits.ImageHDU(np.ones((5, 2)))]
+    hdus += [fits.BinTableHDU(Table({"FIBERID": [1, 2]})), fits.BinTableHDU(Table({"PLATE": [1]})),
+             fits.BinTableHDU(Table({"INDEX": [0]})), fits.ImageHDU(),
+             fits.ImageHDU(np.ones(2, "f4"))]
+    f = _write(tmp_path / "plate.fits", hdus)
+    chip = dm.read_files("Plate", f)
+    assert chip.extra["pair"] is None and chip.extra["fluxcorr"].shape == (2,)
+    out = dm.write_files(chip, "Plate", tmp_path / "out.fits")[0]
+    assert compare_files(f, out) == []

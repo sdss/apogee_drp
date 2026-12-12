@@ -1,254 +1,283 @@
-import os
+"""Frames: spectra or detector images on the three chips.
+
+A :class:`ChipFrame` is the data of one chip file: ap2D (detector image,
+(2048, 2048)), ap1D, apCframe or apPlate (spectra, (nfiber, npix): row i
+is fiber index i, fiber ID = 300 - i).  A :class:`Frame` is the three
+chips of one exposure or visit.  :class:`ChipSet` holds the three chip
+files of a calibration product.
+
+Read and write them with :func:`apogee_drp.datamodel.read` and
+:func:`apogee_drp.datamodel.write`; the file layouts are in
+:mod:`apogee_drp.datamodel.layouts`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Generic, Iterator, Mapping, TypeVar
+
 import numpy as np
 from astropy.io import fits
-from ..utils import apload
-from .base import APOGEEBase
 
-chips = ['a','b','c']
+from .fitsio import FileData
 
-def getfilename(fname=None,**kwargs):
-    """ Get the filenames """
-    if fname is None and len(kwargs)==0:
-        raise ValueError("Must input filename or sdss_access/tree keyword parameters")
-    # You can input a filename OR input the sdss_access/tree information
-    #   num, apred, telescope
-    if fname is None and len(kwargs)>0:
-        if 'num' not in kwargs.keys():
-            raise ValueError('num parameter must be input')
-        # Local filename
-        if 'apred' not in kwargs.keys() and 'telescope' not in kwargs.keys():
-            load = apload.ApLoad(apred='daily',telescope='apo25m')
-            filename = os.path.basename(load.filename('2D',num=kwargs['num'],chips=True))
-        # Full filename
-        elif 'apred' in kwargs.keys() and 'telescope' in kwargs.keys():
-            load = apload.ApLoad(apred=kwargs['apred'],telescope=kwargs['telescope'])
-            filename = load.filename('2D',num=kwargs['num'],chips=True)
-        else:
-            raise ValueError('apred and telescope must be input')
-        # Loop over the three chips
-        fdir = os.path.dirname(filename)
-        base = os.path.basename(filename)
-        files = 3*[None]
-        for i,ch in enumerate(chips):
-            files[i] = os.path.join(fdir,base.replace('2D-','2D-'+ch+'-'))
-    else:
-        files = [fname]
-    return files
+CHIPS = ("a", "b", "c")
 
-def combinechips(frames):
-    """ Combine frames for multiple chips."""
-    shape = [len(frames)]+list(frames[0].shape)
-    dtype = frames[0].flux.dtype
-    zr = np.zeros(shape,dtype)
-    fr = Frame(zr,header=frames[0].header,err=zr,
-               mask=zr.astype(frames[0].mask.dtype),filename=frames[0].filename)
-    for i in range(len(frames)):
-        if frames[i].flux is not None:
-            fr.flux[i,:,:] = frames[i].flux
-        if frames[i].err is not None:
-            fr.err[i,:,:] = frames[i].err
-        if frames[i].mask is not None:
-            fr.mask[i,:,:] = frames[i].mask
-    # observatory, chips, nchips, files
-    fr.observatory = frames[0].observatory
-    fr.nchips = len(frames)
-    fr.chips = [f.chips[0] for f in frames]
-    fr.chipfiles = [f.filename for f in frames]
-    return fr
 
-class Frame(APOGEEBase):
-    """
-    Data model for Frame/ap2D files
+@dataclass
+class ChipFrame(FileData):
+    """Spectra and calibrations of one chip (a, b or c) of one frame.
+
+    ``error`` is an alias of ``err`` (the IDL spelling).
+
+    Attributes
+    ----------
+    flux : ndarray, shape (nfiber, npix)
+        Spectra.
+    err : ndarray, shape (nfiber, npix)
+        1-sigma errors.  Bad pixels have a large value (``BADERR``).
+    mask : ndarray of int, shape (nfiber, npix)
+        PIXMASK bits.
+    header : astropy.io.fits.Header
+        Header of the chip file.
+    filename : str
+        File it was read from, if any.
+    wavelength : ndarray, shape (nfiber, npix), optional
+        Wavelengths in Angstroms (vacuum).
+    sky, skyerr : ndarray, optional
+        Sky spectrum subtracted, and its error.
+    skyscale : float, optional
+        Scale applied to the sky spectrum by the sky subtraction.
+    telluric, telluricerr : ndarray, optional
+        Telluric absorption divided out, and its error.
+    wcoef : ndarray, shape (nfiber, ncoef), optional
+        Wavelength-solution coefficients per fiber.
+    lsfcoef : ndarray, shape (nfiber, ncoef), optional
+        LSF coefficients per fiber.
+    wavefile, lsffile : str, optional
+        Calibration files used.
+    wave_dir : str, optional
+        Directory of the wavelength calibration.
+    skyscale : float, optional
+        Scale applied to the sky spectrum by the sky subtraction.
+    extra : dict
+        Data that only some file types have, by name: the tables of an
+        apCframe/apPlate (``plugmap``, ``plugmap_header``, ``tellstar``,
+        ``shift``, ``pair``), apPlate's ``fluxcorr``, ap2D's ``persist``,
+        ap1D's ``fpitable``.
     """
 
-    def __init__(self,flux,header=None,err=None,mask=None,filename=''):
-        # Initialize the object
-        self._flux = flux
-        if header is None:
-            self.header = fits.PrimaryHDU().header
-        else:
-            self.header = header
-        self._err = err
-        self._mask = mask
-        self.chipfiles = filename
-        if filename is not None:
-            if isinstance(filename,list) and len(filename)>1:
-                self.filename = filename[0].replace('-a-','-')
-            elif isinstance(filename,list) and len(filename)==1:
-                self.filename = filename[0]
-            else:
-                self.filename = filename
-        else:
-            self.filename = ''
-        if flux.ndim==2:
-            ny,nx = flux.shape
-            nchips = 1
-            self.chips = ['a']
-        else:
-            nchips,ny,nx = flux.shape
-            self.chips = chips
-        self.ndim = flux.ndim
-        self.nx = nx
-        self.ny = ny
-        self.nchips = nchips
-        self.datatype = 'Frame'
-        self.instrument = 'APOGEE'
-        
-        if filename is not None and filename[0] != '':
-            if os.path.basename(filename[0])[:2]=='ap':
-                self.observatory = 'apo'
-            else:
-                self.observatory = 'lco'
-        else:
-            self.observatory = None
-
-    def __len__(self):
-        """ Return len.  Number of chips """
-        return self.nchips
+    flux: np.ndarray
+    err: np.ndarray
+    mask: np.ndarray
+    header: fits.Header = field(default_factory=fits.Header)
+    filename: str = ""
+    wavelength: np.ndarray | None = None
+    sky: np.ndarray | None = None
+    skyerr: np.ndarray | None = None
+    telluric: np.ndarray | None = None
+    telluricerr: np.ndarray | None = None
+    wcoef: np.ndarray | None = None
+    lsfcoef: np.ndarray | None = None
+    wavefile: str | None = None
+    lsffile: str | None = None
+    wave_dir: str | None = None
+    skyscale: float | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def shape(self):
-        """ Return shape of data """
-        return self.flux.shape
+    def error(self) -> np.ndarray:
+        """Alias retained for routines translated with the IDL spelling."""
 
-    @property
-    def size(self):
-        """ Return size of data """
-        return self.flux.size
+        return self.err
 
-    def __array__(self):
-        """ Return the main data array """
-        return self.flux
+    @error.setter
+    def error(self, value: np.ndarray) -> None:
+        """Set the error array (alias of ``err``)."""
+        self.err = value
 
-    def __iter__(self):
-        self._count = 0
-        return self
-        
-    def __next__(self):
-        if self._count < len(self):
-            self._count += 1            
-            return self[self._count-1]
-        else:
-            raise StopIteration
-    
-    @property
-    def flux(self):
-        """ Return the flux array."""
-        if hasattr(self,'_flux')==False or self._flux is None:
-            return None
-        return self._flux
+    def validate(self) -> None:
+        """Validate the required pixel arrays."""
 
-    @property
-    def err(self):
-        """ Return the error array."""
-        if hasattr(self,'_err')==False or self._err is None:
-            return None
-        return self._err
+        shape = np.asarray(self.flux).shape
+        if np.asarray(self.err).shape != shape or np.asarray(self.mask).shape != shape:
+            raise ValueError("flux, err, and mask must have identical shapes")
+        if len(shape) != 2:
+            raise ValueError("chip arrays must have shape (nfiber, npix)")
 
-    @property
-    def mask(self):
-        """ Return the bitmask array."""
-        if hasattr(self,'_mask')==False or self._mask is None:
-            return None
-        return self._mask
 
-    def __getitem__(self,index):
-        # return one of the spectra
-        if isinstance(index,int)==False:
-            raise ValueError('index must be an integer')
-        if index>self.nchips-1:
-            raise IndexError('index '+str(index)+' is out of bounds for axis 0 with size '+str(self.nchips))
-        if self.nchips > 1:
-            # Get the individual spectra
-            kw = {'header':self.header,'filename':self.chipfiles[index]}
-            for c in ['err','mask']:
-                if getattr(self,c) is not None and getattr(self,c).ndim>1:
-                    kw[c] = getattr(self,c)[index,:,:]
-            # Initialize the object
-            fr = Frame(self.flux[index,:,:],**kw)
-            fr.chips = [chips[index]]
-        else:
-            fr = self
-        return fr
-        
-    def __repr__(self):
-        """ Print out the string representation of the apBPM object."""
-        s = repr(self.__class__)+"\n"
-        if self.instrument is not None:
-            s += self.instrument+"\n"
-        if self.filename is not None:
-            s += "File = "+self.filename+"\n"
-        if self.nchips > 1:
-            s += 'Dimensions: ['+str(self.nchips)+','+str(self.ny)+','+str(self.nx)+']\n'
-        else:
-            s += 'Dimensions: ['+str(self.ny)+','+str(self.nx)+']\n'
-        s += "Flux = "+str(self.flux)+"\n"
-        if self.err is not None:
-            s += "Err = "+str(self.err)+"\n"
-        return s
+@dataclass
+class Frame:
+    """One exposure, or a combined visit, on the three chips.
 
-    def copy(self):
-        """ Copy this object """
-        return copy.deepcopy(self)
+    Iterating gives the chips in order a, b, c; :meth:`chip` returns one
+    chip by letter or index.  The header helpers (:meth:`header_value`,
+    :meth:`add_header`, :meth:`add_history`) work on the chip headers.
+
+    Attributes
+    ----------
+    chipa, chipb, chipc : ChipFrame
+        The chips; a is the reddest, c the bluest.
+    shift : dict
+        Dither-shift result, the SHIFT table of an apCframe: ``type``,
+        ``shiftfit`` (2), ``shifterr``, ``chipshift`` (3, 2) and
+        ``chipfit`` (4).  Empty if not measured.
+    tellstar : optional
+        Telluric-star fit results of the exposure.
+    metadata : dict
+        Anything else, e.g. the plugmap (``"plugmap"``).
+    """
+
+    chipa: ChipFrame
+    chipb: ChipFrame
+    chipc: ChipFrame
+    shift: Any = field(default_factory=dict)
+    tellstar: Any = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __iter__(self) -> Iterator[ChipFrame]:
+        """Iterate over the chips in a, b, c order."""
+        return iter((self.chipa, self.chipb, self.chipc))
+
+    def table(self, name: str, default: Any = None) -> Any:
+        """A table that is the same in the three chip files (e.g.
+        ``"plugmap"``, ``"shift"``), from chip a.
+        """
+        return self.chipa.extra.get(name, default)
+
+    def set_table(self, name: str, value: Any) -> None:
+        """Set a table that is written to all three chip files."""
+        for chip in self:
+            chip.extra[name] = value
+
+    def header_value(self, keyword: str, default: Any = None) -> Any:
+        """Return a keyword from the chip-a header, or ``default``."""
+        return self.chipa.header.get(keyword, default)
+
+    def add_header(self, keyword: str, value: Any, comment: str | None = None) -> None:
+        """Set a keyword in all three chip headers."""
+        for chip in self:
+            chip.header[keyword] = (value, comment) if comment else value
+
+    def add_history(self, text: str) -> None:
+        """Add a HISTORY line to all three chip headers."""
+        for chip in self:
+            chip.header.add_history(text)
+
+    def chip(self, chip: str | int) -> ChipFrame:
+        """Return a chip by letter or zero-based index."""
+
+        name = CHIPS[chip] if isinstance(chip, int) else str(chip).lower()
+        if name not in CHIPS:
+            raise ValueError("chip must be 'a', 'b', 'c', or an index from 0 to 2")
+        return getattr(self, f"chip{name}")
+
+    def validate(self) -> None:
+        """Validate every chip and require a common fiber count."""
+
+        for chip in self:
+            chip.validate()
+        nfibers = {chip.flux.shape[0] for chip in self}
+        if len(nfibers) != 1:
+            raise ValueError("all chips must have the same number of fibers")
+
+    def require(self, *names: str) -> tuple[list[ChipFrame], int, int]:
+        """Validate the frame and check that each chip has the named arrays.
+
+        Parameters
+        ----------
+        *names : str
+            ChipFrame fields (e.g. ``"err"``, ``"sky"``, ``"telluric"``) that
+            must be present on every chip with the same shape as ``flux``.
+
+        Returns
+        -------
+        chips : list of ChipFrame
+            The three chips, in order a, b, c.
+        nfibers, npixels : int
+            The common ``flux`` shape.
+
+        Raises
+        ------
+        ValueError
+            If :meth:`validate` fails, or a named array is missing or has
+            a different shape from ``flux``.
+        """
+
+        self.validate()
+        chips = list(self)
+        shape = chips[0].flux.shape
+        for chip in chips:
+            for name in names:
+                value = getattr(chip, name)
+                if value is None or np.asarray(value).shape != shape:
+                    raise ValueError(f"{name} must have the same shape as flux")
+        return chips, shape[0], shape[1]
 
     @classmethod
-    def exists(cls,fname=None,**kwargs):
-        """ Check if the ap2D files exist """
-        files = getfilename(fname,**kwargs)
-        exts = [os.path.exists(f) for f in files]
-        if np.sum(exts)==len(files):
-            return True
-        else:
-            return False
+    def from_mapping(cls, frame: Mapping[str, Any]) -> "Frame":
+        """Build a Frame from a dict (the older frame form).
 
-    @classmethod
-    def read(cls,fname=None,**kwargs):
-        """ Read from file """
-        files = getfilename(fname,**kwargs)
-        if Frame.exists(fname,**kwargs)==False:
-            raise FileNotFoundError(files[0].replace('-a-','-[abc]-')+' not found')
-        if len(files)>1:
-            fr = [Frame.read(f) for f in files]
-            data = combinechips(fr)
-        else:
-            hdu = fits.open(files[0])
-            data = Frame(hdu[1].data,header=hdu[0].header,err=hdu[2].data,mask=hdu[3].data,filename=files)
-            hdu.close()
-        return data
+        Parameters
+        ----------
+        frame : Mapping
+            With the chips under ``"chipa"``/``"a"`` etc., each a
+            :class:`ChipFrame` or a dict of its fields, and optional
+            ``"shift"`` and ``"tellstar"``.  Other keys go to ``metadata``.
 
-    def write(self,fname=None,overwrite=True,**kwargs):
-        """ Write data to a file """
-        outfiles = getfilename(fname,**kwargs)
-        if len(self)==1:
-            hdulist = fits.HDUList()
-            hdu = fits.PrimaryHDU()
-            hdu.header = self.header
-            hdu.header['HISTORY'] = 'APOGEE Reduction Pipeline Version: {:s}'.format(os.environ['APOGEE_DRP_VER'])
-            hdu.header['HISTORY'] = 'HDU0 : header'
-            hdu.header['HISTORY'] = 'HDU1 : flux'
-            hdu.header['HISTORY'] = 'HDU2 : flux uncertainty'
-            hdu.header['HISTORY'] = 'HDU3 : pixel bitmask'
-            hdulist.append(hdu)
-            header = fits.Header()
-            header['CRVAL1'] = hdu.header['CRVAL1']
-            header['CDELT1'] = hdu.header['CDELT1']
-            header['CRPIX1'] = hdu.header['CRPIX1']
-            header['CTYPE1'] = hdu.header['CTYPE1']
-            header['BUNIT'] = 'Flux (10^-17 erg/s/cm^2/Ang)'
-            header['EXTNAME'] = 'FLUX'
-            hdulist.append(fits.ImageHDU(self.flux,header=header))
-            header['BUNIT'] = 'Err (10^-17 erg/s/cm^2/Ang)'
-            header['EXTNAME'] = 'ERROR'
-            hdulist.append(fits.ImageHDU(self.err,header=header))
-            header['BUNIT'] = 'Pixel bitmask'
-            header['EXTNAME'] = 'MASK'
-            hdulist.append(fits.ImageHDU(self.mask,header=header))
-            hdulist.writeto(outfiles[0],overwrite=overwrite)
-        elif len(self)>1:
-            for i,f in enumerate(self):
-                if os.path.exists(outfiles[i]) and overwrite==False:
-                    raise FileExistsError(outfiles[i])
-                f.write(outfiles[i],overwrite=overwrite)
-        else:
-            raise Exception('nchips is zero')
-            
+        Returns
+        -------
+        frame : Frame
+
+        Raises
+        ------
+        KeyError
+            If a chip is missing.
+        """
+
+        def convert(name: str) -> ChipFrame:
+            """Convert chip ``name`` of the mapping to a :class:`ChipFrame`."""
+            value = frame.get(f"chip{name}", frame.get(name))
+            if isinstance(value, ChipFrame):
+                return value
+            if value is None:
+                raise KeyError(f"chip{name}")
+            kwargs = dict(value)
+            if "error" in kwargs and "err" not in kwargs:
+                kwargs["err"] = kwargs.pop("error")
+            allowed = ChipFrame.__dataclass_fields__
+            return ChipFrame(**{key: val for key, val in kwargs.items() if key in allowed})
+
+        result = cls(*(convert(chip) for chip in CHIPS), shift=frame.get("shift", {}),
+                     tellstar=frame.get("tellstar"))
+        result.metadata.update({key: value for key, value in frame.items()
+                                if key not in {"a", "b", "c", "chipa", "chipb", "chipc",
+                                               "shift", "tellstar"}})
+        return result
+
+
+T = TypeVar("T")
+
+
+@dataclass
+class ChipSet(Generic[T]):
+    """The three chip files of a product, e.g. three :class:`FluxCal`.
+
+    Iterating gives chips a, b, c; ``chip("b")`` or ``chip(1)`` gives
+    one.
+    """
+
+    chipa: T
+    chipb: T
+    chipc: T
+
+    def __iter__(self) -> Iterator[T]:
+        """Iterate over the chips in a, b, c order."""
+        return iter((self.chipa, self.chipb, self.chipc))
+
+    def chip(self, chip: str | int) -> T:
+        """Return a chip by letter or zero-based index."""
+        name = CHIPS[chip] if isinstance(chip, int) else str(chip).lower()
+        if name not in CHIPS:
+            raise ValueError("chip must be 'a', 'b', 'c', or an index from 0 to 2")
+        return getattr(self, f"chip{name}")
