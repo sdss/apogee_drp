@@ -239,6 +239,49 @@ def test_load_ramps_rejects_inconsistent_shapes(monkeypatch, tmp_path):
         dark._load_ramps(load, [11, 12], "a", tmp_path)
 
 
+def _fake_ramp_by_name(monkeypatch, bad=None):
+    """Fake load/correct whose output depends only on the file name, so
+    the ramps are the same whichever process prepares them."""
+    def load_raw(filename, **kwargs):
+        number = int(Path(filename).stem.split("-")[-1])
+        if number == bad:
+            raise OSError(f"cannot read exposure {number}")
+        rng = np.random.default_rng(number)
+        return rng.normal(100, 5, (5, 6, 4)), fits.Header({"NUM": number})
+
+    def correct(cube, header, **kwargs):
+        return cube * 1.5, None, cube[:, 0, 0] > 100, None
+
+    monkeypatch.setattr(dark.ap3d, "load_raw_ramp", load_raw)
+    monkeypatch.setattr(dark.ap3d, "reference_correct", correct)
+
+
+def test_load_ramps_parallel_matches_serial(monkeypatch, tmp_path):
+    _fake_ramp_by_name(monkeypatch)
+    images = [21, 22, 23, 24, 25, 26]
+    results = []
+    for nproc, sub in ((1, "serial"), (3, "parallel")):
+        directory = tmp_path / sub
+        directory.mkdir()
+        ramps, header, masks = dark._load_ramps(
+            FakeLoad(tmp_path), images, "a", directory, nproc=nproc)
+        results.append((np.array(ramps), header["NUM"], masks.copy()))
+        dark._close_memmap(ramps)
+    (serial, h1, m1), (parallel, h2, m2) = results
+    assert serial.shape == (6, 5, 6, 4)
+    np.testing.assert_array_equal(serial, parallel)
+    np.testing.assert_array_equal(m1, m2)
+    assert h1 == h2 == 21
+    assert m1.any() and not m1.all()
+
+
+def test_load_ramps_parallel_raises_first_failure(monkeypatch, tmp_path):
+    _fake_ramp_by_name(monkeypatch, bad=24)
+    with pytest.raises(OSError, match="exposure 24"):
+        dark._load_ramps(FakeLoad(tmp_path), [21, 22, 23, 24, 25], "a",
+                         tmp_path, nproc=2)
+
+
 def test_load_ramps_rejects_empty_image_list(tmp_path):
     with pytest.raises(RuntimeError, match="No dark ramps"):
         dark._load_ramps(FakeLoad(tmp_path), [], "a", tmp_path)

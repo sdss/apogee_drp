@@ -514,7 +514,7 @@ def evaluate_gauss_hermite_lsf(parameters, centers, offsets, *,
         If ``centers`` or ``offsets`` are not finite 1-D arrays, or
         ``normalize`` is set and a profile sums to <= 0.
     """
-    from doppler.lsf import ghwingsbin, unpack_ghlsf_params
+    from doppler.lsf import unpack_ghlsf_params
 
     centers = np.atleast_1d(np.asarray(centers, dtype=float))
     offsets = np.asarray(offsets, dtype=float)
@@ -526,6 +526,47 @@ def evaluate_gauss_hermite_lsf(parameters, centers, offsets, *,
     params = (parameters if isinstance(parameters, dict)
               else unpack_ghlsf_params(np.asarray(parameters, dtype=float)))
     ncen, noff = len(centers), len(offsets)
+    xabs = (centers[:, None] + offsets[None, :]).ravel()
+    result = _gauss_hermite_points(params, centers, xabs,
+                                   np.repeat(np.arange(ncen), noff))
+    result = result.reshape(ncen, noff)
+    if positive:
+        result = np.maximum(result, 0.0)
+    if normalize:
+        total = np.sum(result, axis=1, keepdims=True)
+        if np.any(~np.isfinite(total)) or np.any(total <= 0):
+            raise ValueError("Gauss-Hermite LSF has invalid normalization")
+        result = result / total
+    return result[0] if len(centers) == 1 else result
+
+
+def _gauss_hermite_points(params, centers, xabs, line):
+    """Gauss-Hermite LSF (core plus wings) at arbitrary pixel positions.
+
+    The core of :func:`evaluate_gauss_hermite_lsf`, for points that belong
+    to lines of different extent: ``xabs[i]`` is evaluated for the line
+    centered at ``centers[line[i]]``.  Every value is computed exactly as
+    in the grid form, so a line fit can evaluate all its lines in one
+    call (one call per line costs ~35x more, in Python overhead).
+
+    Parameters
+    ----------
+    params : dict
+        Unpacked LSF parameters (``doppler.lsf.unpack_ghlsf_params``).
+    centers : ndarray, shape (ncen,)
+        Line centers in pixels.
+    xabs : ndarray, shape (npoint,)
+        Pixel positions to evaluate.
+    line : ndarray of int, shape (npoint,)
+        Index into ``centers`` of each point.
+
+    Returns
+    -------
+    ndarray, shape (npoint,)
+    """
+    from doppler.lsf import ghwingsbin
+
+    ncen = len(centers)
     xcen = centers + params["Xoffset"]
     horder = int(params["Horder"])
     nwpar = int(params.get("nWpar", 0) or 0)
@@ -543,25 +584,15 @@ def evaluate_gauss_hermite_lsf(parameters, centers, offsets, *,
     inpar[:, 2] = ghcoef[0]
     inpar[:, 3] = 1.0
     inpar[:, 4:] = ghcoef[1:].T
-    xabs = (centers[:, None] + offsets[None, :]).ravel()
-    result = _gausshermitebin(xabs, np.repeat(inpar, noff, axis=0),
-                             params["binsize"])
+    result = _gausshermitebin(xabs, inpar[line], params["binsize"])
     if nwpar > 0:
         winpar = np.empty((ncen, nwpar + 1))
         winpar[:, 0] = wing
         winpar[:, 1] = centers
         winpar[:, 2:] = wings[1:].T
-        result = result + ghwingsbin(xabs, np.repeat(winpar, noff, axis=0),
+        result = result + ghwingsbin(xabs, winpar[line],
                                      params["binsize"], params["Wproftype"])
-    result = np.asarray(result, dtype=float).reshape(ncen, noff)
-    if positive:
-        result = np.maximum(result, 0.0)
-    if normalize:
-        total = np.sum(result, axis=1, keepdims=True)
-        if np.any(~np.isfinite(total)) or np.any(total <= 0):
-            raise ValueError("Gauss-Hermite LSF has invalid normalization")
-        result = result / total
-    return result[0] if len(centers) == 1 else result
+    return np.asarray(result, dtype=float)
 
 
 def fit_lsf_chip(frame, *, fibers=None, threshold_sigma=10.0,
@@ -693,6 +724,8 @@ def _fit_gh_fiber(residual, error, mask, *, porder, wporder,
                   wproftype, binsize, xoffset, threshold_sigma,
                   nsigfit, max_nfev, initial_shared=None):
     """Simultaneously fit emission lines and one fiber's full LSF."""
+    from doppler.lsf import unpack_ghlsf_params
+
     measurements = measure_line_widths(
         residual, error, mask, threshold_sigma=threshold_sigma)
     minimum_lines = max(2, len(porder))
@@ -746,6 +779,16 @@ def _fit_gh_fiber(residual, error, mask, *, porder, wporder,
         line_upper[3 * index:3 * index + 3] = [
             np.inf, center + 1.5, 5.0 * noise]
 
+    # All segments as one set of points, so each residual evaluation is a
+    # single call of the LSF (line[i] = segment of point i).
+    seg_pixel = np.concatenate([segment[1] for segment in segments])
+    seg_observed = np.concatenate([segment[2] for segment in segments])
+    seg_error = np.concatenate([segment[3] for segment in segments])
+    seg_line = np.repeat(np.arange(nlines),
+                         [len(segment[1]) for segment in segments])
+    seg_start = np.concatenate(([0], np.cumsum(
+        [len(segment[1]) for segment in segments])[:-1]))
+
     xscale = max(abs(xoffset), abs(len(residual) - 1 + xoffset), 1.0)
     shared_lower, shared_upper = _shared_parameter_bounds(
         porder, wporder, xscale)
@@ -764,21 +807,21 @@ def _fit_gh_fiber(residual, error, mask, *, porder, wporder,
         packed = pack_ghlsf_parameters(
             binsize, xoffset, porder, gh, wproftype=wproftype,
             wporder=wporder, wcoefs=wings)
-        output = []
-        for index, (_, pixel, observed, uncertainty) in enumerate(segments):
-            area, center, background = values[
-                3 * index:3 * index + 3]
-            offsets = pixel - center
-            profile = evaluate_gauss_hermite_lsf(
-                packed, center, offsets)
-            if (not np.all(np.isfinite(profile)) or
-                    np.any(profile < 0)):
-                output.append(np.full(len(pixel), 1.0e6))
-            else:
-                output.append(
-                    (observed - (area * profile + background))
-                    / uncertainty)
-        return np.concatenate(output)
+        lines3 = values[:3 * nlines].reshape(nlines, 3)
+        area, center, background = lines3[:, 0], lines3[:, 1], lines3[:, 2]
+        point_center = center[seg_line]
+        # Same arithmetic as evaluating each line on (pixel - center).
+        xabs = point_center + (seg_pixel - point_center)
+        if not np.all(np.isfinite(xabs)):
+            return np.full(len(seg_pixel), 1.0e6)
+        profile = _gauss_hermite_points(
+            unpack_ghlsf_params(packed), center, xabs, seg_line)
+        invalid = ~np.isfinite(profile) | (profile < 0)
+        output = (seg_observed - (area[seg_line] * profile
+                                  + background[seg_line])) / seg_error
+        bad_line = np.logical_or.reduceat(invalid, seg_start)
+        output[bad_line[seg_line]] = 1.0e6
+        return output
 
     result = least_squares(
         residual_function, initial, bounds=(lower, upper),

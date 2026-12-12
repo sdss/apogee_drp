@@ -274,56 +274,148 @@ def _close_memmap(array):
         mmap.close()
 
 
+def _prepare_ramp(rawfile, number, max_read, directory, unlock, verbose):
+    """Read one raw dark ramp and reference-correct it.
+
+    Returns the ramp minus read 1 (float32, (nread, ny, nx)), the raw
+    header and the rejected-read mask from ``ap3d.reference_correct``.
+    """
+    cube, header = ap3d.load_raw_ramp(
+        rawfile, max_read=max_read,
+        temporary_directory=directory,
+        unlock=unlock, verbose=verbose)
+    # IDL mkdark -> process() reads the raw cube as FLOAT
+    # (aploadraw,/real), which changes aprefcorr's truncation.
+    ramp, _, read_mask, _ = ap3d.reference_correct(
+        cube, header, indiv=3, float_cube=True)
+    del cube
+    baseline = ramp[1].copy()
+    ramp[1:] -= baseline[None, :, :]
+    ramp = ramp.astype(np.float32, copy=False)
+    if read_mask is not None:
+        read_mask = np.asarray(read_mask, dtype=bool)
+        if read_mask.shape != (ramp.shape[0],):
+            raise ValueError(
+                "reference_correct returned a read mask with "
+                f"shape {read_mask.shape}; expected "
+                f"{(ramp.shape[0],)}"
+            )
+    return ramp, header, read_mask
+
+
+def _prepare_into_stack(filename, iframe, rawfile, number, max_read,
+                        directory, unlock, verbose):
+    """Worker for :func:`_load_ramps`: prepare one ramp and write it into
+    the stack file ``filename`` at ``iframe``.  Returns the read mask.
+    """
+    ramp, _, read_mask = _prepare_ramp(
+        rawfile, number, max_read, directory, unlock, verbose)
+    stack = np.load(filename, mmap_mode="r+")
+    try:
+        if ramp.shape != stack.shape[1:]:
+            raise ValueError(
+                f"All ramps must have the same shape; "
+                f"expected {stack.shape[1:]}, received "
+                f"{ramp.shape} for exposure {number}"
+            )
+        stack[iframe] = ramp
+        stack.flush()
+    finally:
+        _close_memmap(stack)
+    return read_mask
+
+
+def _default_nproc(nframes):
+    """Worker processes for loading dark ramps: the CPUs this process may
+    use, at most 4 (each worker holds ~6 GB) and at most ``nframes``.
+    """
+    try:
+        ncpu = len(os.sched_getaffinity(0))
+    except AttributeError:          # macOS
+        ncpu = os.cpu_count() or 1
+    return max(1, min(ncpu, 4, nframes))
+
+
 def _load_ramps(load, images, chip, directory, max_read=None,
-                unlock=False, verbose=False):
-    """Store corrected ramps in a disk-backed array and return it."""
+                unlock=False, verbose=False, nproc=None):
+    """Store corrected ramps in a disk-backed array and return it.
+
+    The first exposure is prepared here (it fixes the stack shape and the
+    header); the others are prepared by ``nproc`` worker processes, each
+    writing its ramp straight into the stack file.  Every ramp is computed
+    the same way as one at a time, so the stack does not depend on
+    ``nproc``.
+
+    Parameters
+    ----------
+    nproc : int, optional
+        Worker processes.  Default: :func:`_default_nproc`.  1 loads the
+        ramps one at a time in this process.
+    """
     ramps = None
     read_masks = None
     header = None
     filename = os.path.join(directory, f"ramps-{chip}.npy")
+    if len(images) == 0:
+        raise RuntimeError("No dark ramps were loaded")
+    rawfiles = [load.filename("R", num=int(number), chip=chip)
+                for number in images]
     try:
-        for iframe, number in enumerate(images):
-            rawfile = load.filename("R", num=int(number), chip=chip)
+        if verbose:
+            print(f"1/{len(images)} {chip} {int(images[0])}")
+        ramp, header, read_mask = _prepare_ramp(
+            rawfiles[0], images[0], max_read, directory, unlock, verbose)
+        header = header.copy()
+        ramps = np.lib.format.open_memmap(
+            filename, mode="w+", dtype=np.float32,
+            shape=(len(images),) + ramp.shape)
+        read_masks = np.zeros((len(images), ramp.shape[0]), dtype=bool)
+        if read_mask is not None:
+            read_masks[0] = read_mask
+        ramps[0] = ramp
+        ramps.flush()
+        del ramp
+        rest = list(range(1, len(images)))
+        nproc = _default_nproc(len(rest)) if nproc is None else max(1, int(nproc))
+        if rest and nproc > 1:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
             if verbose:
-                print(f"{iframe + 1}/{len(images)} {chip} {int(number)}")
-            cube, current_header = ap3d.load_raw_ramp(
-                rawfile, max_read=max_read,
-                temporary_directory=directory,
-                unlock=unlock, verbose=verbose)
-            # IDL mkdark -> process() reads the raw cube as FLOAT
-            # (aploadraw,/real), which changes aprefcorr's truncation.
-            ramp, _, current_read_mask, _ = ap3d.reference_correct(
-                cube, current_header, indiv=3, float_cube=True)
-            del cube
-            baseline = ramp[1].copy()
-            ramp[1:] -= baseline[None, :, :]
-            ramp = ramp.astype(np.float32, copy=False)
-            if ramps is None:
-                shape = (len(images),) + ramp.shape
-                ramps = np.lib.format.open_memmap(
-                    filename, mode="w+", dtype=np.float32,
-                    shape=shape)
-                header = current_header.copy()
-                read_masks = np.zeros(
-                    (len(images), ramp.shape[0]), dtype=bool)
-            elif ramp.shape != ramps.shape[1:]:
-                raise ValueError(
-                    f"All ramps must have the same shape; "
-                    f"expected {ramps.shape[1:]}, received "
-                    f"{ramp.shape} for exposure {number}"
-                )
-            if current_read_mask is not None:
-                current_read_mask = np.asarray(current_read_mask, dtype=bool)
-                if current_read_mask.shape != (ramp.shape[0],):
+                print(f"Preparing {len(rest)} {chip} ramps with {nproc} processes")
+            context = multiprocessing.get_context(
+                "fork" if "fork" in multiprocessing.get_all_start_methods()
+                else None)
+            with ProcessPoolExecutor(nproc, mp_context=context) as pool:
+                futures = [
+                    pool.submit(_prepare_into_stack, filename, iframe,
+                                rawfiles[iframe], images[iframe], max_read,
+                                directory, unlock, verbose)
+                    for iframe in rest]
+                # Results in exposure order: the first failing exposure's
+                # error is raised, as when loading one at a time.
+                for iframe, future in zip(rest, futures):
+                    read_mask = future.result()
+                    if read_mask is not None:
+                        read_masks[iframe] = read_mask
+            # The workers wrote through their own maps; reopen to see it.
+            _close_memmap(ramps)
+            ramps = np.load(filename, mmap_mode="r+")
+        else:
+            for iframe in rest:
+                if verbose:
+                    print(f"{iframe + 1}/{len(images)} {chip} {int(images[iframe])}")
+                ramp, _, read_mask = _prepare_ramp(
+                    rawfiles[iframe], images[iframe], max_read, directory,
+                    unlock, verbose)
+                if ramp.shape != ramps.shape[1:]:
                     raise ValueError(
-                        "reference_correct returned a read mask with "
-                        f"shape {current_read_mask.shape}; expected "
-                        f"{(ramp.shape[0],)}"
+                        f"All ramps must have the same shape; "
+                        f"expected {ramps.shape[1:]}, received "
+                        f"{ramp.shape} for exposure {images[iframe]}"
                     )
-                read_masks[iframe] = current_read_mask
-            ramps[iframe] = ramp
-        if ramps is None:
-            raise RuntimeError("No dark ramps were loaded")
+                if read_mask is not None:
+                    read_masks[iframe] = read_mask
+                ramps[iframe] = ramp
         ramps.flush()
         return ramps, header, read_masks
     except Exception:
@@ -338,7 +430,7 @@ def _add_provenance(header, darkid, load):
 
 
 def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
-               clobber=False, unlock=False, verbose=False):
+               clobber=False, unlock=False, verbose=False, nproc=None):
     """Build an APOGEE superdark (apDark) from a set of raw dark exposures.
 
     This is the Python version of IDL ``mkdark.pro``.  ``makecal("dark",
@@ -397,6 +489,11 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
         If True, print progress (each ramp as it is read, the time taken
         per chip, and whether the product already exists).
         Default False.
+    nproc : int, optional
+        Processes that read and reference-correct the ramps in parallel
+        (step 1, about three-quarters of the run time).  Default: the CPUs
+        available, at most 4 (each holds ~6 GB).  The result does not
+        depend on it.
 
     Returns
     -------
@@ -505,7 +602,7 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
             try:
                 ramps, header, read_masks = _load_ramps(
                     load, images, chip, workdir,
-                    unlock=unlock, verbose=verbose)
+                    unlock=unlock, verbose=verbose, nproc=nproc)
                 try:
                     dark, chi2, mask, rate, stats = combine_dark_ramps(
                         ramps, read_masks=read_masks)
