@@ -135,13 +135,20 @@ def load_arc_windows(
     reference's native pixel coordinate (its chip offsets). Every fourth line
     on each chip, per exposure, is held out (train False) for validation.
     lamps/catalogs override header detection and the DRP line lists.
-    Arc ap1D files normally have no wavelength HDU; wavelength_files gives three
-    ap1D files of the same night (e.g. an FPI or science exposure) to use.
+    Arc ap1D files normally have no wavelength HDU; wavelength_files gives the
+    wavelengths to use: three files for all exposures (ap1D files of the same
+    night, e.g. an FPI or science exposure), or one triplet per exposure (e.g.
+    each arc's own apWave solution). apWave files are read from their
+    WAVELENGTH extension.
     """
     if not isinstance(reference, NativePixelLSF):
         raise TypeError("reference must be a NativePixelLSF")
+    per_exposure = wavelength_files is not None and isinstance(wavelength_files[0], (list, tuple))
+    if per_exposure and len(wavelength_files) != len(arc_exposures):
+        raise ValueError("Give one wavelength triplet per arc exposure")
     parts = []
     for k, files in enumerate(arc_exposures):
+        waves = wavelength_files[k] if per_exposure else wavelength_files
         lamp = lamps[k] if lamps is not None else arc_lamp(files[0])
         catalog = arc_line_catalog(
             lamp, table=None if catalogs is None else catalogs.get(lamp)
@@ -157,11 +164,11 @@ def load_arc_windows(
             halfwidth=halfwidth,
             min_snr=min_snr,
             min_lines_per_chip=0,
-            wavelength_files=wavelength_files,
+            wavelength_files=waves,
         )
         windows, _, _ = pixel_line_windows(
             windows,
-            files if wavelength_files is None else wavelength_files,
+            files if waves is None else waves,
             fiber,
             chip_offsets=reference.chip_offsets,
         )

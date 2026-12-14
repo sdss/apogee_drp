@@ -121,6 +121,21 @@ def _dailywave_files(load, name, mjd):
         resolved.append(str(path.with_name(f"{prefix}-{identifier}{path.suffix}")))
     return resolved
 
+def _dailylsf_files(load, name, mjd):
+    """Resolve DailyLSF files (apLSF-<chip>-<MJD>), whose identifier is an
+    unpadded MJD, as DailyWave."""
+    identifier = str(int(name))
+    files = _as_list(load.filename("LSF", num=name, mjd=mjd, chip=APOGEE_CHIPS))
+    resolved = []
+    for filename in files:
+        path = Path(filename)
+        prefix, separator, _ = path.stem.rpartition("-")
+        if not separator:
+            raise ValueError(f"Cannot replace LSF identifier in filename: {filename}")
+        resolved.append(str(path.with_name(f"{prefix}-{identifier}{path.suffix}")))
+    return resolved
+
+
 def _lsf_files(load, name, mjd):
     files = _as_list(load.filename(
         "LSF", num=name, mjd=mjd, chip=APOGEE_CHIPS))
@@ -176,6 +191,7 @@ PRODUCTS: Dict[str, ProductSpec] = {
                              resolver=_dailywave_files),
     "telluric": ProductSpec(mjd_mode="none", resolver=_telluric_files),
     "lsf": ProductSpec(resolver=_lsf_files),
+    "dailylsf": ProductSpec(mjd_mode="mjd", resolver=_dailylsf_files),
 }
 
 
@@ -217,7 +233,7 @@ def product_mjd(load, product: str, name) -> Optional[int]:
         Product type, a key of ``PRODUCTS`` (case-insensitive): detector,
         dark, flat, bpm, fiber, sparse, littrow, psf, modelpsf, fpi,
         persist, persistmodel, flux, response, wave, multiwave, dailywave,
-        telluric, lsf.
+        telluric, lsf, dailylsf.
     name : int or str
         Product ID: an exposure number for most; an MJD for dailywave;
         ``"<waveid>-<lsfid>"`` for telluric.
@@ -258,7 +274,7 @@ def product_files(load, product: str, name, *, mjd=None) -> List[str]:
         Product type, a key of ``PRODUCTS`` (case-insensitive): detector,
         dark, flat, bpm, fiber, sparse, littrow, psf, modelpsf, fpi,
         persist, persistmodel, flux, response, wave, multiwave, dailywave,
-        telluric, lsf.
+        telluric, lsf, dailylsf.
     name : int or str
         Product ID: an exposure number for most; an MJD for dailywave;
         ``"<waveid>-<lsfid>"`` for telluric.
@@ -315,7 +331,7 @@ def product_status(load, product: str, name, *, mjd=None) -> Dict[str, bool]:
         Product type, a key of ``PRODUCTS`` (case-insensitive): detector,
         dark, flat, bpm, fiber, sparse, littrow, psf, modelpsf, fpi,
         persist, persistmodel, flux, response, wave, multiwave, dailywave,
-        telluric, lsf.
+        telluric, lsf, dailylsf.
     name : int or str
         Product ID: an exposure number for most; an MJD for dailywave;
         ``"<waveid>-<lsfid>"`` for telluric.
@@ -346,7 +362,7 @@ def product_exists(load, product: str, name, *, mjd=None) -> bool:
         Product type, a key of ``PRODUCTS`` (case-insensitive): detector,
         dark, flat, bpm, fiber, sparse, littrow, psf, modelpsf, fpi,
         persist, persistmodel, flux, response, wave, multiwave, dailywave,
-        telluric, lsf.
+        telluric, lsf, dailylsf.
     name : int or str
         Product ID: an exposure number for most; an MJD for dailywave;
         ``"<waveid>-<lsfid>"`` for telluric.

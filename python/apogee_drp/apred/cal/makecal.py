@@ -379,12 +379,14 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
         - Daily calibrations, made from a single night's exposures:
           ``"fiber"`` (fiber trace), ``"psf"`` (apEPSF/apPSF), ``"flux"``
           (apFlux), ``"wave"`` (arc wavelength solution), ``"dailywave"``
-          (apWave for an MJD), ``"fpi"`` (apWaveFPI) and ``"telluric"``
-          (apTelluric).
+          (apWave for an MJD), ``"fpi"`` (apWaveFPI), ``"dailylsf"``
+          (apLSF for an MJD: the reference LSF with the night's width) and
+          ``"telluric"`` (apTelluric).
     name : int or str
         Which product of that type to build.  For most types this is the
         calibration ID, which is the exposure number of the first frame
-        (e.g. ``40740001``).  For ``"dailywave"`` it is the MJD.  For
+        (e.g. ``40740001``).  For ``"dailywave"`` and ``"dailylsf"`` it is
+        the MJD.  For
         ``"modelpsf"`` and ``"telluric"`` it can be a string name.  Master
         calibration types must have a row with this name in the master
         calibration file.  ``"wave"`` uses the row if there is one and
@@ -831,6 +833,30 @@ def dailywave(name: str, context: CalibrationContext) -> None:
     )
 
     
+@calibration_builder("dailylsf")
+def dailylsf(name: str, context: CalibrationContext) -> None:
+    """Build the DailyLSF of MJD ``name`` (apLSF-<chip>-<mjd>): the night's
+    reference LSF with each fiber's width updated from the FPI (or arcs) of
+    the 7 nearest nights, as DailyWave.  See :mod:`.dailylsf`.
+    """
+    from .dailylsf import build_dailylsf
+
+    mjd = int(name)
+    refid = context.calibrations(mjd).get("lsf")
+    if refid in (None, 0, "0", ""):
+        raise ValueError(f"No reference LSF in the calibration list for MJD {mjd}")
+
+    def reference_of(night):
+        value = context.calibrations(int(night)).get("lsf")
+        return int(value) if str(value).strip().isdigit() else None
+
+    build_dailylsf(
+        mjd, int(refid), load=context.load, reference_of=reference_of,
+        nproc=int(context.option("nproc", os.environ.get("SLURM_CPUS_ON_NODE", 1))),
+        clobber=context.clobber, verbose=context.verbose,
+    )
+
+
 @calibration_builder("telluric")
 def telluric(name: str, context: CalibrationContext) -> None:
     """Build the convolved telluric model calibration ``name`` (apTelluric)."""

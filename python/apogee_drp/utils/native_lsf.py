@@ -969,7 +969,33 @@ class NativeLSFCalibration:
                 [self.model(f).chip_offsets for f in selected]
             )
             table["NPIX"] = np.array([self.model(f).npix for f in selected])
+        # Daily width updates (ChipAdjustedLSF): COEFFICIENTS hold the
+        # reference model and CHIP_SIGMA_OFFSETS the per-chip sigma correction
+        # [a_k, b_k] (native pixels) added to it; see joint_lsf.adjusted_width_lsf.
+        from .joint_lsf import ChipAdjustedLSF, ChipScaledLSF
+        updated = [isinstance(self.model(f), ChipScaledLSF) for f in selected]
+        wing_follow = None
+        if any(updated):
+            if not all(isinstance(self.model(f), ChipAdjustedLSF) for f in selected):
+                raise ValueError(
+                    "GLOBAL_LSF stores only additive per-chip updates, for every fiber"
+                )
+            offsets = np.zeros((len(selected), 3, 2))
+            for i, f in enumerate(selected):
+                c = self.model(f).chip_coefficients
+                offsets[i, :, : c.shape[1]] = c
+            table["CHIP_SIGMA_OFFSETS"] = offsets
+            follow = {bool(self.model(f).scale_wing) for f in selected}
+            if len(follow) != 1:
+                raise ValueError("All fibers must use the same wing rule")
+            wing_follow = follow.pop()
         hdu = fits.BinTableHDU(table, name="GLOBAL_LSF")
+        hdu.header["LSFUPD"] = (
+            "CHIP_ADDITIVE" if any(updated) else "NONE",
+            "Per-chip sigma update of the reference model",
+        )
+        if wing_follow is not None:
+            hdu.header["WINGFOLW"] = (wing_follow, "Wing sigma follows core change")
         hdu.header["LSFVER"] = 2 if pixel else 1
         hdu.header["FPIWARN"] = any(
             m.diagnostics.get("joint_fpi", {}).get("quality", "OK") != "OK"
@@ -1047,6 +1073,17 @@ class NativeLSFCalibration:
                 models[fiber] = NativePixelLSF(
                     *args, chip_offsets=offsets, npix=int(r["NPIX"])
                 )
+                if h.header.get("LSFUPD", "NONE") == "CHIP_ADDITIVE":
+                    from .joint_lsf import ChipAdjustedLSF
+                    base = models[fiber]
+                    diagnostics = base.diagnostics
+                    base.diagnostics = {}
+                    models[fiber] = ChipAdjustedLSF(
+                        base,
+                        np.array(r["CHIP_SIGMA_OFFSETS"], float).reshape(3, 2),
+                        bool(h.header.get("WINGFOLW", True)),
+                    )
+                    models[fiber].diagnostics = diagnostics
             else:
                 models[fiber] = NativePolynomialLSF(*args)
         status = {
@@ -1096,6 +1133,8 @@ class NativeLSFCalibration:
         halfwidth=16,
         projection_degree=3,
         max_projection_error=0.01,
+        extra_hdus=None,
+        header_cards=None,
     ):
         """Write the apLSF-a/b/c files (and optionally one combined file).
 
@@ -1114,7 +1153,8 @@ class NativeLSFCalibration:
         Parameters
         ----------
         files : sequence of str
-            The three ap1D files the calibration was fit to (wavelengths).
+            The three ap1D files the calibration was fit to (wavelengths
+            from HDU 4), or three apWave files (WAVELENGTH extension).
         outputs : sequence of str
             The three apLSF files to write.
         global_output : str, optional, keyword-only
@@ -1128,6 +1168,10 @@ class NativeLSFCalibration:
             Default 3.
         max_projection_error : float, optional, keyword-only
             Largest allowed relative projection error.  Default 0.01.
+        extra_hdus : sequence of HDU, optional, keyword-only
+            Appended to every chip file (e.g. the DAILY_LSF table).
+        header_cards : dict, optional, keyword-only
+            Extra primary-header keywords for every chip file.
 
         Notes
         -----
@@ -1189,7 +1233,8 @@ class NativeLSFCalibration:
             for chip, (source, target) in enumerate(zip(files, outputs)):
                 with fits.open(source, memmap=True) as hdul:
                     header = hdul[0].header.copy()
-                    wavelengths = np.array(hdul[4].data, float)
+                    hdu = hdul["WAVELENGTH"] if "WAVELENGTH" in hdul else hdul[4]
+                    wavelengths = np.array(hdu.data, float)
                 if wavelengths.shape[0] != 300:
                     raise ValueError("Expected 300 native fiber rows")
                 npix = wavelengths.shape[1]
@@ -1245,6 +1290,8 @@ class NativeLSFCalibration:
                     isinstance(m, NativePixelLSF) for m in self.models.values()
                 )
                 header["PIXEXACT"] = pixel_model
+                for key, value in (header_cards or {}).items():
+                    header[key] = value
                 header.add_history(
                     "GLOBAL_LSF contains the shared per-fiber native model."
                 )
@@ -1267,6 +1314,7 @@ class NativeLSFCalibration:
                 )
                 product = fits.HDUList(
                     [primary, image, self.global_hdu(), status_hdu.copy(), quality]
+                    + [h.copy() for h in (extra_hdus or [])]
                 )
                 # Stage all three products before replacing any existing product.
                 Path(target).parent.mkdir(parents=True, exist_ok=True)
@@ -1394,6 +1442,10 @@ def _visit_global_lsf_hdu(chip_files, fiber):
             or first.origin != other.origin
             or first.scale != other.scale
             or not np.array_equal(first.coefficients, other.coefficients)
+            or not np.array_equal(
+                getattr(first, "chip_coefficients", None),
+                getattr(other, "chip_coefficients", None),
+            )
         ):
             raise ValueError(
                 "Chip calibrations do not share the same global native LSF"

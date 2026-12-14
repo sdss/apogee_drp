@@ -195,9 +195,10 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
     min_lines_per_chip : int, optional
         Fewest lines needed on each chip.  Default 6.
     wavelength_files : sequence of str, optional
-        Three ap1D files whose wavelength HDU (4) is used instead of that of
-        ``files``, for exposures without one (arc lamps, before their own
-        wavelength calibration).  Default: the wavelengths in ``files``.
+        Three files whose wavelengths are used instead of those of ``files``,
+        for exposures without them (arc lamps): ap1D files (HDU 4) or apWave
+        files (the WAVELENGTH extension, e.g. the arc's own solution).
+        Default: the wavelengths in ``files``.
 
     Returns
     -------
@@ -238,7 +239,9 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
                 wave = np.array(h[4].data[row], float)
         if wavelength_files is not None:
             with fits.open(wavelength_files[chip]) as h:
-                wave = np.array(h[4].data[row], float)
+                # An ap1D file (HDU 4) or an apWave file (WAVELENGTH extension).
+                hdu = h["WAVELENGTH"] if "WAVELENGTH" in h else h[4]
+                wave = np.array(hdu.data[row], float)
         if not np.isfinite(wave).all() or np.any(wave <= 0):
             raise ValueError(f"Invalid wavelength solution for chip {chip}, fiber {fiber}")
         logmap = CubicSpline(np.arange(len(wave)), np.log10(wave))

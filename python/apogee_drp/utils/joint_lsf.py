@@ -762,13 +762,18 @@ def scaled_width_lsf(reference, scale_coefficients, scale_wing=True, kind=None):
     )
 
 
-class ChipScaledLSF:
+class ChipScaledLSF(NativePixelLSF):
     """A reference LSF whose widths are scaled by a separate polynomial per chip.
 
     Chip k uses scaled_width_lsf(reference, chip_coefficients[k]), so each chip
     is an ordinary NativePixelLSF and exports exactly to the standard per-chip
     APOGEE Gauss-Hermite parameters (parameters(chip)). The width may be
     discontinuous between chips, which a single smooth s(X) cannot represent.
+
+    It is a NativePixelLSF whose own coefficients, origin, scale, chip offsets
+    and npix are the reference's, so code that stores or checks those works
+    unchanged; every evaluation (fields, profile, parameters, native_profiles,
+    visit_response) uses the per-chip models.
     """
 
     def __init__(self, reference, chip_coefficients, scale_wing=True, kind=None, extra=None):
@@ -782,6 +787,7 @@ class ChipScaledLSF:
         if extra is not None:
             for m in self.chips:
                 m.extra = np.asarray(extra, float)
+        self.coefficients = np.array(reference.coefficients, float, copy=True)
         self.origin, self.scale = reference.origin, reference.scale
         self.horder, self.npix = reference.horder, reference.npix
         self.chip_offsets = np.asarray(reference.chip_offsets, float)
@@ -954,6 +960,8 @@ def fit_width_scale(
     Returns (updated LSF, info dict, evaluator for these lines).
     info['chip_scales'] is updated sigma / reference sigma at each chip center.
     """
+    if isinstance(reference, ChipScaledLSF):
+        raise TypeError("The reference must be a plain NativePixelLSF, not an updated LSF")
     if scale_mode not in ("global", "chip", "chip_additive"):
         raise ValueError("scale_mode must be 'global', 'chip' or 'chip_additive'")
     per_chip = scale_mode != "global"

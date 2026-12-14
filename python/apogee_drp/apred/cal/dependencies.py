@@ -726,8 +726,14 @@ class CalibrationDependencyResolver:
                 )
             waveid, lsfid = parts
             wavekind = "dailywave" if int(waveid) < 10_000_000 else "wave"
+            lsfkind = "dailylsf" if int(lsfid) < 10_000_000 else "lsf"
             return self._clean([
-                self.node(wavekind, waveid), self.node("lsf", lsfid),
+                self.node(wavekind, waveid), self.node(lsfkind, lsfid),
+            ])
+        if kind == "dailylsf":
+            mjd = int(name)
+            return self._clean([
+                self._valid("lsf", mjd), self.node("dailywave", mjd),
             ])
         raise ValueError(f"No dependency rule is defined for calibration type {kind!r}")
 

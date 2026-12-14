@@ -192,12 +192,22 @@ def test_telluric_dependencies_parse_compound_name():
     )
 
     dependencies = resolver.direct_dependencies(
+        CalibrationNode("telluric", "12-19601000")
+    )
+
+    assert dependencies == {
+        CalibrationNode("dailywave", "12"),
+        CalibrationNode("lsf", "19601000"),
+    }
+
+    # An LSF ID below 10000000 is an MJD: the night's DailyLSF.
+    dependencies = resolver.direct_dependencies(
         CalibrationNode("telluric", "12-19601")
     )
 
     assert dependencies == {
         CalibrationNode("dailywave", "12"),
-        CalibrationNode("lsf", "19601"),
+        CalibrationNode("dailylsf", "19601"),
     }
 
 

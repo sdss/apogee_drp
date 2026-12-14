@@ -37,7 +37,7 @@ def test_registry_covers_every_makecal_product():
         "detector", "dark", "flat", "bpm", "fiber", "sparse",
         "littrow", "psf", "modelpsf", "fpi", "persist",
         "persistmodel", "flux", "response", "wave", "multiwave",
-        "dailywave", "telluric", "lsf",
+        "dailywave", "telluric", "lsf", "dailylsf",
     }
 
 

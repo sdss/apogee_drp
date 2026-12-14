@@ -222,7 +222,9 @@ def pixel_line_windows(lines, files, fiber, chip_offsets=None):
     offsets = []
     for chip, path in enumerate(files):
         with fits.open(path) as h:
-            w = np.array(h[4].data[300 - int(fiber)], float)
+            # An ap1D file (HDU 4) or an apWave file (WAVELENGTH extension).
+            hdu = h["WAVELENGTH"] if "WAVELENGTH" in h else h[4]
+            w = np.array(hdu.data[300 - int(fiber)], float)
             wave.append(w)
             if chip_offsets is None:
                 if len(h) < 6 or h[5].data is None:
