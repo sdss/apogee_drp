@@ -14,7 +14,7 @@ from apogee_drp.utils.native_lsf import NativeLSFCalibration
 
 
 class GlobalBuilderTests(unittest.TestCase):
-    def test_default_builder_prepares_joint_native_inputs_and_full_products(self):
+    def _check_builder(self, fpiid=None, shared=False):
         # Execute the real builder source, substituting only the site loader,
         # raw-exposure preparation and product lock. Numerical modules are real.
         path = Path(__file__).parents[1] / "python/apogee_drp/apred/cal/lsf.py"
@@ -106,6 +106,13 @@ class GlobalBuilderTests(unittest.TestCase):
 
             def fit(inputs, **kwargs):
                 seen["fit_options"] = kwargs
+                if fpiid is not None:
+                    assert len(kwargs["fpi_files"]) == 3
+                    for path in kwargs["fpi_files"]:
+                        with fits.open(path) as h:
+                            np.testing.assert_array_equal(h[1].data, 3.0)
+                            assert h[4].data.shape == (300, 64)
+                            assert h[5].data.shape == (300, 14)
                 return cal
 
             process = SimpleNamespace(
@@ -114,11 +121,14 @@ class GlobalBuilderTests(unittest.TestCase):
             with patch.dict(
                 sys.modules, {"apogee_drp.apred.process": process}
             ), patch.object(NativeLSFCalibration, "fit", side_effect=fit):
-                result = namespace["build_lsf"]([1, 2], 123, psfid=456, fibers=[22])
+                result = namespace["build_lsf"](
+                    [1, 2], 123, psfid=456, fibers=[22], fpiid=fpiid, fpi_shared=shared
+                )
             self.assertIs(result, cal)
             # The fourth registered product is apLSF-ID-diagnostics.fits; its
             # plots go next to it as apLSF-ID-diagnostics.pdf.
             self.assertEqual(seen["diagnostic_output"], outputs[3].with_suffix(".pdf"))
+            self.assertEqual(seen["fit_options"]["fpi_shared"], shared)
             self.assertEqual(seen["fit_options"]["horder"], 5)
             self.assertEqual(seen["fit_options"]["degree"], 3)
             self.assertEqual(seen["fit_options"]["min_snr"], 15.0)
@@ -126,6 +136,25 @@ class GlobalBuilderTests(unittest.TestCase):
             self.assertEqual(seen["write_options"]["global_output"], str(outputs[3]))
             self.assertEqual(seen["process_options"]["waveid"], 123)
             self.assertEqual(cal.provenance["exposures"], [1, 2])
+            if fpiid is not None:
+                self.assertEqual(cal.provenance["fpi_exposures"], fpiid)
+                self.assertFalse(seen["process_options"]["skywave"])
+                self.assertEqual(
+                    seen["fit_options"]["fpi_options"]["observatory"], "apo"
+                )
+
+    def test_default_builder_prepares_joint_native_inputs_and_full_products(self):
+        self._check_builder()
+
+    def test_builder_processes_fpi_exposures_and_supplies_native_data(self):
+        self._check_builder(fpiid=[3])
+
+    def test_builder_forwards_shared_source_option(self):
+        self._check_builder(fpiid=[3], shared=True)
+
+    def test_shared_builder_rejects_averaging_separate_fpi_exposures(self):
+        with self.assertRaisesRegex(ValueError, "one FPI exposure"):
+            self._check_builder(fpiid=[3, 4], shared=True)
 
 
 if __name__ == "__main__":

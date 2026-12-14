@@ -311,4 +311,69 @@ def plot_calibration(calibration, output):
         )
         fig.tight_layout(rect=(0, 0, 1, 0.95))
         pdf.savefig(fig)
+        joint = [
+            (f, m.diagnostics["joint_fpi"])
+            for f, m in calibration.models.items()
+            if m.diagnostics.get("joint_fpi")
+        ]
+        if joint:
+            fig = Figure(figsize=(11, 8))
+            axes = fig.subplots(2, 2)
+            for f, d in joint:
+                error = d.get("fwhm_error_kms")
+                color = "tab:blue" if d["quality"] == "OK" else "tab:red"
+                axes[0, 0].errorbar(
+                    f,
+                    d["fwhm_kms_at_reference"],
+                    yerr=error if error is not None else 0,
+                    fmt="o" if d.get("fitted", True) else "s",
+                    color=color,
+                    ms=3,
+                )
+                axes[1, 0].plot(f, d["training_airglow"], "o", color="tab:blue", ms=3)
+                axes[1, 0].plot(f, d["training_fpi"], "o", color="tab:orange", ms=3)
+                m = calibration.models[f]
+                for chip, color in enumerate(["tab:red", "tab:green", "tab:blue"]):
+                    values = [
+                        v["rms_peak_relative"] * 100
+                        for v in m.diagnostics.get("fpi_validation", [])
+                        if v["chip"] == chip
+                    ]
+                    if values:
+                        axes[0, 1].plot(f, np.median(values), "o", color=color, ms=3)
+            axes[0, 0].set(
+                xlabel="Fiber",
+                ylabel="Intrinsic FPI FWHM (km/s)",
+                title="At stored reference wavelength; red = flagged",
+            )
+            axes[0, 1].set(
+                xlabel="Fiber",
+                ylabel="Median held-out RMS / peak (%)",
+                title="FPI residuals: red/green/blue chips",
+            )
+            axes[1, 0].set(
+                xlabel="Fiber",
+                ylabel="Training peaks",
+                title="Airglow blue / FPI orange",
+            )
+            axes[1, 1].axis("off")
+            warnings = [
+                f"{f}: {d['quality']}" for f, d in joint if d["quality"] != "OK"
+            ]
+            axes[1, 1].text(
+                0,
+                1,
+                "Joint-source diagnostics\n\n"
+                + (
+                    "\n".join(warnings[:18])
+                    if warnings
+                    else "No source-width quality flags."
+                )
+                + "\n\nSource width is separate from the exported LSF.\nCircles = fitted; squares = fixed.\nConditional uncertainties exclude source-shape errors.\nFull profile/width-law details are in GLOBAL_LSF.",
+                va="top",
+                fontsize=9,
+            )
+            fig.suptitle("Airglow + FPI calibration overview")
+            fig.tight_layout(rect=(0, 0, 1, 0.95))
+            pdf.savefig(fig)
     return output

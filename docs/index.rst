@@ -19,6 +19,7 @@ Introduction
 - `Calibration Observations <cals.html>`_    
 - `Radial Velocities <rv.html>`_
 - `Fabry-Perot Interferometer <fpi.html>`_
+- `Joint Airglow + FPI LSF <joint_lsf.html>`_
 - `Flux Calibration <fluxcal.html>`_
 - `Quality Flags <flags.html>`_
 - `Quality Assurance <qa.html>`_
