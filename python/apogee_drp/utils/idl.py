@@ -367,20 +367,16 @@ def convol(
     values = np.asarray(values, dtype=np.float64)
     kernel = np.asarray(kernel, dtype=np.float64)
     half = len(kernel) // 2
-    output = np.zeros(values.size, dtype=np.float64)
-    for index in range(values.size):
-        lo = max(0, index - half)
-        hi = min(values.size, index + half + 1)
-        klo = half - (index - lo)
-        khi = klo + (hi - lo)
-        sample = values[lo:hi]
-        weights = kernel[klo:khi]
-        if ignore_nan:
-            good = np.isfinite(sample)
-            output[index] = np.sum(sample[good] * weights[good])
-        else:
-            output[index] = np.sum(sample * weights)
-    return output
+    if values.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    # A truncated kernel is the same as zero padding; with /NAN the
+    # non-finite samples also contribute zero.  One vectorized correlation
+    # replaces the per-pixel loop (it was ~60% of an ap1dvisit run).
+    if ignore_nan:
+        values = np.where(np.isfinite(values), values, 0.0)
+    padded = np.concatenate([np.zeros(half), values,
+                             np.zeros(len(kernel) - 1 - half)])
+    return np.correlate(padded, kernel, mode="valid")
 
 def round_half_away(value: float) -> int:
     """Round a number as IDL ``ROUND``: halves away from zero.
