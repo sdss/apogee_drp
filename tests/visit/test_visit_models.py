@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 
 
 def chip(value=1.0, nfiber=2, npix=4):
@@ -11,14 +11,14 @@ def chip(value=1.0, nfiber=2, npix=4):
 
 
 def test_visit_frame_accesses_chips_by_name_and_index():
-    frame = VisitFrame(chip(1), chip(2), chip(3))
+    frame = Frame(chip(1), chip(2), chip(3))
     assert frame.chip("b") is frame.chipb
     assert frame.chip(2) is frame.chipc
     assert list(frame) == [frame.chipa, frame.chipb, frame.chipc]
 
 
 def test_visit_frame_header_helpers_set_all_chips():
-    frame = VisitFrame(chip(), chip(), chip())
+    frame = Frame(chip(), chip(), chip())
     frame.add_header("DITHSH", 0.5)
     frame.add_history("APDITHERSHIFT: test")
     assert frame.header_value("DITHSH") == 0.5
@@ -32,7 +32,7 @@ def test_visit_frame_converts_legacy_mapping():
     data = {f"chip{name}": {"flux": np.ones((2, 3)),
             "error": np.ones((2, 3)), "mask": np.zeros((2, 3), dtype=int)}
             for name in "abc"}
-    frame = VisitFrame.from_mapping(data)
+    frame = Frame.from_mapping(data)
     assert isinstance(frame.chipa, ChipFrame)
     assert frame.chipa.error is frame.chipa.err
 
@@ -45,6 +45,6 @@ def test_chip_frame_rejects_mismatched_arrays():
 
 
 def test_visit_frame_requires_common_fiber_count():
-    frame = VisitFrame(chip(nfiber=2), chip(nfiber=3), chip(nfiber=2))
+    frame = Frame(chip(nfiber=2), chip(nfiber=3), chip(nfiber=2))
     with pytest.raises(ValueError, match="same number of fibers"):
         frame.validate()

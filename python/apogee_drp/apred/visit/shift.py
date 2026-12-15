@@ -15,7 +15,7 @@ from scipy.ndimage import median_filter
 from scipy.optimize import curve_fit
 from scipy.signal import find_peaks
 
-from .models import ChipFrame, VisitFrame
+from ...datamodel.frame import ChipFrame, Frame
 
 from ...utils import idl
 
@@ -76,7 +76,7 @@ class LinePeak:
     height_error: float
 
 
-def _validate_frames(frame1: VisitFrame, frame2: VisitFrame) -> tuple[list[ChipFrame], list[ChipFrame]]:
+def _validate_frames(frame1: Frame, frame2: Frame) -> tuple[list[ChipFrame], list[ChipFrame]]:
     """Check both frames have three [fiber, pixel] chips of one shape; return
     their chips.
     """
@@ -329,8 +329,8 @@ def _line_shift(
 
 
 def dither_shift(
-    frame1: VisitFrame,
-    frame2: VisitFrame,
+    frame1: Frame,
+    frame2: Frame,
     *,
     xcorr: bool = False,
     lines: bool | None = None,
@@ -369,9 +369,9 @@ def dither_shift(
 
     Parameters
     ----------
-    frame1 : VisitFrame
+    frame1 : Frame
         Reference exposure.
-    frame2 : VisitFrame
+    frame2 : Frame
         Exposure to measure.  Same shape as ``frame1``.
     xcorr : bool, optional, keyword-only
         Use cross-correlation.  Default False (line method).

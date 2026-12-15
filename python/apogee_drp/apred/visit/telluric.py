@@ -28,7 +28,7 @@ from scipy.optimize import least_squares, minimize_scalar
 from ...utils import idl
 from ...utils.bitmask import PixelBitMask
 
-from .models import VisitFrame
+from ...datamodel.frame import Frame
 
 SPECIES = ("CH4", "CO2", "H2O")
 TELLURIC_BIT = int(PixelBitMask().getval("SIG_TELLURIC"))
@@ -139,7 +139,7 @@ class TelluricFrameResult:
 
     Attributes
     ----------
-    frame : VisitFrame
+    frame : Frame
         Corrected exposure, with ``telluric`` and ``telluricerr`` arrays.
     tellstar : dict
         Summary for the apTellstar file and the apCframe TELLURIC table:
@@ -151,7 +151,7 @@ class TelluricFrameResult:
     spatial_fits : list of TelluricSpatialFit
         One per species.
     """
-    frame: VisitFrame
+    frame: Frame
     tellstar: dict[str, Any]
     star_fits: list[TelluricStarFit]
     spatial_fits: list[TelluricSpatialFit]
@@ -581,7 +581,7 @@ def normalize_preconvolved_models(
 
 def load_preconvolved_telluric(
     files: Sequence[str],
-    frame: VisitFrame,
+    frame: Frame,
     *,
     fibers: Any | None = None,
 ) -> np.ndarray:
@@ -600,7 +600,7 @@ def load_preconvolved_telluric(
     ----------
     files : sequence of str
         apTelluric files of chips a, b, c.
-    frame : VisitFrame
+    frame : Frame
         Exposure with flux, wavelength and header per chip.
     fibers : array-like of int, optional, keyword-only
         Detector rows to fill.  Default all; others are left at 1.
@@ -817,7 +817,7 @@ def _good_star_fits(fits: Sequence[TelluricStarFit]) -> np.ndarray:
 
 
 def telluric_correct_frame(
-    frame: VisitFrame,
+    frame: Frame,
     plugmap: Any,
     preconvolved_models: Any,
     *,
@@ -848,7 +848,7 @@ def telluric_correct_frame(
 
     Parameters
     ----------
-    frame : VisitFrame
+    frame : Frame
         Sky-subtracted exposure: flux, err, mask, sky, wavelength and
         header per chip.
     plugmap : dict

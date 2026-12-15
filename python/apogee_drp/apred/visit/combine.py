@@ -16,9 +16,9 @@ from typing import Any
 import numpy as np
 from ...utils import idl
 
-from .io import BADERR
+from .output import BADERR
 from .dither import DitherPair, dither_pairs
-from .models import ChipFrame, VisitFrame
+from ...datamodel.frame import ChipFrame, Frame
 
 
 @dataclass
@@ -559,7 +559,7 @@ def estimate_continuum(
     return np.asarray(continuum, dtype=dtype)
 
 
-def _shift_chipfit(frame: VisitFrame) -> np.ndarray:
+def _shift_chipfit(frame: Frame) -> np.ndarray:
     """Per-chip shift fit coefficients (CHIPFIT) stored on a frame, zeros if
     absent.
     """
@@ -577,7 +577,7 @@ def _shift_chipfit(frame: VisitFrame) -> np.ndarray:
     return array[0] if array.ndim > 1 and array.shape[0] == 1 else array
 
 
-def _empty_like_pair(frame: VisitFrame, npix: int) -> VisitFrame:
+def _empty_like_pair(frame: Frame, npix: int) -> Frame:
     """Copy of a frame with every spectral array replaced by zeros of length
     ``npix``.
     """
@@ -652,7 +652,7 @@ def _interlace_mask(
 
 
 def interlace_frame_pair(
-    frames: list[VisitFrame],
+    frames: list[Frame],
     pair: DitherPair,
     *,
     reference_index: int,
@@ -664,7 +664,7 @@ def interlace_frame_pair(
     average_wave: bool = True,
     bad_mask: int = 0x40FF,
     mask_thresholds: Any | None = None,
-) -> VisitFrame:
+) -> Frame:
     """Combine one dither pair, all fibers and chips, onto the half-pixel grid.
 
     The pair part of IDL ``apdithercomb.pro``.  For each fiber and chip:
@@ -689,7 +689,7 @@ def interlace_frame_pair(
 
     Parameters
     ----------
-    frames : list of VisitFrame
+    frames : list of Frame
         All calibrated exposures of the visit.
     pair : DitherPair
         The pair; ``pair.index`` are positions in ``frames``.
@@ -720,7 +720,7 @@ def interlace_frame_pair(
 
     Returns
     -------
-    combined : VisitFrame
+    combined : Frame
         The pair's spectra, (nfiber, 2*npix) per chip.
     """
 
@@ -870,7 +870,7 @@ def interlace_frame_pair(
 
 
 def combine_pair_frames(
-    pair_frames: list[VisitFrame],
+    pair_frames: list[Frame],
     *,
     fiber_types: Any | None = None,
     no_scale: bool = False,
@@ -878,7 +878,7 @@ def combine_pair_frames(
     global_weight: bool = False,
     average_wave: bool = True,
     bad_mask: int = 0x40FF,
-) -> VisitFrame:
+) -> Frame:
     """Combine the interlaced pairs (or undithered exposures) of a visit.
 
     The last part of IDL ``apdithercomb.pro``.  For each fiber and chip
@@ -891,7 +891,7 @@ def combine_pair_frames(
 
     Parameters
     ----------
-    pair_frames : list of VisitFrame
+    pair_frames : list of Frame
         The frames to combine, all on the same pixel grid.
     fiber_types : array-like of str, optional, keyword-only
         Object type of each fiber row; ``"SKY"`` fibers are not
@@ -911,7 +911,7 @@ def combine_pair_frames(
 
     Returns
     -------
-    combined : VisitFrame
+    combined : Frame
 
     Raises
     ------
@@ -975,7 +975,7 @@ def combine_pair_frames(
 
 
 def dither_combine(
-    frames: list[VisitFrame],
+    frames: list[Frame],
     shifts: Any,
     *,
     fiber_types: Any | None = None,
@@ -987,7 +987,7 @@ def dither_combine(
     global_weight: bool = False,
     average_wave: bool = True,
     bad_mask: int = 0x40FF,
-) -> tuple[VisitFrame, list[DitherPair] | None]:
+) -> tuple[Frame, list[DitherPair] | None]:
     """Combine the exposures of a visit into one spectrum per fiber (APDITHERCOMB).
 
     - One exposure: returned as is, with no pairs.
@@ -1004,7 +1004,7 @@ def dither_combine(
 
     Parameters
     ----------
-    frames : list of VisitFrame
+    frames : list of Frame
         Calibrated (apCframe) exposures.
     shifts : sequence of ShiftRecord
         Dither shift of each frame, same order.
@@ -1032,7 +1032,7 @@ def dither_combine(
 
     Returns
     -------
-    combined : VisitFrame
+    combined : Frame
         The visit spectra.
     pairs : list of DitherPair or None
         The pairs used, None if not dithered or only one exposure.

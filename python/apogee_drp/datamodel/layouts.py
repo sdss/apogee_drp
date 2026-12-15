@@ -42,27 +42,39 @@ _WCOEF_HISTORY = ("Wavelength Coefficients to be used with PIX2WAVE.PRO:",
 _LSF_HISTORY = ("LSF Coefficients to be used with LSF_GH.PRO",)
 
 
-def _spectra(*, coefficients_transposed: bool = True, units: str = "ADU"):
-    """HDUs 1-10 of apCframe, apPlate and apVisit."""
+def _spectra(*, coefficients_transposed: bool = True, units: str = "ADU",
+             axis2: str = "Fiber", coef_axes=(("CTYPE1", "Fiber"), ("CTYPE2", "Parameters")),
+             history: bool = False):
+    """HDUs 1-10 of apCframe, apPlate and apVisit.
+
+    The cards are those the pipeline writes for new data: ``units`` in the
+    flux BUNITs, ``axis2`` as CTYPE2 of the spectra (Fiber, or Chip for
+    apVisit), ``coef_axes`` as the CTYPEs of the coefficient arrays, and
+    with ``history`` the explanatory HISTORY lines (apCframe only).
+    """
     t = coefficients_transposed
+    axes = (("CTYPE1", "Pixel"), ("CTYPE2", axis2))
     return (
-        HDU("flux", "FLUX", dtype="f4", cards=_PIXEL_FIBER + (("BUNIT", f"Flux ({units})"),)),
+        HDU("flux", "FLUX", dtype="f4", cards=axes + (("BUNIT", f"Flux ({units})"),)),
         HDU("err", "ERROR", dtype="f4",
-            cards=_PIXEL_FIBER + (("BUNIT", f"Flux Error ({units})"),)),
+            cards=axes + (("BUNIT", f"Flux Error ({units})"),)),
         HDU("mask", "MASK", dtype="i2",
-            cards=_PIXEL_FIBER + (("BUNIT", "Flag Mask (bitwise)"),), history=_MASK_HISTORY),
+            cards=axes + (("BUNIT", "Flag Mask (bitwise)"),),
+            history=_MASK_HISTORY if history else ()),
         HDU("wavelength", "WAVELENGTH", dtype="f8",
-            cards=_PIXEL_FIBER + (("BUNIT", "Wavelength (Ang)"),)),
-        HDU("sky", "SKY FLUX", dtype="f4", cards=_PIXEL_FIBER + (("BUNIT", f"Sky ({units})"),)),
+            cards=axes + (("BUNIT", "Wavelength (Ang)"),)),
+        HDU("sky", "SKY FLUX", dtype="f4", cards=axes + (("BUNIT", f"Sky ({units})"),)),
         HDU("skyerr", "SKY ERROR", dtype="f4",
-            cards=_PIXEL_FIBER + (("BUNIT", f"Sky Error ({units})"),)),
-        HDU("telluric", "TELLURIC", dtype="f4", cards=_PIXEL_FIBER + (("BUNIT", "Telluric"),)),
+            cards=axes + (("BUNIT", f"Sky Error ({units})"),)),
+        HDU("telluric", "TELLURIC", dtype="f4", cards=axes + (("BUNIT", "Telluric"),)),
         HDU("telluricerr", "TELLURIC ERROR", dtype="f4",
-            cards=_PIXEL_FIBER + (("BUNIT", "Telluric Error"),)),
+            cards=axes + (("BUNIT", "Telluric Error"),)),
         HDU("wcoef", "WAVE COEFFICIENTS", dtype="f8", transpose=t,
-            cards=(("BUNIT", "Wavelength Coefficients"),), history=_WCOEF_HISTORY),
+            cards=tuple(coef_axes) + (("BUNIT", "Wavelength Coefficients"),),
+            history=_WCOEF_HISTORY if history else ()),
         HDU("lsfcoef", "LSF COEFFICIENTS", dtype="f8", transpose=t,
-            cards=(("BUNIT", "LSF Coefficients"),), history=_LSF_HISTORY),
+            cards=tuple(coef_axes) + (("BUNIT", "LSF Coefficients"),),
+            history=_LSF_HISTORY if history else ()),
     )
 
 
@@ -97,14 +109,14 @@ _add(Layout("1D", ChipFrame, (
     HDU("fpitable", "FPITABLE", kind="table", optional=True, case="lower"),
 ), description="extracted spectra of one exposure (ap2d)"))
 
-_add(Layout("Cframe", ChipFrame, (EMPTY,) + _spectra() + (
+_add(Layout("Cframe", ChipFrame, (EMPTY,) + _spectra(coef_axes=_PIXEL_FIBER, history=True) + (
     HDU("plugmap", "PLUGMAP", kind="table"),
     HDU("plugmap_header", "PLUGMAP HEADER", kind="table"),
     HDU("tellstar", "TELLURIC", kind="table"),
     HDU("shift", "SHIFT", kind="table"),
 ), description="calibrated spectra of one exposure (ap1dvisit)"))
 
-_add(Layout("Plate", ChipFrame, (EMPTY,) + _spectra() + (
+_add(Layout("Plate", ChipFrame, (EMPTY,) + _spectra(units="10^-17 ergs/s/cm^2/Ang") + (
     HDU("plugmap", "PLUGMAP", kind="table"),
     HDU("plugmap_header", "PLUGMAP HEADER", kind="table"),
     HDU("shift", "SHIFT", kind="table"),
@@ -113,8 +125,10 @@ _add(Layout("Plate", ChipFrame, (EMPTY,) + _spectra() + (
 ), description="combined spectra of all fibers of a visit (ap1dvisit)"))
 
 _add(Layout("Visit", StarSpectrum, (EMPTY,) + _spectra(
-    coefficients_transposed=False, units="10^-17 erg/s/cm^2/Ang") + (
-    HDU("fluxcorr", "FLUX CONVERSION", dtype="f4", optional=True),
+    coefficients_transposed=False, units="10^-17 erg/s/cm^2/Ang", axis2="Chip") + (
+    HDU("fluxcorr", "FLUX CONVERSION", dtype="f4", optional=True,
+        cards=(("CTYPE1", "Pixel"), ("CTYPE2", "Chip"),
+               ("BUNIT", "ADU to flux units conv factor (ergs/s/cm^2/A)"))),
     HDU("visit", "", kind="table", optional=True),
 ), chips=None, description="one star's visit spectrum (ap1dvisit)"))
 

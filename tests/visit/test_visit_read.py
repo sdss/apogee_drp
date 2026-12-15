@@ -3,14 +3,20 @@ from unittest.mock import MagicMock
 import numpy as np
 from astropy.table import Table
 
-from apogee_drp.apred.visit.models import VisitFrame
+from apogee_drp import datamodel as dm
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 from apogee_drp.apred.visit.read import read_1d, shift_from_table
 from apogee_drp.apred.visit.visit import Visit
 
 
-def frame_mapping():
-    return {chip: {"header": {}, "flux": np.ones((2, 4)), "err": np.ones((2, 4)),
-                   "mask": np.zeros((2, 4), dtype=np.int16)} for chip in "abc"}
+def make_1d_files(directory, num):
+    """Write three small ap1D files, with WAVEPARS, and return their names."""
+    files = [str(directory / f"ap1D-{chip}-{num}.fits") for chip in "abc"]
+    chips = [ChipFrame(np.ones((2, 4), np.float32), np.ones((2, 4), np.float32),
+                       np.zeros((2, 4), np.int16),
+                       wcoef=np.arange(28.0).reshape(2, 14)) for _ in "abc"]
+    dm.write_files(Frame(*chips), "1D", files)
+    return files
 
 
 def make_visit(**kwargs):
@@ -26,15 +32,20 @@ def make_visit(**kwargs):
     return Visit(**values), load
 
 
-def test_read_1d_uses_apload_spectrum():
+def test_read_1d_reads_the_ap1d_layout(tmp_path):
     visit, load = make_visit()
-    load.spectrum.return_value = frame_mapping()
+    files = make_1d_files(tmp_path, 12345678)
+    load.filename.side_effect = lambda kind, chip=None, **kw: {
+        c: f for c, f in zip("abc", files)}
 
     frame = read_1d(visit, "12345678")
 
-    assert isinstance(frame, VisitFrame)
-    load.spectrum.assert_called_once_with(12345678)
-    assert frame.chipb.filename == "/tmp/ap1D-b-12345678.fits"
+    assert isinstance(frame, Frame)
+    assert frame.chipb.filename == files[1]
+    assert frame.chipb.flux.shape == (2, 4)
+    # WAVEPARS is (14, nfiber) on disk, (nfiber, 14) in memory.
+    np.testing.assert_array_equal(frame.chipc.wcoef, np.arange(28.0).reshape(2, 14))
+    assert frame.chipa.sky is None
 
 
 def test_visit_chip_files_use_apload_multiple_chip_interface():

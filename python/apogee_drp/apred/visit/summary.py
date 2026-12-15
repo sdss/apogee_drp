@@ -27,7 +27,8 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table, vstack
 
-from .io import idl_table
+from ... import datamodel as dm
+from .output import idl_table
 from .visit import Visit
 
 # ap1dvisit.pro visitstr (column order and IDL types)
@@ -248,7 +249,7 @@ def write_visit_summary(visit: Visit, rows: Table, source_frame: Any) -> str:
     visit : Visit
     rows : astropy.table.Table
         From :func:`build_visit_rows`.
-    source_frame : VisitFrame
+    source_frame : Frame
         The combined visit; its chip-a header supplies EXPTIME, JD-MID,
         UT-MID, NCOMBINE and NPAIRS.
 
@@ -291,18 +292,16 @@ def write_visit_summary(visit: Visit, rows: Table, source_frame: Any) -> str:
     hdul = fits.HDUList([fits.PrimaryHDU(header=header), fits.table_to_hdu(table)])
     Path(filename).parent.mkdir(parents=True, exist_ok=True)
     hdul.writeto(filename, overwrite=True)
-    # MWRFITS,visitstr,visitfile: append each row to its apVisit file
+    # MWRFITS,visitstr,visitfile: add each row to its apVisit file (the
+    # "visit" table of the Visit layout).
     directory = Path(visit.plate_dir)
     for irow in range(nrows):
         visitfile = directory / str(table["FILE"][irow])
         if not visitfile.exists():
             continue
-        with fits.open(visitfile, mode="update") as hdul_visit:
-            hdu = fits.BinTableHDU(table[irow:irow + 1])
-            if len(hdul_visit) > 11:
-                hdul_visit[11] = hdu
-            else:
-                hdul_visit.append(hdu)
+        spectrum = dm.read_files("Visit", visitfile)
+        spectrum.visit = table[irow:irow + 1]
+        dm.write_files(spectrum, "Visit", visitfile)
     return filename
 
 

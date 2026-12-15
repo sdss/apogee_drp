@@ -8,7 +8,7 @@
    (:func:`.visit.shift.dither_shift`);
 3. subtract the sky (:func:`.visit.sky.sky_subtract`);
 4. correct the telluric absorption (:func:`.visit.telluric.telluric_correct_frame`);
-5. write the apCframe files (:func:`.visit.io.write_cframes`).
+5. write the apCframe files (:func:`.visit.output.write_cframes`).
 
 Then, for the whole visit:
 
@@ -37,12 +37,11 @@ from typing import Any
 import numpy as np
 from dlnpyutils import utils as dln
 
+from ..datamodel.frame import Frame
 from .visit.combine import dither_combine
 from .visit.dither import ShiftRecord
 from .visit.flux import flux_calibrate
-from .visit.io import write_cframes
-from .visit.models import VisitFrame
-from .visit.output import write_visit_products
+from .visit.output import write_cframes, write_visit_products
 from .visit.read import (
     attach_calibration,
     check_files,
@@ -113,7 +112,7 @@ class DitherState:
 
     Attributes
     ----------
-    reference_frame : VisitFrame or None
+    reference_frame : Frame or None
         First reduced exposure; dither shifts are measured relative to it.
     reference_command : float or None
         Its commanded dither position (DITHPIX), if non-zero.
@@ -123,7 +122,7 @@ class DitherState:
         Telluric-star fits of the exposures, for the apTellstar file.
     """
 
-    reference_frame: VisitFrame | None = None
+    reference_frame: Frame | None = None
     reference_command: float | None = None
     nodither: bool = True
     tellstars: list = field(default_factory=list)
@@ -148,7 +147,7 @@ def _science_indices(fiberdata: Any, *, single: bool) -> np.ndarray:
     return np.flatnonzero(keep)
 
 
-def _frame_score(frame: VisitFrame, fiberdata: Any, objects: np.ndarray, *,
+def _frame_score(frame: Frame, fiberdata: Any, objects: np.ndarray, *,
                  single: bool) -> float:
     """Quality of an exposure, used to rank the dithers (``shiftstr.sn``).
 
@@ -176,7 +175,7 @@ def _frame_score(frame: VisitFrame, fiberdata: Any, objects: np.ndarray, *,
     return float(np.nanmedian(hmags[valid] + 2.5 * np.log10(medflux[valid])))
 
 
-def _shift_record(frame: VisitFrame, index: int, framenum: str, score: float) -> ShiftRecord:
+def _shift_record(frame: Frame, index: int, framenum: str, score: float) -> ShiftRecord:
     """The ShiftRecord of an exposure, from its apCframe header and SHIFT table."""
     shift = frame.shift
     shiftfit = np.asarray(shift.get("shiftfit", (0.0, 0.0)), dtype=np.float32)
@@ -449,7 +448,7 @@ def ap1dvisit(
     nodither = True
     reference_command = None
     telluric_errors = 0
-    allframes: list[VisitFrame] = []
+    allframes: list[Frame] = []
     shifts: list[ShiftRecord] = []
     visit_files: list[str] = []
 

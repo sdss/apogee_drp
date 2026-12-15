@@ -2,8 +2,9 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
-from apogee_drp.apred.visit.io import BADERR, read_cframes, write_cframes
-from apogee_drp.apred.visit.models import VisitFrame
+from apogee_drp import datamodel as dm
+from apogee_drp.apred.visit.output import BADERR, write_cframes
+from apogee_drp.datamodel.frame import Frame
 
 
 def _frame():
@@ -27,7 +28,7 @@ def _frame():
             "lsfcoef": np.arange(12.0).reshape(2, 6),
         }
     frame["chipa"]["err"][0, 0] = np.nan
-    return VisitFrame.from_mapping(frame)
+    return Frame.from_mapping(frame)
 
 
 def test_cframe_hdu_contract_and_roundtrip(tmp_path):
@@ -57,8 +58,20 @@ def test_cframe_hdu_contract_and_roundtrip(tmp_path):
         assert hdul[2].data[0, 0] == BADERR
         assert hdul[3].data.dtype.itemsize == 2
         assert hdul[4].data.dtype.itemsize == 8
-    restored = read_cframes(files)
-    assert isinstance(restored, VisitFrame)
+    restored = dm.read_files("Cframe", files)
+    assert isinstance(restored, Frame)
     np.testing.assert_array_equal(
         restored.chipb.flux, _frame().chipb.flux
     )
+    np.testing.assert_array_equal(restored.chipa.wcoef, _frame().chipa.wcoef)
+    assert list(restored.table("plugmap")["objtype"]) == ["STAR", "SKY"]
+    assert list(restored.table("tellstar").colnames) == ["fiber", "scale"]
+    # Writing what was read gives the same file.
+    again = [tmp_path / f"again-{chip}.fits" for chip in "abc"]
+    dm.write_files(restored, "Cframe", again)
+    with fits.open(files[1]) as a, fits.open(again[1]) as b:
+        assert len(a) == len(b)
+        for ha, hb in zip(a, b):
+            assert ha.header == hb.header
+            if ha.data is not None:
+                assert ha.data.tobytes() == hb.data.tobytes()

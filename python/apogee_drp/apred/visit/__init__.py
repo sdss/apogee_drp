@@ -8,19 +8,22 @@ can be compared with its IDL routine:
 Module      Does                                             IDL
 ==========  ===============================================  =====================
 visit       Visit settings and file names from the apPlan    ap1dvisit.pro
-models      VisitFrame and ChipFrame                         -
 read        Read plugmap, ap1D, calibrations, apCframe       ap1dvisit.pro
 shift       Dither shift between exposures                   apdithershift.pro
 sky         Sky subtraction                                  apskysub.pro
 airglow     Airglow line model (alternative sky method)      -
 telluric    Telluric correction                              aptelluric.pro
-io          apCframe files                                   apvisit_outcframe.pro
 dither      Exposure shifts and dither pairs                 apditherpairs.pro
 combine     Interlacing and combination                      apdithercomb.pro
 flux        Approximate flux calibration                     ap1dfluxing.pro
-output      apPlate and apVisit files                        apvisit_output.pro
+output      apCframe, apPlate and apVisit files              apvisit_outcframe.pro,
+                                                             apvisit_output.pro
 summary     apVisitSum, apTellstar and database rows         ap1dvisit.pro
 ==========  ===============================================  =====================
+
+The frames are :class:`apogee_drp.datamodel.Frame` (three
+:class:`~apogee_drp.datamodel.ChipFrame`), and every file is read and
+written through :mod:`apogee_drp.datamodel`.
 
 Examples
 --------
@@ -28,7 +31,7 @@ Examples
 >>> ap1dvisit("apPlan-12345-61377.yaml", ingest=True)      # doctest: +SKIP
 """
 
-from .models import ChipFrame, VisitFrame
+from ...datamodel.frame import ChipFrame, Frame
 from .visit import Visit
 from .dither import DitherPair, ShiftRecord, dither_pairs, find_dither_pairs
 from .combine import (
@@ -43,14 +46,15 @@ from .combine import (
     interlace_pair,
     sinc_interlaced,
 )
-from .io import BADERR, read_cframes, write_cframes
 from .flux import BADMASK, H_ZEROPOINT_FLAMBDA, flux_calibrate
 from .shift import DitherShiftResult, LinePeak, dither_shift
 from .sky import SkyMetrics, sky_subtract
 from .telluric import load_preconvolved_telluric, telluric_correct_frame
 from .output import (
+    BADERR,
     VisitProductResult,
-    build_visit_hdul,
+    build_visit_spectrum,
+    write_cframes,
     write_plate_products,
     write_visit_products,
 )
@@ -67,9 +71,9 @@ __all__ = [
     "ShiftRecord",
     "SkyMetrics",
     "Visit",
-    "VisitFrame",
+    "Frame",
     "VisitProductResult",
-    "build_visit_hdul",
+    "build_visit_spectrum",
     "combine_pair_frames",
     "combine_spectra",
     "convert_lsf_to_half_pixel",
@@ -83,7 +87,6 @@ __all__ = [
     "interlace_frame_pair",
     "interlace_pair",
     "load_preconvolved_telluric",
-    "read_cframes",
     "sinc_interlaced",
     "sky_subtract",
     "telluric_correct_frame",

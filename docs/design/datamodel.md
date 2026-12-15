@@ -1,6 +1,6 @@
 # Design: a common data model for APOGEE pipeline files
 
-Status: step 1 implemented (uncommitted), 2026-12-11; steps 2-5 to do.
+Status: step 1 done (2026-12-12); step 2 done (2026-12-14); steps 3-5 to do.
 
 ## 1. Goal
 
@@ -81,7 +81,7 @@ datamodel/
     calibration.py   one container per calibration file type
 ```
 
-The unused first attempt (`ap1d.py`, `bpm.py`, `detector.py`, `base.py`, the old `frame.py` and `star.py`) is removed. `apred/visit/models.py` now only re-exports `ChipFrame` and `Frame` (as `VisitFrame`), so the visit code is unchanged until step 2. The planned `tables.py` and `headers.py` weren't needed for step 1: the engine reuses each table's column definitions and each HDU's header, which covers the IDL conventions exactly. They come with step 2, for building new tables and provenance headers.
+The unused first attempt (`ap1d.py`, `bpm.py`, `detector.py`, `base.py`, the old `frame.py` and `star.py`) is removed. `apred/visit/models.py` only re-exported `ChipFrame` and `Frame` (as `VisitFrame`) during step 1; step 2 removed it. The planned `tables.py` and `headers.py` weren't needed for step 1: the engine reuses each table's column definitions and each HDU's header, which covers the IDL conventions exactly. They come with step 2, for building new tables and provenance headers.
 
 ### 4.2 Layouts
 
@@ -156,7 +156,7 @@ File names come from `ApLoad.filename`; DailyWave and Telluric use the resolvers
 Each step is merged on its own after a check against real data. All runs write to scratch only.
 
 1. **Engine, layouts, containers and round-trip tests: done.** Layouts cover every file type in section 4.2, calibrations included.
-2. **Visit code.** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
+2. **Visit code: done (section 8).** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
 3. **ap2d and ap3d.** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
 4. **Calibration code**, one product at a time when its code is next touched, reads and writes through `dm`.
 5. **`ApLoad.read()`.**
@@ -170,7 +170,7 @@ This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py`
 3. **Names IDL didn't write:** new data gets the layout's EXTNAMEs. Data read from a file keeps exactly what the file had, including no EXTNAME, `SHFITERR`, and the mask dtype.
 4. **Calibration containers:** one small typed class per product.
 5. **ApLoad:** add `read()` only.
-6. **Names:** `Frame` and `ChipFrame` in `datamodel`; `VisitFrame` stays as an alias until step 2.
+6. **Names:** `Frame` and `ChipFrame` in `datamodel`; `VisitFrame` was an alias until step 2, which removed it.
 7. **Scope:** every calibration file type, including apPSF, apEPSF and apTelluric.
 
 ## 7. Step 1 results
@@ -181,3 +181,11 @@ This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py`
   - The stray `SIMPLE = T` that IDL MWRFITS leaves inside some extension headers (apDark, apLSF) is not written back. It is invalid there, and astropy won't write it without disabling verification.
   - Strings in IDL tables are padded with spaces, in astropy with NULs. Both are stripped on reading.
 - **Unit tests.** `tests/datamodel/test_datamodel.py` covers each reading rule above on small synthetic files.
+
+## 8. Step 2 results (2026-12-14)
+
+**What changed.** `visit/read.py` reads ap1D, apCframe, apPlate, apFlux, apLSF and apWave with `dm.read_files` (apLSF and apWave cached per file, keyed by name, size and mtime, so each is read once per visit). `visit/io.py` is merged into `visit/output.py`; the apCframe, apPlate and apVisit writers build `ChipFrame`/`StarSpectrum` containers and call `dm.write_files`, and `summary.py` adds the visit row to each apVisit file through `dm`. `apred/visit/models.py` and `VisitFrame` are gone; the visit code uses `datamodel.Frame`. `build_visit_hdul` became `build_visit_spectrum`. The Cframe, Plate and Visit layouts now carry exactly the header cards the Python writers wrote (the three differ in units, CTYPE2 and history lines).
+
+**Still read directly:** the apTelluric model grids in `visit/telluric.py` (only the two airmass HDUs bracketing the exposure are read; `dm` reads whole files, ~840 MB per chip, so this waits for a partial-read option, with step 4), and two header-only peeks (`check_files`, the apVisit VISITFLG lookup in `summary.py`).
+
+**Check.** Old (4ee658f5) and new code run on four daily plans in scratch: the three Phase 2 plans (28708/61376 normal, 28724/61376, 28529/61370 sky) and 28742/61381 (the harness plan). 28724/61376 fails identically in both (not enough good telluric fits) and the sky plan writes no frame products, so 28708 and 28742 are the ones that exercise the writers. 304 product files (18 apCframe, 6 apPlate, 276 apVisit, 2 apTellstar, 2 apVisitSum) are identical HDU by HDU (header cards, HISTORY apart from time stamps, dtypes, data, table columns), except the URI column of the visit rows, which holds the scratch tree path (`redux_old` vs `redux_new`) and agrees once that is swapped. Memory and run time are unchanged. Unit tests: the same 67 failures (and 2 collection errors) before and after.
