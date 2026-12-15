@@ -456,7 +456,7 @@ def _image_hdu(value, spec: HDU, info: IOInfo, name: str, header, *, primary=Fal
 def _new_header(spec: HDU) -> fits.Header:
     header = fits.Header()
     if spec.extname:
-        header["EXTNAME"] = spec.extname
+        header["EXTNAME"] = (spec.extname, "extension name")
     for key, value in spec.cards:
         header[key] = value
     for line in spec.history:
@@ -486,9 +486,16 @@ def _table_hdu(value, spec: HDU, info: IOInfo, name: str, header) -> fits.BinTab
         hdu = fits.table_to_hdu(out)
     if header is None:
         header = _new_header(spec)
+    # EXTNAME goes right after TFIELDS (as astropy writes a Table with a
+    # name) unless the header read had it after the column cards.
+    keys = list(header.keys())
+    early = "EXTNAME" in keys and ("TTYPE1" not in keys
+                                   or keys.index("EXTNAME") < keys.index("TTYPE1"))
     for card in _clean_header(header, table=True).cards:
         if card.keyword in ("HISTORY", "COMMENT"):
             hdu.header.append(card)
+        elif card.keyword == "EXTNAME" and early:
+            hdu.header.set("EXTNAME", card.value, card.comment, after="TFIELDS")
         elif card.keyword:
             hdu.header[card.keyword] = (card.value, card.comment)
     return hdu
