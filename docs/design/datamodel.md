@@ -1,6 +1,6 @@
 # Design: a common data model for APOGEE pipeline files
 
-Status: step 1 done (2026-12-12); step 2 done (2026-12-14); steps 3-5 to do.
+Status: steps 1-3 done (2026-12-12 to 12-15); steps 4-5 to do.
 
 ## 1. Goal
 
@@ -157,7 +157,7 @@ Each step is merged on its own after a check against real data. All runs write t
 
 1. **Engine, layouts, containers and round-trip tests: done.** Layouts cover every file type in section 4.2, calibrations included.
 2. **Visit code: done (section 8).** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
-3. **ap2d and ap3d.** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
+3. **ap2d and ap3d: done (section 9).** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
 4. **Calibration code**, one product at a time when its code is next touched, reads and writes through `dm`.
 5. **`ApLoad.read()`.**
 
@@ -189,3 +189,17 @@ This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py`
 **Still read directly:** the apTelluric model grids in `visit/telluric.py` (only the two airmass HDUs bracketing the exposure are read; `dm` reads whole files, ~840 MB per chip, so this waits for a partial-read option, with step 4), and two header-only peeks (`check_files`, the apVisit VISITFLG lookup in `summary.py`).
 
 **Check.** Old (4ee658f5) and new code run on four daily plans in scratch: the three Phase 2 plans (28708/61376 normal, 28724/61376, 28529/61370 sky) and 28742/61381 (the harness plan). 28724/61376 fails identically in both (not enough good telluric fits) and the sky plan writes no frame products, so 28708 and 28742 are the ones that exercise the writers. 304 product files (18 apCframe, 6 apPlate, 276 apVisit, 2 apTellstar, 2 apVisitSum) are identical HDU by HDU (header cards, HISTORY apart from time stamps, dtypes, data, table columns), except the URI column of the visit rows, which holds the scratch tree path (`redux_old` vs `redux_new`) and agrees once that is swapped. Memory and run time are unchanged. Unit tests: the same 67 failures (and 2 collection errors) before and after.
+
+**Correction (2026-12-15).** That comparison checked header card values but not comments or card order, and missed two header changes in the step 2 commit (d93d239e): new HDUs lost the EXTNAME comment ("extension name"), and in new table HDUs EXTNAME moved from right after TFIELDS to the end. No values or data changed. Both are fixed in the engine (`new_header`, `_table_hdu`), and the check is now comment- and order-aware (section 9).
+
+## 9. Step 3 results (2026-12-15)
+
+**What changed.** `ap3d.write_ap2d` and the ap1D output of `ap2d.ap2dproc` build a `ChipFrame` and call `dm.write_files`. The 2D and 1D layouts carry exactly the cards these writers wrote (2D: BUNIT comments and the mask HISTORY; 1D: EXTNAME after the other cards, and the wavelength coefficients as `WAVECOEF` with `WAVEPARS` accepted as an alias). An HDU spec can now place EXTNAME among its cards. The writers set the variants the layout can't hold themselves: integer output (dtypes), a flux unit other than ADU, and the extract_type != 1 mask header. ap2Dmodel files are still written directly (no layout yet).
+
+**Engine fixes** (step 2 regressions above): new HDUs get EXTNAME with the comment astropy gives it, and a table's EXTNAME stays where its header had it (right after TFIELDS for new tables).
+
+**Check.** All comparisons are HDU by HDU and include card comments and order:
+
+- *ap3d/ap2d:* the harness cases `visit-ap3d-28742` and `visit-ap2d-28742` (plate 28742, MJD 61381, 2 exposures), run with the step 2 code and the new code. The 6 ap2D, 6 ap1D and 6 ap2Dmodel files have identical data; headers differ only by run paths and timings. Running two ap3d jobs at once fails on `Stale file handle` (both decompress raw files to the same scratch path), so the ap3d runs were made one after the other.
+- *Visit products:* the pre-step-2 code (4ee658f5), twice, and the new code, in one Slurm job on the four plans of section 8. The 304 products of the new code are identical to the old ones apart from the URI path (and so the URI column width); the two old runs differ from each other only in the same way. A run of the same code on a different node differs at ~1e-9 relative in the telluric fits, so old and new must be run in the same job.
+- *Unit tests:* the same 67 failures and 2 collection errors as before step 2; the production round-trip tests (`APOGEE_DATAMODEL_ROUNDTRIP=1`) pass.

@@ -445,7 +445,7 @@ def _image_hdu(value, spec: HDU, info: IOInfo, name: str, header, *, primary=Fal
             data[bad] = spec.fill
     data = np.ascontiguousarray(data)
     if header is None:
-        header = _new_header(spec)
+        header = new_header(spec)
     else:
         header = _clean_header(header)
     if primary:
@@ -453,9 +453,16 @@ def _image_hdu(value, spec: HDU, info: IOInfo, name: str, header, *, primary=Fal
     return fits.ImageHDU(data, header=header)
 
 
-def _new_header(spec: HDU) -> fits.Header:
+def new_header(spec: HDU) -> fits.Header:
+    """Header of a new HDU: EXTNAME, then ``spec.cards`` and HISTORY lines.
+
+    EXTNAME gets the comment astropy gives it (``ImageHDU(name=...)``).
+    A spec whose cards include EXTNAME puts it there instead of first,
+    with the comment, if any, given in the card (some writers set it after
+    the other cards, without comment).
+    """
     header = fits.Header()
-    if spec.extname:
+    if spec.extname and "EXTNAME" not in (key for key, _ in spec.cards):
         header["EXTNAME"] = (spec.extname, "extension name")
     for key, value in spec.cards:
         header[key] = value
@@ -485,7 +492,7 @@ def _table_hdu(value, spec: HDU, info: IOInfo, name: str, header) -> fits.BinTab
             out[newname] = table[colname]
         hdu = fits.table_to_hdu(out)
     if header is None:
-        header = _new_header(spec)
+        header = new_header(spec)
     # EXTNAME goes right after TFIELDS (as astropy writes a Table with a
     # name) unless the header read had it after the column cards.
     keys = list(header.keys())

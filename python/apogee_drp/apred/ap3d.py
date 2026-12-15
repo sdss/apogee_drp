@@ -50,6 +50,9 @@ from astropy.time import Time, TimeDelta
 #from apogee_drp.utils.bitmask import PixelBitMask
 from dlnpyutils import utils as dln
 from scipy.ndimage import median_filter
+from .. import datamodel as dm
+from ..datamodel.fitsio import new_header
+from ..datamodel.frame import ChipFrame
 from ..utils import apzip,utils
 from ..utils.bitmask import PixelBitMask
 
@@ -1602,6 +1605,8 @@ def write_ap2d(
     ``errout`` convention. This differs from an ordinary flagged pixel, whose
     finite variance is ``BAD_VARIANCE`` and whose error is therefore about
     ``1e4``.
+
+    The HDUs are the ``"2D"`` layout of :mod:`apogee_drp.datamodel.layouts`.
     """
 
     flux = np.nan_to_num(result.flux,nan=0.0,posinf=0.0,neginf=0.0,)
@@ -1610,26 +1615,21 @@ def write_ap2d(
     if integer_output:
         flux = np.rint(flux).astype(np.int32)
         error = np.rint(error).astype(np.int32)
-    unit = result.header.get("BUNIT", "ADU")
-    hdus: list[fits.hdu.base.ExtensionHDU | fits.PrimaryHDU] = [
-        fits.PrimaryHDU(header=result.header),
-        fits.ImageHDU(flux, name="FLUX"),
-        fits.ImageHDU(error, name="ERROR"),
-        fits.ImageHDU(result.mask.astype(np.uint16), name="MASK"),
-    ]
-    hdus[1].header["BUNIT"] = (unit, "Flux unit")
-    hdus[2].header["BUNIT"] = (unit, "Uncertainty unit")
-    hdus[3].header["BUNIT"] = ("bitwise", "Pixel flag mask")
-    hdus[3].header.add_history("Explanation of BITWISE flag mask")
-    hdus[3].header.add_history(" 1 - bad pixels")
-    hdus[3].header.add_history(" 2 - cosmic ray")
-    hdus[3].header.add_history(" 4 - saturated")
-    hdus[3].header.add_history(" 8 - unfixable")
+    chip = ChipFrame(flux=flux, err=error, mask=result.mask.astype(np.uint16),
+                     header=result.header)
     if result.persistence_model is not None:
-        hdus.append(
-            fits.ImageHDU(result.persistence_model, name="PERSIST CORRECTION"))
-        hdus[-1].header["BUNIT"] = ("ADU", "Persistence correction")
-    fits.HDUList(hdus).writeto(filename, overwrite=overwrite, checksum=True)
+        chip.extra["persist"] = result.persistence_model
+    layout = dm.layout("2D")
+    unit = result.header.get("BUNIT", "ADU")
+    if unit != "ADU":
+        # The layout's flux/error BUNIT is ADU; keep the frame's own unit.
+        for name in ("flux", "err"):
+            header = new_header(layout.spec(name))
+            header["BUNIT"] = (unit, header.comments["BUNIT"])
+            chip.io.headers[name] = header
+    if integer_output:
+        chip.io.dtypes.update(flux=np.dtype(np.int32), err=np.dtype(np.int32))
+    dm.write_files(chip, "2D", str(filename), overwrite=overwrite, checksum=True)
 
 
 def process_file(

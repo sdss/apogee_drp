@@ -12,6 +12,8 @@ import os
 import sys
 import time
 import numpy as np
+from .. import datamodel as dm
+from ..datamodel.frame import ChipFrame
 from ..utils import plan,apload,platedata,utils,lock,bitmask
 from . import psf,wave
 from dlnpyutils import utils as dln
@@ -876,86 +878,44 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             if outlong and not silent:
                 print('Saving flux/err as long instead of float')
  
-            # HDU0 - header only
-            hdu = fits.HDUList()
-            hdu.append(fits.PrimaryHDU(header=head))
- 
             # frame_wave is keyed by chip index when there is no wavelength
             # step (chips=[1] -> {1: ...}); by position otherwise.
             chipout = (frame_wave[ichip] if isinstance(frame_wave, dict)
                        and ichip in frame_wave else chipout)
 
-            # HDU1 - Flux
+            # The "1D" layout of datamodel: FLUX, ERROR, MASK and, with a
+            # wavelength solution, WAVELENGTH and WAVECOEF.  chipout arrays
+            # are [npix, nfiber]; the files and ChipFrame are [nfiber, npix].
             flux = chipout['flux']
+            err = errout(chipout['err'])
             if outlong:
                 flux = np.round(flux).astype(int)
+                err = np.round(err).astype(np.int32)
             else:
                 flux = flux.astype(np.float32)
-            hdu.append(fits.ImageHDU(flux.T))
-            hdu[1].header['CTYPE1'] = 'Pixel'
-            hdu[1].header['CTYPE2'] = 'Fiber'
-            hdu[1].header['BUNIT'] = 'Flux (ADU)'
-            hdu[1].header['EXTNAME'] = 'FLUX'
-            
-            # HDU2 - error
-            err = errout(chipout['err']) 
-            if outlong:
-                err = np.round(err).astype(np.int32) 
-            else:
                 err = err.astype(np.float32)
-            hdu.append(fits.ImageHDU(err.T))
-            hdu[2].header['CTYPE1'] = 'Pixel'
-            hdu[2].header['CTYPE2'] = 'Fiber'
-            hdu[2].header['BUNIT'] = 'Error (ADU)'
-            hdu[2].header['EXTNAME'] = 'ERROR'
-            
-            # HDU3 - mask
-            mask = chipout['mask']
-            mask = mask.astype(np.int16)
-            hdu.append(fits.ImageHDU(mask.T))
-            hdu[3].header['CTYPE1'] = 'Pixel'
-            hdu[3].header['CTYPE2'] = 'Fiber'
-            hdu[3].header['EXTNAME'] = 'MASK'
-            if (extract_type == 1): 
-                hdu[3].header['BUNIT'] = 'Flag Mask (bitwise)' 
-                hdu[3].header['HISTORY'] = 'Explanation of BITWISE flag mask (OR combined)'
-                hdu[3].header['HISTORY'] = ' 1 - bad pixels'
-                hdu[3].header['HISTORY'] = ' 2 - cosmic ray'
-                hdu[3].header['HISTORY'] = ' 4 - saturated'
-                hdu[3].header['HISTORY'] = ' 8 - unfixable'
-            else: 
-                hdu[3].header['BUNIT'] = 'Flag Mask' 
-                hdu[3].header['HISTORY'] = 'Explanation of flag mask'
-                hdu[3].header['HISTORY'] = ' 0 - good pixels'
-                hdu[3].header['HISTORY'] = ' 1 - bad pixels'
- 
+            chip1d = ChipFrame(flux=flux.T, err=err.T,
+                               mask=chipout['mask'].astype(np.int16).T, header=head)
+            if outlong:
+                chip1d.io.dtypes.update(flux=flux.dtype, err=err.dtype)
+            if extract_type != 1:
+                # Mask values, not bits, for the other extraction types.
+                mhead = fits.Header()
+                mhead['CTYPE1'] = 'Pixel'
+                mhead['CTYPE2'] = 'Fiber'
+                mhead['EXTNAME'] = 'MASK'
+                mhead['BUNIT'] = 'Flag Mask'
+                mhead['HISTORY'] = 'Explanation of flag mask'
+                mhead['HISTORY'] = ' 0 - good pixels'
+                mhead['HISTORY'] = ' 1 - bad pixels'
+                chip1d.io.headers['mask'] = mhead
             if wavefile is not None:
-                # HDU4 - Wavelengths
-                wavearr = chipout['wavelength']
-                hdu.append(fits.ImageHDU(wavearr.T))
-                hdu[4].header['CTYPE1'] = 'Pixel'
-                hdu[4].header['CTYPE2'] = 'Fiber'
-                hdu[4].header['BUNIT'] = 'Wavelength (Angstroms)' 
-                hdu[4].header['EXTNAME'] = 'WAVELENGTH'
-                
-                # HDU5 - Wavelength solution coefficients [DOUBLE]
-                #-------------------------------------------------
-                wcoef = chipout['wcoef'].astype(float)
-                hdu.append(fits.ImageHDU(wcoef.T))
-                hdu[5].header['CTYPE1'] = 'Pixel'
-                hdu[5].header['CTYPE2'] = 'Parameters'
-                hdu[5].header['BUNIT'] = 'Wavelength Coefficients'
-                hdu[5].header['HISTORY'] = 'Wavelength Coefficients to be used with PIX2WAVE.PRO:'
-                hdu[5].header['HISTORY'] = ' 1 Global additive pixel offset'
-                hdu[5].header['HISTORY'] = ' 4 Sine Parameters'
-                hdu[5].header['HISTORY'] = ' 7 Polynomial parameters (first is a zero-point offset'
-                hdu[5].header['HISTORY'] = '                     in addition to the pixel offset)'
-                hdu[5].header['EXTNAME'] = 'WAVECOEF'
-                
+                chip1d.wavelength = chipout['wavelength'].T
+                chip1d.wcoef = chipout['wcoef'].astype(float)
+
             # Write the data to disk
             if os.path.exists(outfile): os.remove(outfile)  # make sure there's nothing there
-            hdu.writeto(outfile,overwrite=True)
-            hdu.close()
+            dm.write_files(chip1d, "1D", outfile)
 
     # Sky-line wavelength shift (IDL ap2dproc /skywave)
     if wavefile is not None and skywave and not nowrite:
