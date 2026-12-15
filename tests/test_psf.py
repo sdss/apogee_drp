@@ -205,10 +205,11 @@ class TestGridInterpolation:
         actual = psf.gridinterp(np.array(labels), xgrid, ygrid, grid)
         np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
 
-    @pytest.mark.parametrize("labels", [(-1.0, 10.0), (10.0, -1.0), (2048.0, 10.0), (10.0, 2048.0)])
+    # X must be on the detector; Y may be up to 10 pixels off either edge.
+    @pytest.mark.parametrize("labels", [(-1.0, 10.0), (10.0, -11.0), (2048.0, 10.0), (10.0, 2058.0)])
     def test_gridinterp_rejects_out_of_detector_coordinates(self, labels):
         _, xgrid, ygrid, grid, _ = make_planar_grid()
-        with pytest.raises(ValueError, match="between 0 and 2047"):
+        with pytest.raises(ValueError, match="between -10 and 2057"):
             psf.gridinterp(np.array(labels), xgrid, ygrid, grid)
 
 
@@ -268,7 +269,7 @@ class TestFiberProfileConstruction:
         offset = np.array([0.25, 0.0, 0.0, 0.0])
 
         cube, centers, row_start, row_stop = psf.build_epsf_grid(
-            trace_y, fibers, offset, profile_dy, xgrid, ygrid, grid, False
+            trace_y[fibers], offset, profile_dy, xgrid, ygrid, grid, False
         )
 
         assert cube.shape == (2, 100, ncol)
@@ -287,7 +288,7 @@ class TestFiberProfileConstruction:
         trace_y = np.array([np.linspace(100.0, 300.0, 8)])
         with pytest.raises(ValueError, match="more than 100"):
             psf.build_epsf_grid(
-                trace_y, np.array([0]), np.zeros(4), profile_dy,
+                trace_y, np.zeros(4), profile_dy,
                 xgrid, ygrid, grid, False
             )
 
@@ -376,8 +377,8 @@ class TestPSFGridObject:
         )
         requested = np.array([0, 2], dtype=np.int64)
         output = grid_psf.buildepsf(
-            traces,
-            fibers=requested,
+            traces[requested],
+            requested,
             offcoef=np.zeros(4),
         )
 

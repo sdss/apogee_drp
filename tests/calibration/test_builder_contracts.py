@@ -10,8 +10,9 @@ CAL_DIR = (
     Path(__file__).parents[2]
     / "python" / "apogee_drp" / "apred" / "cal"
 )
+# mkcal.py holds placeholder stubs for the IDL wrappers, not a builder.
 BUILDERS = sorted(
-    path for path in CAL_DIR.glob("mk*.py") if path.name != "__init__.py"
+    path for path in CAL_DIR.glob("mk*.py") if path.name != "mkcal.py"
 )
 
 

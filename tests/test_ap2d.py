@@ -28,7 +28,9 @@ class FakeLoad:
         self.frame = None
 
     def filename(self, product, num=None, chip=None, **kwargs):
-        del chip, kwargs
+        del kwargs
+        if isinstance(chip, (list, tuple)):
+            return {ch: self.filename(product, num=num, chip=ch) for ch in chip}
         number = int(num) if num is not None else 0
         return str(self.root / f"ap{product}-{number:08d}.fits")
 
@@ -232,7 +234,7 @@ class TestAP2DProcInterface:
         for chip in "abc":
             (input_dir / f"ap2D-{chip}-00000123.fits").touch()
         load = FakeLoad(psf_dir)
-        load.exists_values["PSF"] = False
+        load.exists_values["psf"] = False
         monkeypatch.setenv("APOGEE_LOCALDIR", str(tmp_path / "local"))
         result = ap2d.ap2dproc(str(input_dir / "123"), str(psf_dir / "456"), load=load, silent=True)
         assert result == ([], [])

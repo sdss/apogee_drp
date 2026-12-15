@@ -107,11 +107,11 @@ def mkbpm(bpmid,apred="daily",telescope="apo25m",darkid=None,flatid=None,
     chips = ("a", "b", "c")
     bpmid_string = f"{bpmid:08d}"
 
-    representative_file = load.filename("BPM",num=bpmid,chips=True)
+    representative_file = load.filename("BPM",num=bpmid)
     lockfile = representative_file + ".lock"
     lock.lock(lockfile,waittime=10,unlock=unlock)
 
-    output_files = [load.filename("BPM",num=bpmid,chips=True).replace('BPM-',f'BPM-{chip}-') for chip in chips]
+    output_files = [load.filename("BPM",num=bpmid,chip=chip) for chip in chips]
 
     if (all(os.path.exists(path) for path in output_files) and not clobber):
         print(f"BPM file {representative_file} already made")
@@ -132,13 +132,14 @@ def mkbpm(bpmid,apred="daily",telescope="apo25m",darkid=None,flatid=None,
 
     try:
         for ichip, chip in enumerate(chips):
-            darkfile = load.filename("Dark",chips=True,num=darkid).replace('Dark-',f'Dark-{chip}-')
+            darkfile = load.filename("Dark",num=darkid,chip=chip)
             darkmask = fits.getdata(darkfile,ext=3)
 
             if flatid is not None:
-                flatfile = load.filename("Flat",chips=True,num=flatid).replace('Flat-',f'Flat-{chip}-')
+                flatfile = load.filename("Flat",num=flatid,chip=chip)
                 flatmask = fits.getdata(flatfile,ext=3)
             else:
+                flatfile = "None"
                 flatmask = None
 
             rows = _chip_badrows(badrow,ichip)
@@ -156,10 +157,12 @@ def mkbpm(bpmid,apred="daily",telescope="apo25m",darkid=None,flatid=None,
             # Add dark/fits
             primary.header["darkfile"] = (darkfile,'dark file')
             primary.header["flatfile"] = (flatfile,'flat file')
-            gitvers = utils.software_version()
-            softvers = utils.reduction_version()
+            # As in the IDL apBPM files: V_APRED is the git commit, APRED
+            # the reduction version.
+            softvers = utils.software_version()
+            redvers = utils.reduction_version()
             primary.header["V_APRED"] = (softvers, "apogee software version")
-            primary.header["APRED"] = (gitvers, "apogee reduction version")
+            primary.header["APRED"] = (redvers, "apogee reduction version")
             
             module = __name__.split('.')[-1]
             primary.header.add_history(f"{module}: "
@@ -171,7 +174,7 @@ def mkbpm(bpmid,apred="daily",telescope="apo25m",darkid=None,flatid=None,
                 f"{platform.system().lower()} {platform.machine()}"
             )
             primary.header.add_history(
-                f"{module}: APOGEE Reduction Pipeline Version: {softvers}"
+                f"{module}: APOGEE Reduction Pipeline Version: {redvers}"
             )
             
             fits.HDUList([primary]).writeto(outfile,overwrite=True)

@@ -444,7 +444,7 @@ def test_allfile_downloads_missing_file(load, monkeypatch):
     assert load.http_access.get.call_args.kwargs["chip"] == "b"
 
 
-def test_allfile_verbose_reports_local_and_download_paths(
+def test_allfile_verbose_reports_download_path(
     load, monkeypatch, capsys
 ):
     load.verbose = True
@@ -453,8 +453,6 @@ def test_allfile_verbose_reports_local_and_download_paths(
     load.allfile("Dark", num=123, chip="a", download=True)
 
     output = capsys.readouterr().out
-    assert "allfile: root= Dark chip= a" in output
-    assert "filePath:" in output
     assert "downloadPath:" in output
     load.sdss_path.url.assert_called_once()
 

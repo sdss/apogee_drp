@@ -221,8 +221,8 @@ def test_load_ramps_creates_memmap(monkeypatch, tmp_path):
         "unlock": True, "verbose": True,
     }
     assert correction_calls == [
-        {"indiv": 3},
-        {"indiv": 3},
+        {"indiv": 3, "float_cube": True},
+        {"indiv": 3, "float_cube": True},
     ]
 
     
