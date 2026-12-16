@@ -699,7 +699,12 @@ def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred
         hdu.append(fits.table_to_hdu(Table(fpilines[ind])))
         hdu[4].header['COMMENT'] = 'Table of full-frame FPI line measurements'
         hdu[4].header['EXTNAME'] = 'FPILINES'
-        hdu.writeto(outfile.replace('WaveFPI','WaveFPI-'+chip),overwrite=True)
+        from .. import datamodel as dm
+        values = dict(wcoef=fpiwcoef[ichip,:,:], wavelength=fpiwaves[ichip,:,:],
+                      fpiwave=Table(fpilinestr[np.where(fpilinestr['chip']==chip)[0]]),
+                      fpilines=Table(fpilines[ind]))
+        dm.write_files(dm.from_hdus("WaveFPI", hdu, values), "WaveFPI",
+                       outfile.replace('WaveFPI','WaveFPI-'+chip))
 
         
 def fpi1dwavecal(planfile=None,frameid=None,out=None,instrument=None,fpiid=None,

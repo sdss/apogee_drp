@@ -358,7 +358,8 @@ def test_build_response_writes_three_vectors(monkeypatch, tmp_path):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         fits.HDUList([
             fits.PrimaryHDU(), fits.ImageHDU(), fits.ImageHDU(),
-            fits.ImageHDU(np.ones(20)),
+            fits.ImageHDU(np.ones(20), name="REFERENCE SPECTRUM"),
+            fits.ImageHDU(np.ones(20), name="MEDIAN REFERENCE SPECTRUM"),
         ]).writeto(filename)
     for filename in load.product_files("wave", 99):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)

@@ -197,12 +197,81 @@ def exists(kind: str, load=None, *, apred: str | None = None,
                                                    telescope=telescope, **kwargs))
 
 
+def from_hdus(kind: str, hdus, values: dict):
+    """Container of a file type, for a writer that builds its HDUs itself.
+
+    The data are taken from ``values`` and the headers from ``hdus``, the
+    HDUs the writer made, in layout order, so :func:`write_files` writes
+    them unchanged.  A field whose value is None and whose HDU is present
+    is written back as that HDU's empty image.
+
+    Parameters
+    ----------
+    kind : str
+        File type.
+    hdus : astropy.io.fits.HDUList or sequence of HDUs
+    values : dict
+        Data of each field, as given to the HDUs (a list for a repeated
+        HDU); fields not given are None.
+
+    Returns
+    -------
+    container
+
+    Raises
+    ------
+    ValueError
+        If ``hdus`` has fewer HDUs than ``values`` needs.
+    """
+    import numpy as np
+
+    lay = layout(kind)
+    hdus = list(hdus)
+    container = lay.container(header=hdus[0].header.copy())
+    info = container.io
+    index = 0
+    for spec in lay.hdus:
+        if spec.field is None:          # header-only primary
+            index += 1
+            continue
+        value = values.get(spec.field)
+        if spec.repeat:
+            value = list(value or [])
+            exts = hdus[index:index + len(value)]
+            index += len(value)
+        else:
+            exts = hdus[index:index + 1]
+            index += 1
+            if value is None:
+                if exts and index > 1:
+                    info.placeholders[spec.field] = exts[0].header.copy()
+                continue
+        if len(exts) < (len(value) if spec.repeat else 1):
+            raise ValueError(f"{kind}: no HDU for {spec.field}")
+        items = value if spec.repeat else [value]
+        out = []
+        for k, item in enumerate(items):
+            if spec.kind == "image":
+                item = np.asarray(item)
+                # The writer looks up an item of a repeated HDU as "field[k]".
+                key = f"{spec.field}[{k}]" if spec.repeat else spec.field
+                info.dtypes[key] = item.dtype
+                if spec.transpose and item.ndim == 2:
+                    item = item.T
+            out.append(item)
+        setattr(container, spec.field, out if spec.repeat else out[0])
+        if index - len(exts) > 0:       # extension headers (the primary
+            headers = [ext.header.copy() for ext in exts]   # one is ``header``)
+            info.headers[spec.field] = headers if spec.repeat else headers[0]
+    return container
+
+
 def _one_or_all(names: List[str]):
     return names[0] if len(names) == 1 else names
 
 
 __all__ = [
-    "read", "write", "read_files", "write_files", "filenames", "exists",
+    "read", "write", "read_files", "write_files", "from_hdus", "filenames", "exists",
     "layout", "LAYOUTS", "Layout", "HDU", "IOInfo", "read_layout", "write_layout",
     "ChipFrame", "Frame", "ChipSet", "StarSpectrum", "CHIPS", "calibration",
     "BPM", "DarkCal", "DarkRate", "Detector", "FlatCal", "Littrow", "Persist",

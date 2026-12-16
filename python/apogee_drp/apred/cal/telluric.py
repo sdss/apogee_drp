@@ -18,6 +18,7 @@ from astropy.io import fits
 from scipy.interpolate import CubicSpline, interp1d
 from scipy.ndimage import gaussian_filter1d
 
+from ... import datamodel as dm
 from ...utils import apload
 from ...datamodel.products import file_is_complete
 from .utils import product_build_lock
@@ -510,10 +511,10 @@ def convolve_gauss_hermite_models(
 
 def _load_wave_grid(filename):
     """Wavelength image of an apWave file as [fiber, pixel]."""
-    with fits.open(filename) as hdus:
-        if len(hdus) <= 2 or hdus[2].data is None:
-            raise ValueError(f"Wave file has no wavelength extension: {filename}")
-        wavelength = np.asarray(hdus[2].data, float)
+    wavelength = dm.read_files("Wave", filename, fields=["wavelength"]).wavelength
+    if wavelength is None:
+        raise ValueError(f"Wave file has no wavelength extension: {filename}")
+    wavelength = np.asarray(wavelength, float)
     if wavelength.ndim == 1:
         return wavelength[None, :]
     if wavelength.ndim != 2:
@@ -591,8 +592,9 @@ def _write_telluric(filename, wavelength, convolved, metadata, *, apred,
         image.header["CRVAL4"] = metadata["scale0"]
         image.header["CDELT4"] = metadata["dscale"]
         hdus.append(image)
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList(hdus).writeto(filename, overwrite=True)
+    values = dict(wavelength=wave_image,
+                  models=[convolved[air] for air in range(metadata["nair"])])
+    dm.write_files(dm.from_hdus("Telluric", hdus, values), "Telluric", filename)
 
 
 def build_telluric(tellid, *, apred="daily", telescope="apo25m",

@@ -1292,12 +1292,14 @@ def saveepsf(filename, epsf, *, header=None, compress=True):
         Compress the completed file using ``fpack``. Default is True for
         backward compatibility.
     """
+    from .. import datamodel as dm
+    from ..datamodel.calibration import EPSF
+
     filename = str(filename)
     output_header = fits.Header() if header is None else header.copy()
     output_header["NTRACE"] = len(epsf)
 
-    hdus = [fits.PrimaryHDU(header=output_header)]
-
+    tables, headers = [], []
     for profile in epsf:
         image = np.asarray(profile["img"])
         fields = [
@@ -1323,12 +1325,17 @@ def saveepsf(filename, epsf, *, header=None, compress=True):
         if "cent" in profile:
             row["cent"] = center
 
-        hdu = fits.table_to_hdu(Table(row))
-        hdu.header["EXTNAME"] = f"EPSF{int(profile['fiber'])}"
-        hdus.append(hdu)
+        table = Table(row)
+        # The header astropy gives the table, with EXTNAME after the
+        # column cards.
+        hdu_header = fits.table_to_hdu(table).header
+        hdu_header["EXTNAME"] = f"EPSF{int(profile['fiber'])}"
+        tables.append(table)
+        headers.append(hdu_header)
 
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList(hdus).writeto(filename, overwrite=True)
+    container = EPSF(fibers=tables, header=output_header)
+    container.io.headers["fibers"] = headers
+    dm.write_files(container, "EPSF", filename)
 
     if compress:
         compressed = filename + ".fz"

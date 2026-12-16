@@ -43,7 +43,8 @@ def test_new_container_gets_layout_names_and_types(tmp_path):
     out = dm.write_files(flux, "Flux", tmp_path / "f.fits")[0]
     with fits.open(out) as hdul:
         assert [h.header.get("EXTNAME") for h in hdul[1:]] == [
-            "RELATIVE FLUX", "THROUGHPUT", "REFERENCE SPECTRUM", "MEDIUM REFERENCE SPECTRUM"]
+            "RELATIVE FLUX", "THROUGHPUT", "REFERENCE SPECTRUM", "MEDIAN REFERENCE SPECTRUM"]
+        assert hdul[1].header["BUNIT"] == "Relative Flux"
         assert hdul[1].data.dtype == np.dtype(">f4")
 
 
@@ -270,3 +271,57 @@ def test_partial_read_repeat_items(tmp_path):
     assert len(part.io.headers["models"]) == 4
     with pytest.raises(ValueError, match="not a repeated"):
         dm.read_files("Telluric", f, fields=["wavelength[0]"])
+
+
+def test_flux_idl_median_spectrum_name_is_still_read(tmp_path):
+    path = tmp_path / "idl.fits"
+    fits.HDUList([fits.PrimaryHDU(),
+                  fits.ImageHDU(np.ones((3, 5), np.float32), name="RELATIVE FLUX"),
+                  fits.ImageHDU(np.ones(3, np.float32), name="THROUGHPUT"),
+                  fits.ImageHDU(np.ones(5, np.float32), name="REFERENCE SPECTRUM"),
+                  fits.ImageHDU(np.full(5, 2, np.float32),
+                                name="MEDIUM REFERENCE SPECTRUM")]).writeto(path)
+    assert np.all(dm.read_files("Flux", path).medrefspec == 2)
+
+
+def test_from_hdus_writes_the_hdus_a_writer_built(tmp_path):
+    # apWave as wave.save_apWave builds it: EXTNAME set after the data
+    # (no comment), an empty image where there is no data, a table.
+    rng = np.random.default_rng(0)
+    wcoef, wave, pars = rng.random((14, 4)), rng.random((4, 8)), rng.random((7, 4))
+    rms = rng.random((4, 2)).astype(np.float32)
+    groups = Table(dict(frame=np.array(["1", "2"]), group=[0, 1]))
+    hdus = fits.HDUList([fits.PrimaryHDU()])
+    hdus[0].header["NFRAMES"] = (2, "number of frames in fit")
+    for data, name in [(wcoef, "WAVEPARS"), (wave, "WAVELENGTH"), (pars, "WAVE PARS"),
+                       (rms, "MEDIAN RMS"), (None, "MEDIAN SIG"),
+                       (None, "WAVE ORIGINAL ALLPARS")]:
+        hdus.append(fits.ImageHDU(data))
+        hdus[-1].header["EXTNAME"] = name
+    hdus.append(fits.table_to_hdu(groups))
+    hdus[-1].header["EXTNAME"] = "GROUPS TABLE"
+    old, new = tmp_path / "old.fits", tmp_path / "new.fits"
+    hdus.writeto(old)
+    values = dict(wcoef=wcoef, wavelength=wave, wavepars=pars, medrms=rms,
+                  medsig=None, allpars=None, groups=groups)
+    cal = dm.from_hdus("Wave", hdus, values)
+    assert cal.wcoef.shape == (4, 14)        # (nfiber, ncoef) in memory
+    dm.write_files(cal, "Wave", new)
+    assert old.read_bytes() == new.read_bytes()
+
+
+def test_from_hdus_repeated_hdus_and_primary_data(tmp_path):
+    wave = np.arange(6.0).reshape(2, 3)
+    models = [np.full((2, 3), k, np.float32) for k in range(3)]   # f4, not the layout's f8
+    primary = fits.PrimaryHDU(wave)
+    primary.header["EXTNAME"] = "WAVELENGTH"
+    hdus = [primary]
+    for k, model in enumerate(models):
+        hdus.append(fits.ImageHDU(model, name="TELLURIC"))
+        hdus[-1].header["AIRMASS"] = 1.0 + k
+    old, new = tmp_path / "old.fits", tmp_path / "new.fits"
+    fits.HDUList(hdus).writeto(old)
+    grid = dm.from_hdus("Telluric", hdus, dict(wavelength=wave, models=models))
+    dm.write_files(grid, "Telluric", new)
+    assert old.read_bytes() == new.read_bytes()
+    assert [h["AIRMASS"] for h in grid.io.headers["models"]] == [1.0, 2.0, 3.0]

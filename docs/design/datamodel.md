@@ -158,7 +158,7 @@ Each step is merged on its own after a check against real data. All runs write t
 1. **Engine, layouts, containers and round-trip tests: done.** Layouts cover every file type in section 4.2, calibrations included.
 2. **Visit code: done (section 8).** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
 3. **ap2d and ap3d: done (section 9).** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
-4. **Calibration code**, one product at a time, reads and writes through `dm`. Detector calibrations (BPM, Dark, DarkRate, Detector, Flat, Littrow, Persist) and the apTelluric grid read: done (section 10). Still to do: PSF/EPSF/Trace/Sparse/PSFModel, LSF, Flux, Wave/DailyWave/WaveFPI/Lines, and the Telluric writer.
+4. **Calibration code**, one product at a time, reads and writes through `dm`. Detector calibrations (BPM, Dark, DarkRate, Detector, Flat, Littrow, Persist) and the apTelluric grid read: done (section 10). PSF/EPSF/ETrace/Fiber/Sparse/PSFModel, Flux, Wave/DailyWave, WaveFPI and the Telluric writer: done (section 11). Still to do: LSF, which waits for `joint-fpi-lsf` (DailyLSF) to be merged, since that branch rewrites `cal/lsf.py` and `utils/native_lsf.py`.
 5. **`ApLoad.read()`.**
 
 This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py` (step 2 does it). The other Phase 3 items, splitting the sinc math out of `combine.py` and merging the two dither modules, are independent.
@@ -222,3 +222,31 @@ The DARKLOG and FLATLOG summary tables are not file types in the layouts and are
 - The `visit-ap1dvisit-28742` case (plate 28742, 256 products) was run the same way, to check the telluric read. The products are identical. The only differences are the run-directory paths in the visit-row tables (apVisit HDU 11 and apVisitSum), as in step 3.
 - The first run of the new code had a bug: the end of the telluric loop was indented into the `else:` of the single-model branch, so no models were loaded. The new loader tests now cover this case.
 - Unit tests: 1070 passed and 29 skipped, including new tests for partial reads and for the telluric grid loader (one model, interpolation between two models, and an airmass past the last model).
+
+## 11. Step 4 results, part 2 (2026-12-16)
+
+**What changed.**
+- `build_fiber`, `build_sparse`, `build_psf` and `build_modelpsf` (`apred/cal/psfcal.py`) write apFiber, apETrace, apPSF, apSparse and apPSFModel through `dm.write_files`, and `apred/psf.saveepsf` writes apEPSF. The Fiber calibration read in `_reference_positions` goes through `dm`.
+- `build_flux` writes apFlux through `dm`, and `build_response` reads only the reference spectrum (`fields=["refspec"]`). apResponse has no layout and is still written directly.
+- `wave.save_apWave` (apWave, which also writes the daily wave solution), `fpi.save_fpiwave` (apWaveFPI) and `cal/telluric._write_telluric` (apTelluric) write through `dm`. `cal/telluric._load_wave_grid` reads the apWave wavelengths through `dm`.
+- New `dm.from_hdus(kind, hdus, values)`: a container from the HDUs a writer built, with the data from `values` and the headers from the HDUs. `save_apWave` and `save_fpiwave` set EXTNAME after the data, without a comment, and write empty images for missing data. `skycal` reuses the apWave HDUs. With `from_hdus` these writers keep their HDU-building code and only the file write moves to the layout.
+- Layout changes, so new files are written as the Python writers write them, with the old names kept as aliases:
+  - the apPSF image is `PSF` (alias `PSF IMAGE`);
+  - the apFlux median spectrum is `MEDIAN REFERENCE SPECTRUM` (alias `MEDIUM REFERENCE SPECTRUM`);
+  - the apFlux RELATIVE FLUX and THROUGHPUT HDUs get their BUNIT cards;
+  - the apPSFModel LABELS and X are float32;
+  - the apEPSF and apPSF trace tables keep lowercase column names.
+- Single-HDU files: astropy's `fits.writeto` drops EXTEND even when the header has it (apETrace, apFiber), but a bare `PrimaryHDU` adds it (apSparse). Each writer gives `dm` a header that matches what it wrote before.
+
+**Not done.**
+- **LSF.** The default (native, joint) LSF writer is in `utils/native_lsf.py`, which the `joint-fpi-lsf` branch rewrites. That branch also adds DailyLSF. Converting the LSF writers now would conflict with it, so they go through `dm` after that branch is rebased onto the merged refactor. The LSF reads in `cal/telluric.py` wait with them.
+- **Lines.** The `_lines.fits` table from `save_apWave` is still written with `Table.write`.
+
+**Check.**
+- Two Slurm jobs ran the step 4 part 1 code (b00d2ced) and then the new code in each job:
+  - `cal-fiber-53920003`, `cal-sparse-53550048`, `cal-psf-58190003` and `cal-modelpsf-53550048-53570003`;
+  - `cal-flux-58190013`, `cal-wave-58190004`, `cal-dailywave-61381`, `cal-fpi-58190009` and `cal-telluric-61381-53780015`.
+- Every FITS file of each run was compared HDU by HDU, including card comments and order. apSparse, apPSFModel, apWave, the daily apWave files (245 files, 0 differences) and apWaveFPI are identical. apPSF, apEPSF, apETrace, apFiber and apFlux differ only in the cards copied from the ap2D header: the AP3D timing cards and the run-directory paths (DARKFILE, BPMFILE, HISTORY).
+- The first run found one real difference: apTelluric models were written as float64 instead of float32. For a repeated HDU, `from_hdus` recorded the on-disk dtype under the field name, but the writer looks it up per item (`models[k]`). This is fixed, and the `from_hdus` test now uses float32 models. The rerun of the telluric case (old and new code in one job) gives 47 files with 0 differences.
+- Unit tests on Utah: 1076 passed, 29 skipped. Four response and flux tests had built a four-HDU apFlux fixture, which the layout correctly rejects; the fixtures now write a complete apFlux. New tests cover `from_hdus` (apWave with empty images and a table; apTelluric with data in the primary and repeated HDUs) and reading the IDL flux name.
+

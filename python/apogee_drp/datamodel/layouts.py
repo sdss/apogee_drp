@@ -181,14 +181,14 @@ _add(Layout("Persist", Persist, (
 
 _add(Layout("PSF", PSFCal, (
     EMPTY,
-    HDU("traces", "TRACE", kind="table"),
-    HDU("image", "PSF IMAGE", dtype="f4"),
+    HDU("traces", "TRACE", kind="table", case="lower"),
+    HDU("image", "PSF", aliases=("PSF IMAGE",), dtype="f4"),
     HDU("traceset", "TRACESET", dtype="f8"),
     HDU("widthset", "WIDTHSET", dtype="f8"),
 ), description="traces and PSF of a dome flat"))
 _add(Layout("EPSF", EPSF, (
     EMPTY,
-    HDU("fibers", kind="table", repeat=True),
+    HDU("fibers", kind="table", repeat=True, case="lower"),
 ), description="empirical PSF, one table per fiber"))
 _add(Layout("ETrace", Trace, (HDU("trace", "TRACE", dtype="f4"),),
             description="trace positions of a dome flat"))
@@ -196,8 +196,8 @@ _add(Layout("Fiber", Trace, (HDU("trace", "TRACE", dtype="f4"),),
             description="trace positions with a row for every fiber"))
 _add(Layout("PSFModel", PSFModel, (
     HDU("profiles", "DATA", dtype="f8"),
-    HDU("labels", "LABELS", dtype="f8"),
-    HDU("offsets", "X", dtype="f8"),
+    HDU("labels", "LABELS", dtype="f4"),
+    HDU("offsets", "X", dtype="f4"),
 ), description="model PSF profiles"))
 _add(Layout("Sparse", Sparse, (HDU("images", "SPARSE", dtype="f4"),),
             chips=None, description="sparse-pack images, chips a, b, c"))
@@ -206,10 +206,11 @@ _add(Layout("Sparse", Sparse, (HDU("images", "SPARSE", dtype="f4"),),
 
 _add(Layout("Flux", FluxCal, (
     EMPTY,
-    HDU("relflux", "RELATIVE FLUX", dtype="f4"),
-    HDU("throughput", "THROUGHPUT", dtype="f4"),
+    HDU("relflux", "RELATIVE FLUX", dtype="f4", cards=(("BUNIT", "Relative Flux"),)),
+    HDU("throughput", "THROUGHPUT", dtype="f4", cards=(("BUNIT", "Throughput"),)),
     HDU("refspec", "REFERENCE SPECTRUM", dtype="f4"),
-    HDU("medrefspec", "MEDIUM REFERENCE SPECTRUM", dtype="f4"),
+    HDU("medrefspec", "MEDIAN REFERENCE SPECTRUM",
+        aliases=("MEDIUM REFERENCE SPECTRUM",), dtype="f4"),
 ), description="relative flux calibration"))
 _add(Layout("LSF", LSFCal, (
     EMPTY,

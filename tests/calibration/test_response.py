@@ -59,7 +59,8 @@ def patch_response(monkeypatch, tmp_path, *, reference=None):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         fits.HDUList([
             fits.PrimaryHDU(), fits.ImageHDU(), fits.ImageHDU(),
-            fits.ImageHDU(reference),
+            fits.ImageHDU(reference, name="REFERENCE SPECTRUM"),
+            fits.ImageHDU(reference, name="MEDIAN REFERENCE SPECTRUM"),
         ]).writeto(filename)
     for filename in load.product_files("wave", 99):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)

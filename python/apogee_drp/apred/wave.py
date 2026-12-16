@@ -1067,6 +1067,15 @@ def plot_apWave(nums,apred='current',inst='apogee-n',out=None,hard=False) :
       for i in range(4) : plt.close()
 
 
+def _write_wave(filename, hdu, arrays):
+    """Write one apWave chip file through the datamodel: the HDUList
+    :func:`save_apWave` built, with the data of each WaveCal field in
+    ``arrays``.
+    """
+    from .. import datamodel as dm
+    dm.write_files(dm.from_hdus("Wave", hdu, arrays), "Wave", filename)
+
+
 def save_apWave(pars,out=None,apred='daily',group=0,rows=np.arange(300),npoly=4,frameinfo=[],
                 rms=None,sig=None,allpars=None,linestr=None):
     """ Write the apWave files in standard format given the wavecal parameters
@@ -1135,7 +1144,11 @@ def save_apWave(pars,out=None,apred='daily',group=0,rows=np.arange(300),npoly=4,
         else:
             hdu.append(fits.ImageHDU(None))
         hdu[7].header['EXTNAME'] = 'GROUPS TABLE'
-        if out is not None: hdu.writeto(out.replace('Wave','Wave-'+chip),overwrite=True)
+        if out is not None:
+            groups = Table(ftable) if len(frameinfo)>0 else None
+            _write_wave(out.replace('Wave','Wave-'+chip), hdu,
+                        dict(wcoef=chippars, wavelength=chipwaves, wavepars=pars,
+                             medrms=rms, medsig=sig, allpars=allpars, groups=groups))
         allhdu.append(hdu)
     # Save table of line measurements
     if linestr is not None:
