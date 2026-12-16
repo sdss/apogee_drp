@@ -261,7 +261,7 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
 def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
                     npoly=4, clobber=False, nowait=False, unlock=False,
                     plot=False, verbose=False, dependencies=False,
-                    single_builder_options=None):
+                    single_builder_options=None, nproc=1):
     """Build a multi-night wavelength solution (apWave) from many arcs.
 
     Python version of IDL ``mkmultiwave.pro``.  Fitting arcs from many
@@ -306,6 +306,9 @@ def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
     dependencies : bool, optional, keyword-only
         Measure the lines of the arcs first (step 1).  Default False:
         use the apLines files that exist.
+    nproc : int, optional, keyword-only
+        Processes for the row fits of :func:`~apogee_drp.apred.wave.wavecal`.
+        Default 1 (serial).
     single_builder_options : dict, optional, keyword-only
         Extra keyword arguments for :func:`build_wave` in step 1, such
         as ``psfid``, ``darkid`` and ``flatid``.
@@ -360,7 +363,8 @@ def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
         wave.wavecal(frames, rows=np.arange(300), name=output_name,
                      npoly=int(npoly), inst=load.instrument, plot=plot,
                      hard=plot, nofit=False, verbose=verbose, clobber=clobber,
-                     init=False, vers=load.apred, dependencies=False)
+                     init=False, vers=load.apred, dependencies=False,
+                     nproc=int(nproc))
         if not load.product_exists("multiwave", output_name):
             raise RuntimeError("Multiwave solver did not create all chip products")
         Path(_marker_file(load, output_name, suffix=".multidat")).touch()
@@ -373,7 +377,7 @@ def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,
                     flatid=None, psfid=None, modelpsf=None, fiberid=None,
                     npoly=4, clobber=False, nowait=False, nofit=False,
                     unlock=False, librarypsf=False, verbose=False,
-                    dependencies=False):
+                    dependencies=False, nproc=1):
     """Build the daily wavelength solution (apWave-<chip>-<mjd>) for a night.
 
     ``makecal("dailywave", mjd)`` and ``makecal --dailywave <mjd>`` call
@@ -417,6 +421,9 @@ def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,
     dependencies : bool, optional, keyword-only
         Measure the lines of arcs that have no apLines file yet.  Default
         False.
+    nproc : int, optional, keyword-only
+        Processes for the row fits of :func:`~apogee_drp.apred.wave.wavecal`.
+        Default 1 (serial).
 
     Returns
     -------
@@ -455,7 +462,7 @@ def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,
         wave.dailywave(mjd, observatory=telescope[:3].lower(),
                        apred=apred, npoly=int(npoly), init=False,
                        clobber=clobber, verbose=verbose,
-                       dependencies=dependencies)
+                       dependencies=dependencies, nproc=int(nproc))
         if not load.product_exists("dailywave", mjd):
             raise RuntimeError("Daily wavelength solver did not create all chip products")
         Path(_marker_file(load, mjd)).touch()

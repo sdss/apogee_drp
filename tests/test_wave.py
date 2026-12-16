@@ -450,3 +450,122 @@ class TestArcPairs:
         np.testing.assert_array_equal(output_frames["group"], [0, 0, 1, 1])
         np.testing.assert_array_equal(output_lines["group"], [0, 0, 1, 1])
 
+
+
+# ---------------------------------------------------------------------------
+# func_multi_poly: vectorised model and analytic Jacobian
+# ---------------------------------------------------------------------------
+
+def func_multi_poly_loop(x, *pars, npoly=None):
+    """Reference copy of the original chip/group loop implementation."""
+    out = np.zeros(x.shape[1])
+    ngroup = int(round(x[2, :].max())) + 1
+    nchip = 3
+    if npoly is None:
+        npoly = len(pars) - ngroup * nchip
+    coef = pars[0:npoly]
+    for ichip in range(nchip):
+        for igroup in range(ngroup):
+            offset = pars[npoly + igroup * nchip + ichip]
+            j = np.where((x[1, :] == ichip + 1) &
+                         (np.round(x[2, :]).astype(int) == igroup))[0]
+            xglobal = x[0, j] - 1023.5 + (ichip - 1) * 2048 + offset
+            out[j] = np.polyval(coef, xglobal)
+    return out
+
+
+def make_multi_poly_problem(ngroup=5, nlines=400, npoly=4, seed=7):
+    """Synthetic (pixel, chip, group) lines and wavecal-like parameters."""
+    rng = np.random.default_rng(seed)
+    x = np.zeros((3, nlines))
+    x[0] = rng.uniform(0, 2047, nlines)
+    x[1] = rng.integers(1, 4, nlines)
+    x[2] = rng.integers(0, ngroup, nlines)
+    x[2, :ngroup] = np.arange(ngroup)     # every group present
+    coef = np.array([1.19e-10, -1.03e-05, -2.824e-01, 1.6157e+04])[-npoly:]
+    offsets = np.tile([-144.0, 0.0, 154.5], ngroup) + rng.normal(0, 0.3, 3 * ngroup)
+    pars = np.concatenate([coef, offsets])
+    return x, pars
+
+
+@pytest.mark.parametrize("ngroup", [1, 2, 26])
+def test_func_multi_poly_matches_loop(ngroup):
+    x, pars = make_multi_poly_problem(ngroup=ngroup)
+    new = wave.func_multi_poly(x, *pars)
+    old = func_multi_poly_loop(x, *pars)
+    np.testing.assert_array_equal(new, old)
+
+
+def test_func_multi_poly_explicit_npoly_and_unused_points():
+    # 2048-pixel evaluation as in wavecal/fpi, with all-group parameters
+    x, pars = make_multi_poly_problem(ngroup=3)
+    xx = np.zeros((3, 2048))
+    xx[0] = np.arange(2048)
+    xx[1] = 3
+    np.testing.assert_array_equal(
+        wave.func_multi_poly(xx, *pars, npoly=4),
+        func_multi_poly_loop(xx, *pars, npoly=4))
+    # points with a chip value outside 1-3 are left at zero
+    x[1, :5] = 0
+    np.testing.assert_array_equal(wave.func_multi_poly(x, *pars),
+                                  func_multi_poly_loop(x, *pars))
+    assert np.all(wave.func_multi_poly(x, *pars)[:5] == 0)
+
+
+@pytest.mark.parametrize("ngroup", [1, 3, 26])
+def test_func_multi_poly_jacobian_matches_finite_differences(ngroup):
+    x, pars = make_multi_poly_problem(ngroup=ngroup)
+    analytic = wave.func_multi_poly_jac(x, *pars)
+    numeric = numerical_jacobian(lambda p: func_multi_poly_loop(x, *p), pars)
+    assert analytic.shape == (x.shape[1], len(pars))
+    # The cubic coefficient has derivative ~xglobal**3 ~ 1e10; scale per column
+    scale = np.maximum(np.abs(numeric).max(axis=0), 1e-12)
+    # (finite differences of ~1.6e4 A values carry ~3e-6 relative rounding noise)
+    np.testing.assert_allclose(analytic / scale, numeric / scale, rtol=0, atol=2e-5)
+    # Offsets of other chips/groups do not affect a line
+    npoly = 4
+    for k in range(npoly, len(pars)):
+        igroup, ichip = divmod(k - npoly, 3)
+        other = ~((x[1] == ichip + 1) & (x[2] == igroup))
+        assert np.all(analytic[other, k] == 0)
+
+
+def test_multi_poly_model_curve_fit_recovers_parameters():
+    from scipy.optimize import curve_fit
+    x, truth = make_multi_poly_problem(ngroup=4, nlines=1200)
+    y = func_multi_poly_loop(x, *truth)
+    start = truth.copy()
+    start[4:] += 0.5
+    # Lock the central wavelength, as wavecal does for multiple groups
+    lo = np.full(len(truth), -np.inf)
+    hi = np.full(len(truth), np.inf)
+    lo[3] = truth[3] - 1e-7 * abs(truth[3])
+    hi[3] = truth[3] + 1e-7 * abs(truth[3])
+    model = wave._MultiPolyModel(x, len(truth))
+    popt, _ = curve_fit(model.func, x, y, p0=start, bounds=(lo, hi), jac=model.jac)
+    # offsets and polynomial are nearly degenerate; 1e-5 A ~ 2e-4 km/s
+    np.testing.assert_allclose(func_multi_poly_loop(x, *popt), y, rtol=0, atol=1e-5)
+
+
+def test_iterate_row_fit_single_group_matches_numeric_jacobian_fit():
+    # Same line list fit with the analytic (new) and finite-difference
+    # Jacobian must agree to fit precision.
+    from scipy.optimize import curve_fit
+    rng = np.random.default_rng(3)
+    x, truth = make_multi_poly_problem(ngroup=1, nlines=600)
+    truth[5] = 0.0
+    y = func_multi_poly_loop(x, *truth) + rng.normal(0, 0.005, x.shape[1])
+    start = truth.copy()
+    start[[4, 6]] += 1.0
+    start[3] += 0.5
+    pars, popt, res, gd = wave._iterate_row_fit(x, y, start, 4, 3)
+    assert np.all(popt == pars)
+    assert res[gd].std() < 0.01
+    lo = np.full(7, -np.inf)
+    hi = np.full(7, np.inf)
+    lo[5], hi[5] = -1e-7, 1e-7
+    pnum, _ = curve_fit(func_multi_poly_loop, x[:, gd], y[gd], p0=pars, bounds=(lo, hi))
+    wnew = func_multi_poly_loop(x, *pars)
+    wnum = func_multi_poly_loop(x, *pnum)
+    # wavelength agreement far below 0.01 km/s (~5e-4 A at 16000 A)
+    assert np.max(np.abs(wnew - wnum)) < 5e-5
