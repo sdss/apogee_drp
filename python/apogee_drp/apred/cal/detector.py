@@ -18,6 +18,8 @@ from typing import Callable
 from .aplincorr import aplincorr
 from .getrn import fowler_sample, getrn, rnhtml
 from .noise import noise
+from ... import datamodel as dm
+from ...datamodel.calibration import Detector
 from ...utils import apload, apzip, lock, utils
 from .utils import file_build_lock, product_build_lock
 
@@ -417,11 +419,11 @@ def build_detector(detid: int, *, linid: int | None = None,
             read_noise_value = ( np.float32(read_noise_dn[chip_name]) * gain_value)
             read_noise = np.full(4, read_noise_value,dtype=np.float32)
             
-            fits.HDUList([
-                fits.PrimaryHDU(), fits.ImageHDU(read_noise, name="READNOISE"),
-                fits.ImageHDU(gain, name="GAIN"),
-                fits.ImageHDU(linearity, name="LINEARITY CORRECTION"),
-            ]).writeto(output, overwrite=True)
+            header = fits.Header()
+            header["EXTEND"] = True
+            dm.write_files(Detector(readnoise=read_noise, gain=gain,
+                                    linearity=linearity, header=header),
+                           "Detector", output)
             if verbose:
                 print('Writing '+output)
                 

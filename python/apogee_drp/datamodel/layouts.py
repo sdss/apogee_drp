@@ -161,7 +161,7 @@ _add(Layout("Detector", Detector, (
     EMPTY,
     HDU("readnoise", "READNOISE", dtype="f4"),
     HDU("gain", "GAIN", dtype="f4"),
-    HDU("linearity", "LINEARITY", dtype="f4"),
+    HDU("linearity", "LINEARITY CORRECTION", aliases=("LINEARITY",), dtype="f4"),
 ), description="read noise, gain and linearity of each output"))
 _add(Layout("Flat", FlatCal, (
     EMPTY,
@@ -169,11 +169,12 @@ _add(Layout("Flat", FlatCal, (
     HDU("specflat", "SPECTRAL FLAT", dtype="f4"),
     HDU("mask", "MASK", dtype="u1"),
 ), description="detector flat"))
-_add(Layout("Littrow", Littrow, (HDU("mask", "LITTROW", dtype="i2"),),
+_add(Layout("Littrow", Littrow, (HDU("mask", "LITTROW MASK", aliases=("LITTROW",),
+                                    dtype="i2"),),
             chips=("b",), description="Littrow-ghost mask (chip b)"))
 _add(Layout("Persist", Persist, (
     HDU("mask", "PERSIST", dtype="i2"),
-    HDU("ratio", "RATIO", dtype="f4"),
+    HDU("ratio", "PERSIST_RATE", aliases=("RATIO",), dtype="f4"),
 ), description="persistence mask"))
 
 # --- Traces and PSFs --------------------------------------------------------

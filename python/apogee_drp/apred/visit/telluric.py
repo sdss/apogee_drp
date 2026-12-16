@@ -28,6 +28,7 @@ from scipy.optimize import least_squares, minimize_scalar
 from ...utils import idl
 from ...utils.bitmask import PixelBitMask
 
+from ... import datamodel as dm
 from ...datamodel.frame import Frame
 
 SPECIES = ("CH4", "CO2", "H2O")
@@ -616,8 +617,6 @@ def load_preconvolved_telluric(
         If not 3 files, or the files do not match the frame or each other.
     """
 
-    from astropy.io import fits
-
     if len(files) != 3:
         raise ValueError("exactly three chip telluric files are required")
     chips = list(frame)
@@ -638,69 +637,78 @@ def load_preconvolved_telluric(
     airmass = 1.0 / np.cos(np.deg2rad(90.0 - altitude))
     result = None
     for chip_index, filename in enumerate(files):
-        with fits.open(filename, memmap=False) as hdul:
-            primary = hdul[0].header
-            wavelength_grid = np.asarray(hdul[0].data, dtype=np.float64)
-            if wavelength_grid.shape[0] == nfibers:
-                wavelength_grid = wavelength_grid.T
-            if wavelength_grid.shape[1] != nfibers:
-                raise ValueError("telluric wavelength grid has wrong fiber count")
-            air0 = float(primary.get("AIR0", 0.0))
-            dair = float(primary.get("DAIR", 1.0))
-            if air0 == 0 or len(hdul) == 2:
-                lower = 0
-            else:
-                lower = max(0, int((airmass - air0) / dair))
-                lower = min(lower, len(hdul) - 2)
-            data1 = np.asarray(hdul[1 + lower].data, dtype=np.float64)
-            if 2 + lower < len(hdul):
-                data2 = np.asarray(hdul[2 + lower].data, dtype=np.float64)
-                weight = np.clip(
-                    (airmass - (air0 + lower * dair)) / dair, 0.0, 1.0
-                )
-                data = data1 + weight * (data2 - data1)
-            else:
-                data = data1
-            # FITS reverses the IDL [wave,fiber,species,scale] axes.
-            if data.ndim == 2:
-                data = data[None, None, ...]
-            elif data.ndim == 3:
-                data = data[None, ...]
-            if data.shape[-2:] != (nfibers, wavelength_grid.shape[0]):
-                raise ValueError("telluric data axes do not match wavelength grid")
-            data = np.transpose(data, (3, 2, 1, 0))
-            nspecies, nmodel = data.shape[2:]
-            if nspecies != 3:
-                raise ValueError("telluric products must contain three species")
-            if result is None:
-                result = np.ones(
-                    (nfibers, 3 * npix, 3, nmodel), dtype=np.float64
-                )
-            elif result.shape[-1] != nmodel:
-                raise ValueError("telluric files have inconsistent model counts")
-            target_wavelength = np.asarray(
-                chips[chip_index].wavelength, dtype=np.float64
+        # Each file has one model HDU per airmass (~840 MB per chip), so
+        # read the header first and then only the two models that bracket
+        # the exposure's airmass.
+        grid = dm.read_files("Telluric", filename, fields=())
+        primary = grid.header
+        nmodels = len(grid.io.headers["models"])
+        air0 = float(primary.get("AIR0", 0.0))
+        dair = float(primary.get("DAIR", 1.0))
+        if air0 == 0 or nmodels == 1:
+            lower = 0
+        else:
+            lower = max(0, int((airmass - air0) / dair))
+            lower = min(lower, nmodels - 1)
+        upper = lower + 1 if lower + 1 < nmodels else None
+        wanted = ["wavelength", f"models[{lower}]"]
+        if upper is not None:
+            wanted.append(f"models[{upper}]")
+        grid = dm.read_files("Telluric", filename, fields=wanted)
+        wavelength_grid = np.asarray(grid.wavelength, dtype=np.float64)
+        if wavelength_grid.shape[0] == nfibers:
+            wavelength_grid = wavelength_grid.T
+        if wavelength_grid.shape[1] != nfibers:
+            raise ValueError("telluric wavelength grid has wrong fiber count")
+        data1 = np.asarray(grid.models[lower], dtype=np.float64)
+        if upper is not None:
+            data2 = np.asarray(grid.models[upper], dtype=np.float64)
+            weight = np.clip(
+                (airmass - (air0 + lower * dair)) / dair, 0.0, 1.0
             )
-            for fiber in selected_fibers:
-                order = np.argsort(wavelength_grid[:, fiber])
-                source_wave = wavelength_grid[order, fiber]
-                unique = np.concatenate(([True], np.diff(source_wave) > 0))
-                source_wave = source_wave[unique]
-                target = target_wavelength[fiber]
-                target_order = np.argsort(target)
-                section = slice(chip_index * npix, (chip_index + 1) * npix)
-                for species in range(3):
-                    for model_index in range(nmodel):
-                        source = data[order, fiber, species, model_index][unique]
-                        sampled = CubicSpline(
-                            source_wave, source, extrapolate=False
-                        )(target[target_order])
-                        sampled = np.clip(
-                            np.nan_to_num(sampled, nan=1.0), 0.0, np.inf
-                        )
-                        restored = np.empty(npix)
-                        restored[target_order] = sampled
-                        result[fiber, section, species, model_index] = restored
+            data = data1 + weight * (data2 - data1)
+        else:
+            data = data1
+        # FITS reverses the IDL [wave,fiber,species,scale] axes.
+        if data.ndim == 2:
+            data = data[None, None, ...]
+        elif data.ndim == 3:
+            data = data[None, ...]
+        if data.shape[-2:] != (nfibers, wavelength_grid.shape[0]):
+            raise ValueError("telluric data axes do not match wavelength grid")
+        data = np.transpose(data, (3, 2, 1, 0))
+        nspecies, nmodel = data.shape[2:]
+        if nspecies != 3:
+            raise ValueError("telluric products must contain three species")
+        if result is None:
+            result = np.ones(
+                (nfibers, 3 * npix, 3, nmodel), dtype=np.float64
+            )
+        elif result.shape[-1] != nmodel:
+            raise ValueError("telluric files have inconsistent model counts")
+        target_wavelength = np.asarray(
+            chips[chip_index].wavelength, dtype=np.float64
+        )
+        for fiber in selected_fibers:
+            order = np.argsort(wavelength_grid[:, fiber])
+            source_wave = wavelength_grid[order, fiber]
+            unique = np.concatenate(([True], np.diff(source_wave) > 0))
+            source_wave = source_wave[unique]
+            target = target_wavelength[fiber]
+            target_order = np.argsort(target)
+            section = slice(chip_index * npix, (chip_index + 1) * npix)
+            for species in range(3):
+                for model_index in range(nmodel):
+                    source = data[order, fiber, species, model_index][unique]
+                    sampled = CubicSpline(
+                        source_wave, source, extrapolate=False
+                    )(target[target_order])
+                    sampled = np.clip(
+                        np.nan_to_num(sampled, nan=1.0), 0.0, np.inf
+                    )
+                    restored = np.empty(npix)
+                    restored[target_order] = sampled
+                    result[fiber, section, species, model_index] = restored
     assert result is not None
     return result
 

@@ -238,3 +238,35 @@ def test_empty_hdu_placeholder_idl_plate(tmp_path):
     assert chip.extra["pair"] is None and chip.extra["fluxcorr"].shape == (2,)
     out = dm.write_files(chip, "Plate", tmp_path / "out.fits")[0]
     assert compare_files(f, out) == []
+
+
+def test_partial_read_fields(tmp_path):
+    dark = dm.layouts.LAYOUTS["Dark"].container()
+    dark.dark = np.ones((3, 4, 4), np.float32)
+    dark.chisq = np.zeros((3, 4, 4), np.float32)
+    dark.mask = np.full((4, 4), 2, np.uint8)
+    f = dm.write_files(dark, "Dark", tmp_path / "d.fits")[0]
+    part = dm.read_files("Dark", f, fields=["mask"])
+    assert part.dark is None and part.chisq is None
+    np.testing.assert_array_equal(part.mask, dark.mask)
+    assert part.io.partial
+    with pytest.raises(ValueError, match="in part"):
+        dm.write_files(part, "Dark", tmp_path / "x.fits")
+    head = dm.read_files("Dark", f, fields=())
+    assert head.mask is None and "SIMPLE" in head.header
+    with pytest.raises(ValueError, match="no field"):
+        dm.read_files("Dark", f, fields=["nope"])
+    assert not dm.read_files("Dark", f).io.partial
+
+
+def test_partial_read_repeat_items(tmp_path):
+    grid = dm.layouts.LAYOUTS["Telluric"].container()
+    grid.wavelength = np.ones((2, 5))
+    grid.models = [np.full((3, 2, 5), k, float) for k in range(4)]
+    f = dm.write_files(grid, "Telluric", tmp_path / "t.fits")[0]
+    part = dm.read_files("Telluric", f, fields=["wavelength", "models[1]", "models[2]"])
+    assert part.models[0] is None and part.models[3] is None
+    assert part.models[1][0, 0, 0] == 1 and part.models[2][0, 0, 0] == 2
+    assert len(part.io.headers["models"]) == 4
+    with pytest.raises(ValueError, match="not a repeated"):
+        dm.read_files("Telluric", f, fields=["wavelength[0]"])

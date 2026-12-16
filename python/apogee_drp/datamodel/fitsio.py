@@ -168,6 +168,9 @@ class IOInfo:
         the layout has an empty primary; +1 for the reverse; 0 otherwise.
     filename : str
         The file read.
+    partial : bool
+        Only some fields were read (``read_layout(fields=...)``); such a
+        container can't be written back.
     """
 
     headers: Dict[str, Any] = field(default_factory=dict)
@@ -177,6 +180,7 @@ class IOInfo:
     placeholders: Dict[str, Any] = field(default_factory=dict)
     primary_offset: int = 0
     filename: str = ""
+    partial: bool = False
 
 
 class FileData:
@@ -304,7 +308,30 @@ def _match(hdul, spec: HDU, index: int, used: set, claimed: set, last: int):
     return None
 
 
-def read_layout(filename: str | Path, layout: Layout, container=None):
+def _parse_fields(fields, layout: Layout):
+    """``fields`` of :func:`read_layout` as {field: None (all) or set of
+    indices}."""
+    known = {spec.field: spec for spec in layout.hdus if spec.field}
+    wanted: Dict[str, Any] = {}
+    for item in ([fields] if isinstance(fields, str) else fields):
+        item = str(item).strip()
+        index = None
+        if item.endswith("]") and "[" in item:
+            item, _, rest = item.partition("[")
+            index = int(rest[:-1])
+        if item not in known:
+            raise ValueError(f"{layout.kind} has no field {item!r}")
+        if index is None:
+            wanted[item] = None
+        elif not known[item].repeat:
+            raise ValueError(f"{layout.kind}: {item} is not a repeated HDU")
+        elif item not in wanted or wanted[item] is not None:
+            wanted.setdefault(item, set()).add(index)
+    return wanted
+
+
+def read_layout(filename: str | Path, layout: Layout, container=None, *,
+                fields=None):
     """Read one file into a container.
 
     Parameters
@@ -316,26 +343,38 @@ def read_layout(filename: str | Path, layout: Layout, container=None):
     container : object, optional
         Container to fill; default a new ``layout.container`` built with
         ``layout.container.empty()``.
+    fields : str or sequence of str, optional, keyword-only
+        Read only these fields' data (the primary header is always read);
+        the other fields are None.  ``"name[k]"`` reads item ``k`` of a
+        repeated HDU (the list has None for the items not read).  An
+        empty sequence reads the primary header only.  Default: all.
+        HDUs are still matched as for a full read, so a required HDU
+        missing from the file is still an error.
 
     Returns
     -------
     container
         With every field of the layout set (None for a missing optional
-        HDU), ``header`` (primary header), ``filename`` and ``io``.
+        HDU), ``header`` (primary header), ``filename`` and ``io``.  After
+        a partial read ``io.partial`` is True and the container can't be
+        written.
 
     Raises
     ------
     FileNotFoundError
         If the file doesn't exist.
     ValueError
-        If a required HDU isn't in the file.
+        If a required HDU isn't in the file, or ``fields`` names an
+        unknown field.
     """
     filename = str(filename)
     if not Path(filename).exists():
         raise FileNotFoundError(filename)
+    wanted = None if fields is None else _parse_fields(fields, layout)
     obj = container if container is not None else empty_container(layout.container)
     info = obj.io
     info.filename = filename
+    info.partial = wanted is not None
     with fits.open(filename, memmap=False, uint=True) as hdul:
         hdul = list(hdul)
         primary = layout.hdus[0]
@@ -359,6 +398,7 @@ def read_layout(filename: str | Path, layout: Layout, container=None):
             if spec.field is None:
                 continue
             position = index + offset
+            take = True if wanted is None else (spec.field in wanted)
             if spec.repeat:
                 items, headers = [], []
                 for j in range(max(position, 0), len(hdul)):
@@ -366,7 +406,10 @@ def read_layout(filename: str | Path, layout: Layout, container=None):
                         continue
                     used.add(j)
                     name = f"{spec.field}[{len(items)}]"
-                    if spec.kind == "table":
+                    if not take or (wanted is not None and wanted[spec.field] is not None
+                                    and len(items) not in wanted[spec.field]):
+                        items.append(None)
+                    elif spec.kind == "table":
                         items.append(_table_to_memory(hdul[j], info, name))
                     else:
                         items.append(_image_to_memory(hdul[j], spec, info, name))
@@ -374,7 +417,7 @@ def read_layout(filename: str | Path, layout: Layout, container=None):
                 if not items and not spec.optional:
                     raise ValueError(f"{filename}: no {spec.kind} HDUs for {spec.field}")
                 info.headers[spec.field] = headers
-                _set(obj, spec.field, items if items else None)
+                _set(obj, spec.field, items if items and take else None)
                 continue
             j = _match(hdul, spec, position, used, claimed, last)
             if j is None and 0 < position < len(hdul) and position not in used \
@@ -402,12 +445,15 @@ def read_layout(filename: str | Path, layout: Layout, container=None):
                 info.headers[spec.field] = None
             else:
                 info.headers[spec.field] = hdu.header.copy()
-            if spec.kind == "table":
+            if not take:
+                _set(obj, spec.field, None)
+            elif spec.kind == "table":
                 _set(obj, spec.field, _table_to_memory(hdu, info, spec.field))
             else:
                 _set(obj, spec.field, _image_to_memory(hdu, spec, info, spec.field))
-        info.extra_hdus = [_copy_hdu(hdul[j]) for j in range(1, len(hdul))
-                           if j not in used]
+        if wanted is None:
+            info.extra_hdus = [_copy_hdu(hdul[j]) for j in range(1, len(hdul))
+                               if j not in used]
     return obj
 
 
@@ -538,9 +584,13 @@ def write_layout(container, filename: str | Path, layout: Layout, *,
     Raises
     ------
     ValueError
-        If a required field is None.
+        If a required field is None, or the container was read only in
+        part.
     """
     info = container.io
+    if info.partial:
+        raise ValueError(f"{layout.kind}: {info.filename} was read only in part "
+                         "(fields=...) and can't be written")
     header = _get(container, "header")
     header = fits.Header() if header is None else header
     hdus: list = []

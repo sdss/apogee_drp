@@ -55,7 +55,7 @@ PathLike = Union[str, Path]
 _PRODUCT_NAMES = {"DailyWave": "dailywave", "Telluric": "telluric"}
 
 
-def read_files(kind: str, files: PathLike | Sequence[PathLike]):
+def read_files(kind: str, files: PathLike | Sequence[PathLike], *, fields=None):
     """Read files of a type.
 
     Parameters
@@ -64,6 +64,10 @@ def read_files(kind: str, files: PathLike | Sequence[PathLike]):
         File type, e.g. ``"Cframe"`` or ``"apCframe"`` (see ``LAYOUTS``).
     files : str, Path or sequence of them
         One file, or the chip files in order a, b, c.
+    fields : str or sequence of str, optional, keyword-only
+        Read only these fields (``"name[k]"`` for one item of a repeated
+        HDU; empty for the primary header only).  See
+        :func:`~apogee_drp.datamodel.fitsio.read_layout`.  Default: all.
 
     Returns
     -------
@@ -81,8 +85,8 @@ def read_files(kind: str, files: PathLike | Sequence[PathLike]):
     """
     lay = layout(kind)
     if isinstance(files, (str, Path)):
-        return read_layout(files, lay)
-    items = [read_layout(f, lay) for f in files]
+        return read_layout(files, lay, fields=fields)
+    items = [read_layout(f, lay, fields=fields) for f in files]
     if len(items) == 3 and lay.chips == CHIPS:
         if lay.container is ChipFrame:
             return Frame(*items)
@@ -166,12 +170,13 @@ def filenames(kind: str, load=None, *, apred: str | None = None,
 
 
 def read(kind: str, load=None, *, apred: str | None = None,
-         telescope: str | None = None, **kwargs):
+         telescope: str | None = None, fields=None, **kwargs):
     """Read a file type by its identifiers (see :func:`filenames` and
-    :func:`read_files`).
+    :func:`read_files`; ``fields`` reads only some fields).
     """
     return read_files(kind, _one_or_all(filenames(kind, load, apred=apred,
-                                                  telescope=telescope, **kwargs)))
+                                                  telescope=telescope, **kwargs)),
+                      fields=fields)
 
 
 def write(data: Any, kind: str, load=None, *, apred: str | None = None,
