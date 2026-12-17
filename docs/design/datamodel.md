@@ -159,7 +159,7 @@ Each step is merged on its own after a check against real data. All runs write t
 2. **Visit code: done (section 8).** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
 3. **ap2d and ap3d: done (section 9).** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
 4. **Calibration code**, one product at a time, reads and writes through `dm`. Detector calibrations (BPM, Dark, DarkRate, Detector, Flat, Littrow, Persist) and the apTelluric grid read: done (section 10). PSF/EPSF/ETrace/Fiber/Sparse/PSFModel, Flux, Wave/DailyWave, WaveFPI and the Telluric writer: done (section 11). Still to do: LSF, which waits for `joint-fpi-lsf` (DailyLSF) to be merged, since that branch rewrites `cal/lsf.py` and `utils/native_lsf.py`.
-5. **`ApLoad.read()`.**
+5. **`ApLoad.read()`: done (section 12).**
 
 This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py` (step 2 does it). The other Phase 3 items, splitting the sinc math out of `combine.py` and merging the two dither modules, are independent.
 
@@ -249,4 +249,19 @@ The DARKLOG and FLATLOG summary tables are not file types in the layouts and are
 - Every FITS file of each run was compared HDU by HDU, including card comments and order. apSparse, apPSFModel, apWave, the daily apWave files (245 files, 0 differences) and apWaveFPI are identical. apPSF, apEPSF, apETrace, apFiber and apFlux differ only in the cards copied from the ap2D header: the AP3D timing cards and the run-directory paths (DARKFILE, BPMFILE, HISTORY).
 - The first run found one real difference: apTelluric models were written as float64 instead of float32. For a repeated HDU, `from_hdus` recorded the on-disk dtype under the field name, but the writer looks it up per item (`models[k]`). This is fixed, and the `from_hdus` test now uses float32 models. The rerun of the telluric case (old and new code in one job) gives 47 files with 0 differences.
 - Unit tests on Utah: 1076 passed, 29 skipped. Four response and flux tests had built a four-HDU apFlux fixture, which the layout correctly rejects; the fixtures now write a complete apFlux. New tests cover `from_hdus` (apWave with empty images and a table; apTelluric with data in the primary and repeated HDUs) and reading the IDL flux name.
+
+## 12. Step 5 results (2026-12-16)
+
+`ApLoad.read(kind, num=None, chip=None, *, fields=None, download=False, **kwargs)` reads any file type of the layouts into its container:
+- With no `chip`, it reads every chip: a `Frame` for frame types, a `ChipSet` for calibrations.
+- With `chip`, it reads one container. A file type without chips also gives one container.
+- `fields=` reads only some fields, as `dm.read_files` does.
+- `download=True` gets the files through `allfile` (sdss_access). DailyWave and Telluric get their names from `products.py` and don't support download.
+
+It is a thin wrapper over `dm.filenames` and `dm.read_files`. As decided (section 6, item 5), ApLoad's existing methods (`frame`, `spectrum`, `cframe`, `wave`, `ap1D`, ...) are unchanged and keep their return types. Moving their callers to `read()` is left for when each caller is next touched. That also fixes the `spectrum()` ap1D fallbacks noted in section 3.
+
+**Check.**
+- Unit tests on Utah: 1081 passed, 29 skipped. Five new tests cover a Frame of three chips, one chip with `fields`, a chip the type lacks, a calibration ChipSet, and `download` through `allfile`.
+- Read-only check on production files (apo25m, daily). `read("2D", 58190013)` matches `ApLoad.frame` (flux and mask, all chips), `read("1D", ..., chip="b")` matches `ApLoad.spectrum`, and `read("Wave", 58190004, fields=["wavelength"])` matches `ApLoad.wave`. Flux, Wave, DailyWave (61381), PSF and EPSF also read.
+- No writer changed, so there are no products to compare.
 
