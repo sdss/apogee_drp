@@ -105,7 +105,26 @@ def _process(load, frames, *, cmjd, darkid, flatid, clobber, unlock,
 
 
 def _write_persist(filename, mask, rate, header, *, apred, threshold):
-    """Write one chip-level persistence product."""
+    """Write one apPersist chip file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+    mask : array_like
+        Persistence severity mask, written as int16.
+    rate : array_like
+        Persistence ratio, written as float32.
+    header : astropy.io.fits.Header
+        Primary header (copied), to which EXTNAME, PTHRESH and APRED are
+        added.
+    apred : str, keyword-only
+    threshold : float, keyword-only
+        Threshold of the mask (PTHRESH card).
+
+    Returns
+    -------
+    None
+    """
     primary_header = header.copy()
     primary_header["EXTNAME"] = "PERSIST"
     primary_header["PTHRESH"] = float(threshold)

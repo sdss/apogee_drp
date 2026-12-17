@@ -320,8 +320,28 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
 
 def _write_flux(filename, calibration, throughput, reference, original,
                 header, *, apred, exptype):
-    """Write the apFlux file: relative flux image, throughput, and the
-    reference spectra.
+    """Write one apFlux chip file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+    calibration : numpy.ndarray
+        Relative flux response, (npix, nfiber); written transposed.
+    throughput : numpy.ndarray
+        Fiber throughput, (nfiber,).
+    reference, original : array_like
+        Reference spectrum and median reference spectrum, (npix,); written
+        as float32.
+    header : astropy.io.fits.Header
+        Primary header (copied), to which OBSTYPE, APRED and LAMPTYPE are
+        added.
+    apred : str, keyword-only
+    exptype : str, keyword-only
+        Lamp type of the flux exposure.
+
+    Returns
+    -------
+    None
     """
     primary = header.copy()
     primary["OBSTYPE"] = "FLUXCORR"

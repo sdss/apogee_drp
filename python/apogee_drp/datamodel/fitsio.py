@@ -309,8 +309,25 @@ def _match(hdul, spec: HDU, index: int, used: set, claimed: set, last: int):
 
 
 def _parse_fields(fields, layout: Layout):
-    """``fields`` of :func:`read_layout` as {field: None (all) or set of
-    indices}."""
+    """Parse the ``fields`` argument of :func:`read_layout`.
+
+    Parameters
+    ----------
+    fields : str or sequence of str
+        Field names; ``"name[k]"`` selects item ``k`` of a repeated HDU.
+    layout : Layout
+
+    Returns
+    -------
+    dict
+        {field: None for all of it, or the set of item indices wanted}.
+
+    Raises
+    ------
+    ValueError
+        For a field the layout doesn't have, or an index on a field that
+        isn't a repeated HDU.
+    """
     known = {spec.field: spec for spec in layout.hdus if spec.field}
     wanted: Dict[str, Any] = {}
     for item in ([fields] if isinstance(fields, str) else fields):

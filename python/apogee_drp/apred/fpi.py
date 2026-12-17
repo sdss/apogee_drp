@@ -658,15 +658,30 @@ def fpiwavesol(fpilinestr,fpilines,wcoef,verbose=True,doplot=False):
     return newwcoef,newwaves,fpilines
     
 def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred='daily'):
-    """
-    Save the FPI wavelength information
-    outfile: output file name (with no chip tag in name)
-    mjd5: day MJD value
-    fpinum: FPI full-frame exposure number
-    fpiwcoef: new wavelength coefficients [3,5,300]
-    fpiwaves: new wavelength array [3,300,2048]
-    fpilinestr: table of unique FPI lines and wavelengths
-    fpilines: table of all FPI full-frame line measurements (all fibers)
+    """Write the apWaveFPI files, one per chip, through the datamodel.
+
+    Parameters
+    ----------
+    outfile : str
+        Output name without the chip; the chip is put after "WaveFPI".
+    mjd5 : int
+        Day MJD.
+    fpinum : int
+        FPI full-frame exposure number (FRAME card).
+    fpiwcoef : numpy.ndarray
+        Wavelength coefficients, (3, 5, 300).
+    fpiwaves : numpy.ndarray
+        Wavelengths, (3, 300, 2048).
+    fpilinestr : table
+        Unique FPI lines and their wavelengths (with a ``chip`` column).
+    fpilines : table
+        Every FPI line measured in the full frame (with a ``chip`` column).
+    apred : str, optional
+        Reduction version (APRED card).  Default "daily".
+
+    Returns
+    -------
+    None
     """
 
     nchips,npoly,nfibers = fpiwcoef.shape

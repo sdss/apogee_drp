@@ -510,7 +510,22 @@ def convolve_gauss_hermite_models(
 
 
 def _load_wave_grid(filename):
-    """Wavelength image of an apWave file as [fiber, pixel]."""
+    """Read the wavelength image of an apWave file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+
+    Returns
+    -------
+    numpy.ndarray
+        Wavelengths as [fiber, pixel]; a 1-D array becomes one row.
+
+    Raises
+    ------
+    ValueError
+        If the file has no wavelengths or they aren't 1-D or 2-D.
+    """
     wavelength = dm.read_files("Wave", filename, fields=["wavelength"]).wavelength
     if wavelength is None:
         raise ValueError(f"Wave file has no wavelength extension: {filename}")
@@ -559,8 +574,37 @@ def _load_lsf(filename):
 
 def _write_telluric(filename, wavelength, convolved, metadata, *, apred,
                     waveid, lsfid, lsf_method):
-    """Write an apTelluric file: wavelength image, then the convolved model
-    grid of each species with its parameter values.
+    """Write an apTelluric file through the datamodel.
+
+    The primary HDU holds the wavelengths and the grid parameters, then
+    there is one TELLURIC image per airmass, (nscale, nspecies, nfiber,
+    npix), with its AIRMASS card.
+
+    Parameters
+    ----------
+    filename : str or Path
+    wavelength : array_like
+        (nfiber, npix), or (npix,) for all fibers.
+    convolved : numpy.ndarray
+        Convolved models, (nair, nscale, nspecies, nfiber, npix).
+    metadata : dict
+        ``air0``, ``dair``, ``nair``, ``scale0``, ``dscale``, ``nscale``
+        and optionally ``convsamp``.
+    apred : str, keyword-only
+    waveid, lsfid : int or str, keyword-only
+        Calibrations used.
+    lsf_method : str, keyword-only
+        LSF type (LSFMETH card).
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If ``wavelength`` doesn't match the fibers and pixels of
+        ``convolved``.
     """
     nfiber = convolved.shape[3]
     wavelength = np.asarray(wavelength, dtype=float)

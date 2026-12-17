@@ -200,7 +200,23 @@ def _run_empirical_extraction(load, frameid, *, unlock=False, verbose=False):
 
 
 def _write_littrow(filename, mask, *, apred, frameid, scatter_level):
-    """Write the apLittrow mask file with its provenance cards."""
+    """Write an apLittrow file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+    mask : array_like
+        Littrow ghost mask, written as int16.
+    apred : str, keyword-only
+    frameid : int, keyword-only
+        The Littrow exposure (LITID card).
+    scatter_level : float, keyword-only
+        Scattered light subtracted (SCATLEV card).
+
+    Returns
+    -------
+    None
+    """
     header = fits.Header()
     header["EXTNAME"] = "LITTROW MASK"
     header["APRED"] = str(apred)

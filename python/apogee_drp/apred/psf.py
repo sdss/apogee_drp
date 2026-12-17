@@ -1291,6 +1291,21 @@ def saveepsf(filename, epsf, *, header=None, compress=True):
     compress : bool, optional
         Compress the completed file using ``fpack``. Default is True for
         backward compatibility.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    RuntimeError
+        If ``fpack`` fails.
+
+    Notes
+    -----
+    The file is written through the datamodel (``EPSF`` layout): the primary
+    header with NTRACE, then one one-row table per profile with EXTNAME
+    ``EPSF<fiber>``.
     """
     from .. import datamodel as dm
     from ..datamodel.calibration import EPSF

@@ -171,8 +171,35 @@ def filenames(kind: str, load=None, *, apred: str | None = None,
 
 def read(kind: str, load=None, *, apred: str | None = None,
          telescope: str | None = None, fields=None, **kwargs):
-    """Read a file type by its identifiers (see :func:`filenames` and
-    :func:`read_files`; ``fields`` reads only some fields).
+    """Read a file type by its identifiers.
+
+    Parameters
+    ----------
+    kind : str
+        File type.
+    load : ApLoad, optional
+        Gives the file names.  Default ``ApLoad(apred=apred,
+        telescope=telescope)``.
+    apred, telescope : str, optional, keyword-only
+        Used when ``load`` isn't given.
+    fields : sequence of str, optional, keyword-only
+        Read only these fields (see :func:`read_files`).  Default: all.
+    **kwargs
+        ``ApLoad.filename`` arguments (``num``, ``plate``, ``mjd``,
+        ``field``, ...), as for :func:`filenames`.
+
+    Returns
+    -------
+    container, Frame or ChipSet
+        As :func:`read_files`: one container for a file type without chips,
+        all chips otherwise.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a file doesn't exist.
+    ValueError
+        If ``kind`` is unknown or a file lacks a required HDU.
     """
     return read_files(kind, _one_or_all(filenames(kind, load, apred=apred,
                                                   telescope=telescope, **kwargs)),
