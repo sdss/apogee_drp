@@ -1,6 +1,6 @@
 # Design: a common data model for APOGEE pipeline files
 
-Status: steps 1-3 done (2026-12-12 to 12-15); steps 4-5 to do.
+Status: steps 1-5 and Phase 3 done (2026-12-12 to 12-17), except the LSF writers (step 4), which wait for `joint-fpi-lsf` to be rebased onto this work.
 
 ## 1. Goal
 
