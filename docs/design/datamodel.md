@@ -265,3 +265,14 @@ It is a thin wrapper over `dm.filenames` and `dm.read_files`. As decided (sectio
 - Read-only check on production files (apo25m, daily). `read("2D", 58190013)` matches `ApLoad.frame` (flux and mask, all chips), `read("1D", ..., chip="b")` matches `ApLoad.spectrum`, and `read("Wave", 58190004, fields=["wavelength"])` matches `ApLoad.wave`. Flux, Wave, DailyWave (61381), PSF and EPSF also read.
 - No writer changed, so there are no products to compare.
 
+
+## 13. Phase 3 results (2026-12-17)
+
+- **Sinc math.** `_safe_sinc`, `sinc_interlaced` and `interlace_pair` moved unchanged from `visit/combine.py` to the new `visit/sinc.py`. `combine.py` imports them from there, and `apogee_drp.apred.visit` still exports them.
+- **Dither modules.** The apPlate dither-history script (`apred/dither_history.py`) is now `visit.dither.dither_history(pattern, output, *, plot, verbose)`. It reads RELSHIFT from the PAIR table through `dm` and returns the JD and shift arrays. `apred/dither_history.py` is kept as an alias, so `python -m apogee_drp.apred.dither_history` still works.
+- New and changed functions in steps 4 and 5 now have NumPy-style docstrings (numpydoc validation: no problems).
+
+**Check.**
+- Unit tests on Utah: 1082 passed, 29 skipped. A new test reads a synthetic apPlate with a PAIR table and an unreadable file.
+- ap1dvisit on plan apPlan-28742-61381, with old and new code in the same job: 353 files. The only differences are the run-directory paths in the URI column of the apVisit and apVisitSum files.
+- `dither.dat` from the old `main()`, the new `dither_history` and the alias are byte-identical on the run's real apPlate file. The unreadable file is skipped by all three.

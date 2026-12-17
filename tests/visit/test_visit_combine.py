@@ -7,9 +7,8 @@ from apogee_drp.apred.visit.combine import (
     convert_wcoef_to_half_pixel,
     dither_combine,
     interlace_frame_pair,
-    interlace_pair,
-    sinc_interlaced,
 )
+from apogee_drp.apred.visit.sinc import interlace_pair, sinc_interlaced
 from apogee_drp.apred.visit.dither import ShiftRecord
 from apogee_drp.datamodel.frame import ChipFrame, Frame
 

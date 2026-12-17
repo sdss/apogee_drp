@@ -1,44 +1,22 @@
-"""Collect the measured dither shifts from apPlate files over time.
+"""Backward-compatible alias for :func:`apogee_drp.apred.visit.dither.dither_history`.
 
-Run from a reduction's ``visit/<telescope>`` directory::
-
-    python -m apogee_drp.apred.dither_history
-
-It reads the ``RELSHIFT`` column of HDU 14 in every
-``*/*/5[789]????/apPlate-a*.fits`` file below the current directory, plots the
-shifts against the visit mid-point JD (``JD-MID``) and writes them to
-``dither.dat`` (two columns: JD, shift).
-
-Formerly ``apogee_drp/apred/shift.py``.  The code used to run as soon as the
-module was imported; it is now wrapped in :func:`main` without other changes.
+The dither-shift history moved to :mod:`apogee_drp.apred.visit.dither`.  This
+module keeps ``python -m apogee_drp.apred.dither_history`` working.  New code
+should call :func:`apogee_drp.apred.visit.dither.dither_history`.
 """
 
-import glob
-from astropy.io import fits
-import pdb
-import matplotlib.pyplot as plt
-import numpy as np
+from .visit.dither import dither_history
 
 
 def main():
-    files=glob.glob('*/*/5[789]??[0-9]/apPlate-a*.fits')
-    mjd=[]
-    dith=[]
-    print(len(files))
-    #pdb.set_trace()
-    for ifile,file in enumerate(files) :
-        print(ifile,file)
-        try:
-            a=fits.open(file)
-            for shift in a[14].data['RELSHIFT'] :
-                mjd.append(a[0].header['JD-MID'])
-                dith.append(shift)
-        except : pass
-    plt.scatter(mjd,dith,marker='o',color='r',s=10)
-    np.savetxt('dither.dat',np.vstack([mjd,dith]).T)
+    """Write ``dither.dat`` and plot the shifts, as :func:`dither_history`.
 
-    #pdb.set_trace()
+    Returns
+    -------
+    None
+    """
+    dither_history()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

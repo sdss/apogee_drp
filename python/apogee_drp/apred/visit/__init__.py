@@ -13,8 +13,9 @@ shift       Dither shift between exposures                   apdithershift.pro
 sky         Sky subtraction                                  apskysub.pro
 airglow     Airglow line model (alternative sky method)      -
 telluric    Telluric correction                              aptelluric.pro
-dither      Exposure shifts and dither pairs                 apditherpairs.pro
-combine     Interlacing and combination                      apdithercomb.pro
+dither      Exposure shifts, dither pairs, shift history     apditherpairs.pro
+sinc        Sinc interpolation, interlacing of one pair      sincinterlaced.pro
+combine     Pair and final combination                       apdithercomb.pro
 flux        Approximate flux calibration                     ap1dfluxing.pro
 output      apCframe, apPlate and apVisit files              apvisit_outcframe.pro,
                                                              apvisit_output.pro
@@ -33,7 +34,8 @@ Examples
 
 from ...datamodel.frame import ChipFrame, Frame
 from .visit import Visit
-from .dither import DitherPair, ShiftRecord, dither_pairs, find_dither_pairs
+from .dither import (DitherPair, ShiftRecord, dither_history, dither_pairs,
+                     find_dither_pairs)
 from .combine import (
     CombinedSpectrum,
     combine_pair_frames,
@@ -43,9 +45,8 @@ from .combine import (
     dither_combine,
     estimate_continuum,
     interlace_frame_pair,
-    interlace_pair,
-    sinc_interlaced,
 )
+from .sinc import interlace_pair, sinc_interlaced
 from .flux import BADMASK, H_ZEROPOINT_FLAMBDA, flux_calibrate
 from .shift import DitherShiftResult, LinePeak, dither_shift
 from .sky import SkyMetrics, sky_subtract
@@ -79,6 +80,7 @@ __all__ = [
     "convert_lsf_to_half_pixel",
     "convert_wcoef_to_half_pixel",
     "dither_combine",
+    "dither_history",
     "dither_pairs",
     "dither_shift",
     "estimate_continuum",
