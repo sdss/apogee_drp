@@ -7,6 +7,8 @@ from astropy.io import fits
 from scipy.ndimage import binary_dilation
 from dlnpyutils import robust
 
+from ... import datamodel as dm
+from ...datamodel.calibration import FlatCal
 from ...utils import apload, utils
 from ...utils import provenance
 from ...utils.bitmask import PixelBitMask
@@ -487,18 +489,10 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
             _add_provenance(chip_header,darkfile,flatid)
 
             outfile = output_files[ichip]
-            hdul = fits.HDUList(
-                [
-                    fits.PrimaryHDU(header=chip_header),
-                    fits.ImageHDU(flat.astype(np.float32), name="FLAT"),
-                    fits.ImageHDU(
-                        spectral_flat.astype(np.float32),
-                        name="SPECTRAL FLAT",
-                    ),
-                    fits.ImageHDU(mask, name="MASK"),
-                ]
-            )
-            hdul.writeto(outfile, overwrite=True)
+            dm.write_files(FlatCal(flat=flat.astype(np.float32),
+                                   specflat=spectral_flat.astype(np.float32),
+                                   mask=mask, header=chip_header),
+                           "Flat", outfile)
 
             flatplot(flat,os.path.join(plotdir,
                                        os.path.splitext(os.path.basename(outfile))[0]))

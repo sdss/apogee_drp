@@ -7,11 +7,10 @@ from apogee_drp.apred.visit.combine import (
     convert_wcoef_to_half_pixel,
     dither_combine,
     interlace_frame_pair,
-    interlace_pair,
-    sinc_interlaced,
 )
-from apogee_drp.apred.visit.driver import ShiftRecord
-from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
+from apogee_drp.apred.visit.sinc import interlace_pair, sinc_interlaced
+from apogee_drp.apred.visit.dither import ShiftRecord
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 
 
 def test_sinc_shortcuts_return_original_samples_and_variance():
@@ -90,7 +89,7 @@ def _synthetic_frame(offset, value):
                      telluric=np.full(shape, 0.9, dtype=np.float32),
                      telluricerr=np.full(shape, 0.01, dtype=np.float32), wcoef=wcoef,
                      lsfcoef=np.array([[2, 0, 0, 0, 1]], dtype=float)))
-    return VisitFrame(*chips, shift={"chipfit": np.array([0, offset, offset, offset])})
+    return Frame(*chips, shift={"chipfit": np.array([0, offset, offset, offset])})
 
 
 def test_interlace_frame_pair_complete_fields():
@@ -113,11 +112,11 @@ def test_interlace_frame_pair_complete_fields():
         no_scale=True,
         npad=0,
     )
-    assert out["chipa"]["flux"].shape == (1, 8)
-    np.testing.assert_array_equal(out["chipa"]["flux"][0, 0::2], 10)
-    np.testing.assert_array_equal(out["chipa"]["flux"][0, 1::2], 20)
-    np.testing.assert_array_equal(out["chipa"]["sky"][0, 0::2], 2)
-    assert out["chipa"]["wcoef"][0, 0] == 0
+    assert out.chipa.flux.shape == (1, 8)
+    np.testing.assert_array_equal(out.chipa.flux[0, 0::2], 10)
+    np.testing.assert_array_equal(out.chipa.flux[0, 1::2], 20)
+    np.testing.assert_array_equal(out.chipa.sky[0, 0::2], 2)
+    assert out.chipa.wcoef[0, 0] == 0
 
 
 def test_dither_combine_no_dither_sums_frames():
@@ -128,7 +127,7 @@ def test_dither_combine_no_dither_sums_frames():
         frames, shifts, no_dither=True, no_scale=True
     )
     assert pairs is None
-    np.testing.assert_allclose(out["chipa"]["flux"], 24)
-    np.testing.assert_allclose(out["chipa"]["err"], np.sqrt(2))
-    np.testing.assert_allclose(out["chipa"]["sky"], 4)
-    np.testing.assert_allclose(out["chipa"]["telluric"], 0.9)
+    np.testing.assert_allclose(out.chipa.flux, 24)
+    np.testing.assert_allclose(out.chipa.err, np.sqrt(2))
+    np.testing.assert_allclose(out.chipa.sky, 4)
+    np.testing.assert_allclose(out.chipa.telluric, 0.9)

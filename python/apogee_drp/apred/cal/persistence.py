@@ -1,10 +1,9 @@
 """Build APOGEE static persistence masks from dark/flat exposures."""
 
-from pathlib import Path
-
 import numpy as np
-from astropy.io import fits
 
+from ... import datamodel as dm
+from ...datamodel.calibration import Persist
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import idl
@@ -106,17 +105,34 @@ def _process(load, frames, *, cmjd, darkid, flatid, clobber, unlock,
 
 
 def _write_persist(filename, mask, rate, header, *, apred, threshold):
-    """Write one chip-level persistence product."""
+    """Write one apPersist chip file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+    mask : array_like
+        Persistence severity mask, written as int16.
+    rate : array_like
+        Persistence ratio, written as float32.
+    header : astropy.io.fits.Header
+        Primary header (copied), to which EXTNAME, PTHRESH and APRED are
+        added.
+    apred : str, keyword-only
+    threshold : float, keyword-only
+        Threshold of the mask (PTHRESH card).
+
+    Returns
+    -------
+    None
+    """
     primary_header = header.copy()
     primary_header["EXTNAME"] = "PERSIST"
     primary_header["PTHRESH"] = float(threshold)
     primary_header["APRED"] = str(apred)
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList([
-        fits.PrimaryHDU(np.asarray(mask, dtype=np.int16), primary_header),
-        fits.ImageHDU(np.asarray(rate, dtype=np.float32),
-                      name="PERSIST_RATE"),
-    ]).writeto(filename, overwrite=True)
+    dm.write_files(Persist(mask=np.asarray(mask, dtype=np.int16),
+                           ratio=np.asarray(rate, dtype=np.float32),
+                           header=primary_header),
+                   "Persist", filename)
 
 
 def build_persist(persistid, dark, flat, *, apred="daily",

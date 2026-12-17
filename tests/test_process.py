@@ -14,13 +14,13 @@ class FakeLoad:
     def cmjd(self, number):
         return "60000"
 
-    def filename(self, root, num=None, mjd=None, chips=False, chip=None, dir=False):
-        directory = self.root / ("exp" if root in ("R", "2D") else "cal")
-        if dir:
-            return str(directory)
-        if chips:
-            return str(directory / f"ap{root}-{int(num):08d}.fits")
-        return str(directory / f"ap{root}-{chip}-{int(num):08d}.fits")
+    def filename(self, root, num=None, mjd=None, chip=None, directory=False):
+        folder = self.root / ("exp" if root in ("R", "2D") else "cal")
+        if directory:
+            return str(folder)
+        if chip is None:
+            return str(folder / f"ap{root}-{int(num):08d}.fits")
+        return str(folder / f"ap{root}-{chip}-{int(num):08d}.fits")
 
 
 def test_process_dispatches_three_chips_with_idl_options(tmp_path):
@@ -52,8 +52,7 @@ def test_process_dispatches_three_chips_with_idl_options(tmp_path):
 def test_process_extracts_after_all_ap2d_files_exist(tmp_path):
     load = FakeLoad(tmp_path)
     for chip in "abc":
-        filename = Path(load.filename("2D", num=123, chips=True))
-        filename = Path(str(filename).replace("2D-", f"2D-{chip}-"))
+        filename = Path(load.filename("2D", num=123, chip=chip))
         filename.parent.mkdir(parents=True, exist_ok=True)
         filename.touch()
     calls = []

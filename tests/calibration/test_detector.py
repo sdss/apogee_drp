@@ -83,6 +83,15 @@ def synthetic_measurements(chip=0, *, coefficients=(1.0, -2e-6, 3e-11),
     return data
 
 
+def rounded_fit(*chips):
+    """Fit of synthetic measurements as measure_linearity sees them: written
+    with %12.4f and read back (as IDL mklinearity.pro does)."""
+    data = np.concatenate([synthetic_measurements(chip) for chip in chips])
+    for field in ("counts", "rate", "instantaneous_rate"):
+        data[field] = np.round(data[field], 4)
+    return detector.fit_linearity(data)
+
+
 def synthetic_ramp(nread=11, step=350.0):
     """Return a memory-cheap, spatially uniform full-size ramp view."""
     reads = np.arange(nread, dtype=float)[:, None, None] * step
@@ -220,7 +229,8 @@ def test_measure_linearity_reads_all_chips_and_forwards_options(
     )
     assert sampled_chips == [(0, {"nskip": 3}), (1, {"nskip": 3}),
                              (2, {"nskip": 3})]
-    np.testing.assert_allclose(result, [1, -2e-6, 3e-11], rtol=1e-8)
+    np.testing.assert_allclose(result, rounded_fit(0, 1, 2), rtol=1e-8)
+    np.testing.assert_allclose(result, [1, -2e-6, 3e-11], rtol=3e-3)
     assert lock_calls[-1][1] == {"clear": True}
 
 
@@ -252,8 +262,7 @@ def test_measure_linearity_reuses_cached_measurements(
         raise AssertionError("cached measurements should avoid ramp I/O")
 
     result = detector.measure_linearity(125, ramp_reader=should_not_read, verbose=True)
-    # The on-disk diagnostic table intentionally rounds rates to seven digits.
-    np.testing.assert_allclose(result, [1, -2e-6, 3e-11], rtol=3e-6)
+    np.testing.assert_allclose(result, rounded_fit(0), rtol=1e-8)
     assert "already exist" in capsys.readouterr().out
     assert not any(options.get("lock") for _, options in lock_calls)
     assert not any(options.get("clear") for _, options in lock_calls)
@@ -277,7 +286,7 @@ def test_measure_linearity_clobber_recomputes_cache(
         126, chip=0, clobber=True,
         ramp_reader=lambda *args, **kwargs: np.zeros((4, 2, 2)),
     )
-    np.testing.assert_allclose(result, [1, -2e-6, 3e-11], rtol=1e-8)
+    np.testing.assert_allclose(result, rounded_fit(0), rtol=1e-8)
 
 
 def test_measure_linearity_rejects_invalid_chip_and_clears_lock(
@@ -366,9 +375,10 @@ def test_build_detector_fits_contract(detector_environment, telescope, gain,
                 "PRIMARY", "READNOISE", "GAIN", "LINEARITY CORRECTION"]
             np.testing.assert_allclose(hdul[1].data, read_noise[index])
             np.testing.assert_allclose(hdul[2].data, gain)
-            assert hdul[3].data.shape == (4, 3)
+            # One row per coefficient, as in the production apDetector files.
+            assert hdul[3].data.shape == (3, 4)
             np.testing.assert_allclose(hdul[3].data,
-                                       np.tile(coefficients, (4, 1)))
+                                       np.tile(coefficients, (4, 1)).T)
     assert lock_calls[-1][1] == {"clear": True}
 
 
@@ -385,7 +395,7 @@ def test_build_detector_identity_linearity_without_exposure(
     outputs = load.product_files("detector", 200)
     with fits.open(outputs[0]) as hdul:
         np.testing.assert_array_equal(
-            hdul[3].data, np.tile([1.0, 0.0, 0.0], (4, 1)))
+            hdul[3].data, np.tile([1.0, 0.0, 0.0], (4, 1)).T)
 
 
 def test_build_detector_existing_products_are_reused(

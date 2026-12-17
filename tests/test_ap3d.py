@@ -1626,7 +1626,7 @@ class TestFullDetectorSynthetic:
             np.testing.assert_array_equal(interpolated[0], expected)
 
             
-    def test_interpolate_bad_reads_extrapolates_first_read():
+    def test_interpolate_bad_reads_extrapolates_first_read(self):
         cube = np.zeros((4, 2, 2), dtype=np.int32)
         cube[1] = 0
         cube[2] = 20

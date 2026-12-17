@@ -1,16 +1,71 @@
-"""Pairing of dithered exposures (IDL ``apditherpairs.pro``).
+"""Dithered exposures: pairing (IDL ``apditherpairs.pro``) and the history
+of measured dither shifts.
 
 APOGEE undersamples its spectra, so visits are taken in pairs of
 exposures shifted by about half a pixel ("dithers").  Each pair is later
 interlaced into one spectrum on a twice-finer pixel grid.
+
+Run from a reduction's ``visit/<telescope>`` directory, this module writes
+the dither-shift history (:func:`dither_history`)::
+
+    python -m apogee_drp.apred.visit.dither
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import glob
 from typing import Sequence
 
 import numpy as np
+
+
+@dataclass
+class ShiftRecord:
+    """Dither shift and quality of one exposure (IDL ``shiftstr``).
+
+    One per exposure of a visit, used to pair and combine the dithers.
+
+    Attributes
+    ----------
+    index : int
+        Position of the exposure in the plan (0-based).  -1 if unset.
+    framenum : str
+        Exposure number as an 8-digit string.
+    shift : float
+        Measured dither shift in pixels relative to the reference
+        (first) exposure (header DITHSH).  999999 if unset.
+    shifterr : float
+        Its uncertainty (EDITHSH).  999999 if unset.
+    shiftfit : ndarray, shape (2,)
+        Shift at the detector center and its slope with fiber.
+    chipshift : ndarray, shape (3, 2)
+        Shift and error measured on each chip.
+    chipfit : ndarray, shape (4,)
+        Fit of the shift across chips.
+    pixshift : float
+        Median wavelength shift from the sky lines (MEDWSH), in pixels.
+    sn : float
+        Ranking statistic: median S/N of the brightest star for "single"
+        plates, otherwise the median zeropoint, H + 2.5 log10(flux), of
+        the science fibers.  -1 if it could not be computed.
+    """
+
+    index: int = -1
+    framenum: str = ""
+    shift: float = 999999.0
+    shifterr: float = 999999.0
+    shiftfit: np.ndarray = field(
+        default_factory=lambda: np.zeros(2, dtype=np.float32)
+    )
+    chipshift: np.ndarray = field(
+        default_factory=lambda: np.zeros((3, 2), dtype=np.float32)
+    )
+    chipfit: np.ndarray = field(
+        default_factory=lambda: np.zeros(4, dtype=np.float32)
+    )
+    pixshift: float = 0.0
+    sn: float = -1.0
 
 
 @dataclass
@@ -108,7 +163,7 @@ def find_dither_pairs(
 
     Examples
     --------
-    >>> from apogee_drp.apred.visit.driver import ShiftRecord
+    >>> from apogee_drp.apred.visit.dither import ShiftRecord
     >>> recs = [ShiftRecord(framenum=f"{61000010 + i}", shift=s, sn=50.0)
     ...         for i, s in enumerate([0.0, 0.5, 0.0, 0.5])]
     >>> [list(p.framenum) for p in find_dither_pairs(recs)]
@@ -228,3 +283,63 @@ def find_dither_pairs(
 
 
 dither_pairs = find_dither_pairs
+
+
+def dither_history(pattern="*/*/5[789]??[0-9]/apPlate-a*.fits",
+                   output="dither.dat", *, plot=True, verbose=True):
+    """Collect the measured dither shifts of many visits.
+
+    Reads the RELSHIFT column of the PAIR table and the visit mid-point
+    (JD-MID) of every apPlate file that matches ``pattern``.  Files that
+    can't be read, or have no PAIR table (undithered visits), are skipped.  Formerly ``apred/dither_history.py`` (and
+    before that ``apred/shift.py``).
+
+    Parameters
+    ----------
+    pattern : str, optional
+        Glob pattern of the apPlate files (chip a).  Default
+        ``"*/*/5[789]??[0-9]/apPlate-a*.fits"``, for the ``visit/<telescope>``
+        directory of a reduction.
+    output : str or None, optional
+        Text file for the shifts, two columns (JD, shift).  Default
+        ``"dither.dat"``; None writes nothing.
+    plot : bool, optional, keyword-only
+        Scatter-plot the shifts against JD with matplotlib.  Default True.
+    verbose : bool, optional, keyword-only
+        Print the number of files and each file read.  Default True.
+
+    Returns
+    -------
+    jd : numpy.ndarray
+        JD-MID of the visit of each shift.
+    shift : numpy.ndarray
+        The relative dither shift (RELSHIFT) of each pair, in pixels.
+    """
+    from ... import datamodel as dm
+
+    files = glob.glob(pattern)
+    jd, shift = [], []
+    if verbose:
+        print(len(files))
+    for ifile, filename in enumerate(files):
+        if verbose:
+            print(ifile, filename)
+        try:
+            plate = dm.read_files("Plate", filename, fields=["pair"])
+            for value in plate.extra["pair"]["relshift"]:
+                jd.append(plate.header["JD-MID"])
+                shift.append(value)
+        except Exception:
+            pass
+    jd, shift = np.asarray(jd), np.asarray(shift)
+    if plot:
+        import matplotlib.pyplot as plt
+        plt.scatter(jd, shift, marker="o", color="r", s=10)
+    if output is not None:
+        np.savetxt(output, np.vstack([jd, shift]).T)
+    return jd, shift
+
+
+if __name__ == "__main__":
+    dither_history()
+

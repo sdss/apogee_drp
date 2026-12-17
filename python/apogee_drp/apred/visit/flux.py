@@ -12,8 +12,8 @@ from typing import Any
 
 import numpy as np
 
-from .io import BADERR
-from .models import ChipFrame, VisitFrame
+from .output import BADERR
+from ...datamodel.frame import ChipFrame, Frame
 from ...utils import idl
 from ...utils.numerics import idl_robust_poly_fit
 
@@ -27,21 +27,6 @@ def _column(fiberdata: Any, name: str) -> np.ndarray:
         return np.asarray(fiberdata[name])
     except (KeyError, IndexError, TypeError, ValueError):
         return np.asarray(getattr(fiberdata, name))
-
-
-def _validate_frame(frame: VisitFrame) -> tuple[list[ChipFrame], int, int]:
-    """Check every chip has err/mask/wavelength/sky arrays of the flux shape;
-    return (chips, nfiber, npix).
-    """
-    frame.validate()
-    chips = list(frame)
-    shape = chips[0].flux.shape
-    for chip in chips:
-        for name in ("err", "mask", "wavelength", "sky", "skyerr"):
-            value = getattr(chip, name)
-            if value is None or np.asarray(value).shape != shape:
-                raise ValueError(f"{name} must have the same shape as flux")
-    return chips, shape[0], shape[1]
 
 
 def _fiber_rows(fiberid: np.ndarray, nfibers: int) -> np.ndarray:
@@ -212,12 +197,12 @@ def _set_fluxnorm(chips: list[ChipFrame], value: float) -> None:
 
 
 def flux_calibrate(
-    frame: VisitFrame,
+    frame: Frame,
     plugmap: Any,
     *,
     badmask: int = BADMASK,
     copy_frame: bool = True,
-) -> VisitFrame:
+) -> Frame:
     """Put the visit spectra on an approximate flux scale (IDL ``ap1dfluxing``).
 
     1. Relative response (shape with wavelength): the hot telluric
@@ -240,7 +225,7 @@ def flux_calibrate(
 
     Parameters
     ----------
-    frame : VisitFrame
+    frame : Frame
         Combined visit spectra with wavelengths.
     plugmap : dict or object
         Plugmap with ``fiberdata`` (spectrographid, holetype, objtype,
@@ -253,7 +238,7 @@ def flux_calibrate(
 
     Returns
     -------
-    calibrated : VisitFrame
+    calibrated : Frame
         Spectra in approximately erg/s/cm^2/A.  ``metadata["fluxcorr"]``
         has each row's norm (0 for unused rows); the headers get FLUXNORM
         (median norm) and the response coefficients and standards used.
@@ -265,9 +250,9 @@ def flux_calibrate(
         too few standard-star samples, or the response is not positive.
     """
 
-    original_chips, nfibers, npix = _validate_frame(frame)
+    original_chips, nfibers, npix = frame.require("err", "mask", "wavelength", "sky", "skyerr")
     output = copy.deepcopy(frame) if copy_frame else frame
-    chips, _, _ = _validate_frame(output)
+    chips, _, _ = output.require("err", "mask", "wavelength", "sky", "skyerr")
     fiberdata = plugmap["fiberdata"] if isinstance(plugmap, dict) else plugmap.fiberdata
     spectrograph = _column(fiberdata, "spectrographid").astype(int)
     holetype = np.char.upper(_column(fiberdata, "holetype").astype(str))

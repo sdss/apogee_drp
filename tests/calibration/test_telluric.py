@@ -31,7 +31,7 @@ class FakeLoad:
         if product == "telluric":
             return [str(self.root / "telluric" /
                         f"apTelluric-{chip}-{name}.fits") for chip in "abc"]
-        if product == "wave":
+        if product in ("wave", "dailywave"):
             return [self.filename("Wave", num=name, chip=chip)
                     for chip in "abc"]
         if product == "lsf":
@@ -200,14 +200,16 @@ def test_normalize_lsf_parameters_accepts_fits_orientation():
 
 
 def test_position_dependent_convolution_uses_each_profile():
+    # Each input sample k is spread with its own profile, as IDL
+    # aptelluric_convolve does: out[k-half+j] += profile[k, j] * spectrum[k].
     spectra = np.zeros((1, 7))
-    spectra[0, 3] = 1
+    spectra[0, 2] = 1
+    spectra[0, 4] = 2
     profiles = np.zeros((7, 3))
     profiles[:, 1] = 1
-    profiles[2] = [0, 0, 1]
+    profiles[4] = [0, 0, 1]
     result = telluric._apply_position_dependent_lsf(spectra, profiles)
-    assert result[0, 3] == 1
-    assert result[0, 2] == 1
+    np.testing.assert_array_equal(result[0], [0, 0, 1, 0, 0, 2, 0])
 
 
 def test_gauss_hermite_convolution_uses_full_evaluator(monkeypatch):
@@ -222,16 +224,24 @@ def test_gauss_hermite_convolution_uses_full_evaluator(monkeypatch):
         return np.broadcast_to(profile, (len(centers), len(offsets))).copy()
 
     monkeypatch.setattr(lsf, "evaluate_gauss_hermite_lsf", evaluator)
-    wave = np.linspace(15000, 15100, 31)
+    wave = np.linspace(15000, 15100, 61)
     models = np.ones((3, 1, 1, wave.size))
-    result = telluric.convolve_gauss_hermite_models(
-        wave, models, wave, np.arange(wave.size) / 2,
-        gh_parameters(2), oversample=2, kernel_half_width=4)
-    assert result.shape == (1, 1, 3, 2, wave.size)
-    np.testing.assert_allclose(result, 1, atol=1e-6)
-    assert len(calls) == 2
-    np.testing.assert_allclose(calls[0][2], np.arange(-8, 9) / 2)
-    assert calls[0][3] == {"positive": True, "normalize": True}
+    # The kernel reaches 4 pixels (8 output samples) each way, so samples
+    # within 2 kernel widths of the ends get only part of the light.
+    interior = slice(16, -16)
+    for compute_oversample in (2, 10):
+        calls.clear()
+        result = telluric.convolve_gauss_hermite_models(
+            wave, models, wave, np.arange(wave.size) / 2,
+            gh_parameters(2), oversample=2, kernel_half_width=4,
+            compute_oversample=compute_oversample)
+        assert result.shape == (1, 1, 3, 2, wave.size)
+        np.testing.assert_allclose(result[..., interior], 1, atol=1e-6)
+        assert len(calls) == 2
+        np.testing.assert_allclose(
+            calls[0][2], np.arange(-4 * compute_oversample,
+                                   4 * compute_oversample + 1) / compute_oversample)
+        assert calls[0][3] == {"positive": True, "normalize": True}
 
 
 def test_write_telluric_has_idl_compatible_layout(tmp_path):
@@ -304,7 +314,8 @@ def test_build_telluric_dispatches_full_gh_convolution(
         "12-34", oversample=2, kernel_half_width=9)
     assert len(calls) == 3
     assert calls[0][1].shape == (4, gh_parameters().shape[1])
-    assert calls[0][2] == {"oversample": 2, "kernel_half_width": 9}
+    assert calls[0][2] == {"oversample": 2, "kernel_half_width": 9,
+                           "compute_oversample": 10}
     with fits.open(load.product_files("telluric", "12-34")[0]) as hdus:
         assert hdus[0].header["LSFMETH"] == "GAUSS-HERMITE"
 

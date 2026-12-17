@@ -1067,9 +1067,62 @@ def plot_apWave(nums,apred='current',inst='apogee-n',out=None,hard=False) :
       for i in range(4) : plt.close()
 
 
+def _write_wave(filename, hdu, arrays):
+    """Write one apWave chip file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str
+    hdu : astropy.io.fits.HDUList
+        The HDUs :func:`save_apWave` built for the chip; their headers are
+        written as they are.
+    arrays : dict
+        Data of each WaveCal field (``wcoef``, ``wavelength``, ``wavepars``,
+        ``medrms``, ``medsig``, ``allpars``, ``groups``) as given to the
+        HDUs; None where the HDU is empty.
+
+    Returns
+    -------
+    None
+    """
+    from .. import datamodel as dm
+    dm.write_files(dm.from_hdus("Wave", hdu, arrays), "Wave", filename)
+
+
 def save_apWave(pars,out=None,apred='daily',group=0,rows=np.arange(300),npoly=4,frameinfo=[],
                 rms=None,sig=None,allpars=None,linestr=None):
-    """ Write the apWave files in standard format given the wavecal parameters
+    """Write the apWave files of a wavelength solution, one per chip.
+
+    Parameters
+    ----------
+    pars : numpy.ndarray
+        Fit parameters, (npoly+3, 300): the polynomial, then the offset of
+        each chip.
+    out : str, optional
+        Output name; the chip is put after "Wave" in it.  None: nothing is
+        written, the HDUs are only returned.
+    apred : str, optional
+        Reduction version (APRED card).  Default "daily".
+    group : int, optional
+        Group whose offsets the wavelengths use.  Default 0.
+    rows : array_like, optional
+        Fiber rows to fill.  Default all 300.
+    npoly : int, optional
+        Polynomial order.  Default 4.
+    frameinfo : table, optional
+        Frames of the fit (``num``, ``group``, ``dithpix``), written as the
+        GROUPS TABLE.
+    rms, sig : numpy.ndarray, optional
+        Fit RMS and sigma, (300, ngroup).
+    allpars : numpy.ndarray, optional
+        Parameters of every group, (npoly+3*ngroup, 300).
+    linestr : table, optional
+        Measured lines, written to ``out`` with ``_lines.fits``.
+
+    Returns
+    -------
+    list of astropy.io.fits.HDUList
+        The HDUs of chips a, b, c (``skycal`` reuses them).
     """
     x = np.zeros([3,2048])
     allhdu=[]
@@ -1135,7 +1188,11 @@ def save_apWave(pars,out=None,apred='daily',group=0,rows=np.arange(300),npoly=4,
         else:
             hdu.append(fits.ImageHDU(None))
         hdu[7].header['EXTNAME'] = 'GROUPS TABLE'
-        if out is not None: hdu.writeto(out.replace('Wave','Wave-'+chip),overwrite=True)
+        if out is not None:
+            groups = Table(ftable) if len(frameinfo)>0 else None
+            _write_wave(out.replace('Wave','Wave-'+chip), hdu,
+                        dict(wcoef=chippars, wavelength=chipwaves, wavepars=pars,
+                             medrms=rms, medsig=sig, allpars=allpars, groups=groups))
         allhdu.append(hdu)
     # Save table of line measurements
     if linestr is not None:

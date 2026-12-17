@@ -24,6 +24,8 @@ import numpy as np
 from astropy.io import fits
 from scipy.ndimage import uniform_filter1d
 
+from ... import datamodel as dm
+from ...datamodel.calibration import FluxCal
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import idl
@@ -318,22 +320,38 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
 
 def _write_flux(filename, calibration, throughput, reference, original,
                 header, *, apred, exptype):
-    """Write the apFlux file: relative flux image, throughput, and the
-    reference spectra.
+    """Write one apFlux chip file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+    calibration : numpy.ndarray
+        Relative flux response, (npix, nfiber); written transposed.
+    throughput : numpy.ndarray
+        Fiber throughput, (nfiber,).
+    reference, original : array_like
+        Reference spectrum and median reference spectrum, (npix,); written
+        as float32.
+    header : astropy.io.fits.Header
+        Primary header (copied), to which OBSTYPE, APRED and LAMPTYPE are
+        added.
+    apred : str, keyword-only
+    exptype : str, keyword-only
+        Lamp type of the flux exposure.
+
+    Returns
+    -------
+    None
     """
-    primary = fits.PrimaryHDU(header=header.copy())
-    primary.header["OBSTYPE"] = "FLUXCORR"
-    primary.header["APRED"] = str(apred)
-    primary.header["LAMPTYPE"] = str(exptype)
-    flux_hdu = fits.ImageHDU(calibration.T, name="RELATIVE FLUX")
-    flux_hdu.header["BUNIT"] = "Relative Flux"
-    thru_hdu = fits.ImageHDU(throughput, name="THROUGHPUT")
-    thru_hdu.header["BUNIT"] = "Throughput"
-    ref_hdu = fits.ImageHDU(np.asarray(reference, np.float32), name="REFERENCE SPECTRUM")
-    med_hdu = fits.ImageHDU(np.asarray(original, np.float32), name="MEDIAN REFERENCE SPECTRUM")
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList([primary, flux_hdu, thru_hdu, ref_hdu, med_hdu]).writeto(
-        filename, overwrite=True)
+    primary = header.copy()
+    primary["OBSTYPE"] = "FLUXCORR"
+    primary["APRED"] = str(apred)
+    primary["LAMPTYPE"] = str(exptype)
+    dm.write_files(FluxCal(relflux=np.asarray(calibration).T,
+                           throughput=np.asarray(throughput),
+                           refspec=np.asarray(reference, np.float32),
+                           medrefspec=np.asarray(original, np.float32),
+                           header=primary), "Flux", filename)
 
         
 def _central_wavelength(wavelength):
@@ -599,7 +617,8 @@ def build_response(number, *, waveid, temp, load=None, apred="daily",
             raise FileNotFoundError(
                 "Missing Response dependency files: " + ", ".join(missing))
         flux_files = load.product_files("flux", number)
-        references = [np.asarray(fits.getdata(name, 3), float)
+        references = [np.asarray(dm.read_files("Flux", name, fields=["refspec"]).refspec,
+                                 float)
                       for name in flux_files]
         wave_products = load.wave(waveid)
         waves = [_central_wavelength(wave_products[chip]["wavelength"])

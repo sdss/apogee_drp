@@ -5,7 +5,7 @@ from apogee_drp.apred.visit.flux import (
     H_ZEROPOINT_FLAMBDA,
     flux_calibrate,
 )
-from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 
 
 def _frame(npix=240):
@@ -19,7 +19,7 @@ def _frame(npix=240):
         chips.append(ChipFrame(flux, np.full_like(flux, 10.0),
                      np.zeros_like(flux, dtype=np.int16), wavelength=wavelength,
                      sky=np.full_like(flux, 100.0), skyerr=np.full_like(flux, 2.0)))
-    return VisitFrame(*chips)
+    return Frame(*chips)
 
 
 def _plugmap(fiberid, objtype, hmag):
@@ -49,14 +49,14 @@ def test_absolute_normalization_and_sky_use_original_chip_b_counts():
 
     output = flux_calibrate(frame, plugmap)
     expected = 10 ** (-0.4 * 10) * H_ZEROPOINT_FLAMBDA / 1000
-    assert np.isclose(output["fluxcorr"][299], expected)
+    assert np.isclose(output.metadata["fluxcorr"][299], expected)
     # Missing H magnitude and sky fibers receive the median valid norm.
-    assert np.isclose(output["fluxcorr"][298], expected)
-    assert np.isclose(output["fluxcorr"][297], expected)
-    assert np.isclose(output["chipb"]["flux"][299, 0], 1100 * expected)
-    assert output["chipa"]["err"][299, 10] == BADERR
-    assert np.isclose(output["chipc"]["sky"][297, 0], 100 * expected)
-    assert frame["chipb"]["flux"][299, 0] == 1100
+    assert np.isclose(output.metadata["fluxcorr"][298], expected)
+    assert np.isclose(output.metadata["fluxcorr"][297], expected)
+    assert np.isclose(output.chipb.flux[299, 0], 1100 * expected)
+    assert output.chipa.err[299, 10] == BADERR
+    assert np.isclose(output.chipc.sky[297, 0], 100 * expected)
+    assert frame.chipb.flux[299, 0] == 1100
 
 
 def test_relative_response_recovers_fifth_order_model():
@@ -76,20 +76,20 @@ def test_relative_response_recovers_fifth_order_model():
 
     output = flux_calibrate(frame, plugmap)
     fitted = np.array(
-        [output["chipa"]["header"][f"FLXPAR{i}"] for i in range(1, 6)]
+        [output.chipa.header[f"FLXPAR{i}"] for i in range(1, 6)]
     )
     np.testing.assert_allclose(fitted, coefficients, rtol=2e-3, atol=2e-20)
-    assert output["chipa"]["header"]["FLUXNORM"] == 1.0
-    assert len(output["chipa"]["header"]["HISTORY"]) == 5
+    assert output.chipa.header["FLUXNORM"] == 1.0
+    assert len(output.chipa.header["HISTORY"]) == 5
 
 
 def test_hot_standard_with_500_bad_pixels_is_excluded():
     frame = _frame(npix=600)
-    frame["chipb"]["mask"][299, :500] = 1
+    frame.chipb.mask[299, :500] = 1
     plugmap = _plugmap([1], ["HOT_STD"], [0])
     output = flux_calibrate(frame, plugmap)
-    assert "FLXPAR1" not in output["chipa"]["header"]
-    assert output["fluxcorr"][299] == 1
+    assert "FLXPAR1" not in output.chipa.header
+    assert output.metadata["fluxcorr"][299] == 1
 
 
 def test_missing_required_field_is_rejected():

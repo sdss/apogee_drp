@@ -1,7 +1,7 @@
 import numpy as np
 
 from apogee_drp.apred.visit.shift import LinePeak, dither_shift
-from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 
 
 def _chip(flux, peaks=None):
@@ -15,7 +15,7 @@ def _chip(flux, peaks=None):
 def _frame(fluxes, peaks=None):
     if peaks is None:
         peaks = [None, None, None]
-    return VisitFrame(*[_chip(flux, chip_peaks) for flux, chip_peaks in zip(fluxes, peaks)])
+    return Frame(*[_chip(flux, chip_peaks) for flux, chip_peaks in zip(fluxes, peaks)])
 
 
 def _shifted_spectra(nfiber=16, npix=320, offsets=(0.42, 0.42, 0.42), slope=0):

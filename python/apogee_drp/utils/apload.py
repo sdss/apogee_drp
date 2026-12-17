@@ -24,7 +24,8 @@ import sys
 import numpy as np
 import healpy as hp
 
-from ..apred import wave,sincint
+from ..apred import wave
+from . import sincint
 from . import spectra,yanny
 from .apspec import ApSpec
 from ..database import apogeedb
@@ -763,6 +764,75 @@ class ApLoad:
             header = hd[hdu].header
             hd.close()
             return data, header
+
+    def read(self, kind, num=None, chip=None, *, fields=None, download=False,
+             **kwargs):
+        """Read a pipeline file type into its datamodel container.
+
+        Parameters
+        ----------
+        kind : str
+            File type, as in :mod:`apogee_drp.datamodel.layouts` (``"2D"``,
+            ``"1D"``, ``"Cframe"``, ``"Visit"``, ``"Flux"``, ``"Wave"``,
+            ``"DailyWave"``, ``"Telluric"``, ...; an ``"ap"`` prefix is
+            allowed).
+        num : int or str, optional
+            Exposure or calibration number (the MJD for DailyWave).
+        chip : {'a', 'b', 'c'}, optional
+            Read only this chip.  By default, all chips of a per-chip file
+            type are read.
+        fields : sequence of str, optional, keyword-only
+            Read only these fields (see :func:`apogee_drp.datamodel.read_files`).
+        download : bool, optional, keyword-only
+            Download missing files when supported (not for DailyWave and
+            Telluric, whose names come from :mod:`apogee_drp.datamodel.products`).
+        **kwargs
+            Other :meth:`filename` arguments: ``plate``, ``mjd``, ``field``,
+            ``obj``, ...
+
+        Returns
+        -------
+        container, Frame or ChipSet
+            One container for one file (one chip, or a file type without
+            chips); a :class:`~apogee_drp.datamodel.Frame` (frame types) or
+            :class:`~apogee_drp.datamodel.ChipSet` (calibrations) for the
+            three chips.
+
+        Raises
+        ------
+        ValueError
+            For an unknown file type, a chip the file type doesn't have, or
+            ``download`` with DailyWave or Telluric.
+        FileNotFoundError
+            If a file is missing.
+
+        Examples
+        --------
+        >>> load = ApLoad(apred="daily", telescope="apo25m")        # doctest: +SKIP
+        >>> flux = load.read("Flux", 58140051)                      # doctest: +SKIP
+        >>> flux.chipb.throughput.shape                             # doctest: +SKIP
+        (300,)
+        >>> wave = load.read("Wave", 58190004, chip="a", fields=["wavelength"])  # doctest: +SKIP
+        """
+        from .. import datamodel as dm
+        lay = dm.layout(kind)
+        if num is not None:
+            kwargs["num"] = num
+        if chip is not None and (lay.chips is None or chip not in lay.chips):
+            raise ValueError(f"{lay.kind} has no chip {chip!r}")
+        if download:
+            if lay.kind in ("DailyWave", "Telluric"):
+                raise ValueError(f"download isn't supported for {lay.kind}")
+            chips = [None] if lay.chips is None else (
+                [chip] if chip is not None else list(lay.chips))
+            names = [self.allfile(lay.filename_root, chip=c, download=True,
+                                  **kwargs) for c in chips]
+        else:
+            names = dm.filenames(lay.kind, self, **kwargs)
+            if chip is not None:
+                names = [names[list(lay.chips).index(chip)]]
+        return dm.read_files(lay.kind, names[0] if len(names) == 1 else names,
+                             fields=fields)
 
     def frame(self, num, chip=None, *, download=False):
         """Load a processed APOGEE 2D exposure.
