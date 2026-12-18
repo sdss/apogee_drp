@@ -26,7 +26,8 @@ from astropy.io import ascii, fits
 from scipy import signal, interpolate
 from scipy.optimize import curve_fit, least_squares
 from scipy.special import erf, erfc
-from scipy.signal import medfilt, convolve, boxcar
+from scipy.signal import medfilt, convolve
+from scipy.signal.windows import boxcar
 from ..database import apogeedb
 from ..utils import apload, yanny, plan, info
 from ..plan import check
@@ -1180,7 +1181,7 @@ def save_apWave(pars,out=None,apred='daily',group=0,rows=np.arange(300),npoly=4,
             hdu.append(fits.ImageHDU(None))
         hdu[6].header['EXTNAME'] = 'WAVE ORIGINAL ALLPARS' 
         if len(frameinfo)>0:
-            ftable = np.zeros(len(frameinfo),dtype=np.dtype([('frame',np.str,8),('group',int),('dithpix',float)]))
+            ftable = np.zeros(len(frameinfo),dtype=np.dtype([('frame',str,8),('group',int),('dithpix',float)]))
             ftable['frame'] = frameinfo['num']
             ftable['group'] = frameinfo['group']
             ftable['dithpix'] = frameinfo['dithpix']
@@ -1222,7 +1223,7 @@ def findlines(frame,rows,waves,lines,out=None,verbose=False,estsig=2,plot=False)
     nlines = len(lines)
     nrows = len(rows)
     linestr = np.zeros(nlines*(nrows+1),dtype=[
-                       ('chip','i4'), ('row','i4'),('id',np.str,5),('wave',float), ('peak','f4'), ('xpix0','f4'),('pixel','f4'),
+                       ('chip','i4'), ('row','i4'),('id',str,5),('wave',float), ('peak','f4'), ('xpix0','f4'),('pixel','f4'),
                        ('pixelerr','f4'),('sigma','f4'),('yoffset','f4'),('dpixel','f4'), ('wave_found',float),
                        ('frameid','i4'),('failed','i4'),('dummy','i4')])
     # Chip loop

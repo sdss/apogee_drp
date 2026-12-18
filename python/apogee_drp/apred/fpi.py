@@ -357,7 +357,7 @@ def getfpiwave(fpilines,wcoef,fpipeaks,verbose=True):
         fpilines['wave'][ind] = wave.func_multi_poly(x,*wpars,npoly=4)
 
     # Final FPI line table, one row per unique FPI line
-    fpilinestr = np.zeros(len(fpipeaks),dtype=np.dtype([('id',int),('chip',np.str,10),('x',float),('height',float),
+    fpilinestr = np.zeros(len(fpipeaks),dtype=np.dtype([('id',int),('chip',str,10),('x',float),('height',float),
                                                         ('flux',float),('wave',float),('wsig',float),('nfiber',int)]))
     fpilinestr['id'] = np.arange(len(fpipeaks))+1
     # chip loop

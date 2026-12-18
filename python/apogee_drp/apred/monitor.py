@@ -3223,8 +3223,8 @@ def getQAcalStruct(data=None):
     nlines = 2
     nquad = 4
 
-    dt = np.dtype([('NAME',    np.str,30),
-                   ('MJD',     np.str,30),
+    dt = np.dtype([('NAME',    str,30),
+                   ('MJD',     str,30),
                    ('JD',      np.float64),
                    ('NFRAMES', np.int16),
                    ('NREAD',   np.int16),
@@ -3268,8 +3268,8 @@ def getQAdarkflatStruct(data=None):
     nchips = len(chips)
     nquad = 4
 
-    dt = np.dtype([('NAME',    np.str, 30),
-                   ('MJD',     np.str, 30),
+    dt = np.dtype([('NAME',    str, 30),
+                   ('MJD',     str, 30),
                    ('JD',      np.float64),
                    ('NFRAMES', np.int16),
                    ('NREAD',   np.int16),
@@ -3277,7 +3277,7 @@ def getQAdarkflatStruct(data=None):
                    ('QRTZ',    np.int16),
                    ('UNE',     np.int16),
                    ('THAR',    np.int16),
-                   ('EXPTYPE', np.str, 30),
+                   ('EXPTYPE', str, 30),
                    ('MEAN',    np.float32, (nquad,nchips)),
                    ('SIG',     np.float32, (nquad,nchips))])
 
@@ -3309,13 +3309,13 @@ def getExpStruct(data=None):
     nchips = len(chips)
 
     dt = np.dtype([('MJD',       np.int32),
-                   ('DATEOBS',   np.str, 30),
+                   ('DATEOBS',   str, 30),
                    ('JD',        np.float64),
                    ('NUM',       np.int32),
                    ('NFRAMES',   np.int16),
-                   ('IMAGETYP',  np.str, 30),
+                   ('IMAGETYP',  str, 30),
                    ('PLATEID',   np.int16),
-                   ('CARTID',    np.str, 5),
+                   ('CARTID',    str, 5),
                    ('RA',        np.float64),
                    ('DEC',       np.float64),
                    ('SEEING',    np.float32),
@@ -3323,7 +3323,7 @@ def getExpStruct(data=None):
                    ('QRTZ',      np.int16),
                    ('THAR',      np.int16),
                    ('UNE',       np.int16),
-                   ('FFS',       np.str, 30),
+                   ('FFS',       str, 30),
                    ('LN2LEVEL',  np.float32),
                    ('DITHPIX',   np.float32),
                    ('TRACEDIST', np.float32),
@@ -3358,10 +3358,10 @@ def getExpStruct(data=None):
 def getSciStruct(data=None):
     cols = data.columns.names
 
-    dt = np.dtype([('TELESCOPE', np.str, 6),
+    dt = np.dtype([('TELESCOPE', str, 6),
                    ('PLATE',     np.int32),
                    ('NREADS',    np.int32),
-                   ('DATEOBS',   np.str, 30),
+                   ('DATEOBS',   str, 30),
                    ('EXPTIME',   np.int32),
                    ('SECZ',      np.float64),
                    ('HA',        np.float64),
@@ -3369,8 +3369,8 @@ def getSciStruct(data=None):
                    ('SEEING',    np.float64),
                    ('FWHM',      np.float64),
                    ('GDRMS',     np.float64),
-                   ('CART',      np.str, 5),
-                   ('PLUGID',    np.str, 30),
+                   ('CART',      str, 5),
+                   ('PLUGID',    str, 30),
                    ('DITHER',    np.float64),
                    ('MJD',       np.int32),
                    ('IM',        np.int32),
@@ -3440,14 +3440,14 @@ def getSnrStruct(instrument=None, plsum=None):
     fiberid = data2['FIBERID']
     hdul.close()
 
-    dt = np.dtype([('SUMFILE',   np.str, 30),
+    dt = np.dtype([('SUMFILE',   str, 30),
                    ('IM',        np.int32),
-                   ('TELESCOPE', np.str, 6),
-                   ('FIELD',     np.str, 30),
+                   ('TELESCOPE', str, 6),
+                   ('FIELD',     str, 30),
                    ('PLATE',     np.int32),
                    ('MJD',       np.int32),
                    ('JD',        np.float64),
-                   ('DATEOBS',   np.str, 30),
+                   ('DATEOBS',   str, 30),
                    ('NREADS',    np.int32),
                    ('EXPTIME',   np.float64),
                    ('DITHER',    np.float64),
@@ -3466,8 +3466,8 @@ def getSnrStruct(instrument=None, plsum=None):
                    ('ALTSN',     np.float64, 3),
                    ('NSN',       np.int32),
                    ('SNRATIO',   np.float64),
-                   #('APOGEE_ID', np.str, 300)
-                   #('OBJTYPE',   np.str, 300)
+                   #('APOGEE_ID', str, 300)
+                   #('OBJTYPE',   str, 300)
                    ('HMAG',      np.float64, 300),
                    ('FIBERID',   np.int32, 300),
                    ('SNFIBER',   np.float64, (300, 3)),
@@ -3580,14 +3580,14 @@ def getSnrStruct2(data1=None, data2=None, iexp=None, field=None, sumfile=None):
     fiberid = data2['FIBERID']
     cols = data1.columns.names
 
-    dt = np.dtype([('SUMFILE',   np.str, 30),
+    dt = np.dtype([('SUMFILE',   str, 30),
                    ('IM',        np.int32),
-                   ('TELESCOPE', np.str, 6),
-                   ('FIELD',     np.str, 30),
+                   ('TELESCOPE', str, 6),
+                   ('FIELD',     str, 30),
                    ('PLATE',     np.int32),
                    ('MJD',       np.int32),
                    ('JD',        np.float64),
-                   ('DATEOBS',   np.str, 30),
+                   ('DATEOBS',   str, 30),
                    ('NREADS',    np.int32),
                    ('EXPTIME',   np.float64),
                    ('DITHER',    np.float64),
@@ -3606,8 +3606,8 @@ def getSnrStruct2(data1=None, data2=None, iexp=None, field=None, sumfile=None):
                    ('ALTSN',     np.float64, 3),
                    ('NSN',       np.int32),
                    ('SNRATIO',   np.float64),
-                   #('APOGEE_ID', np.str, 300)
-                   #('OBJTYPE',   np.str, 300)
+                   #('APOGEE_ID', str, 300)
+                   #('OBJTYPE',   str, 300)
                    ('HMAG',      np.float64, 300),
                    ('FIBERID',   np.int32, 300),
                    ('SNFIBER',   np.float64, (300, 3)),

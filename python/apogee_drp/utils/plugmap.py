@@ -180,7 +180,7 @@ def load(plugfile,verbose=False,fixfiberid=None):
         if len(bd)>0: fiberdata['fiberId'][bd]=286        
 
         # Add objType
-        fiberdata = dln.addcatcols(fiberdata,np.dtype([('objType',np.str,20)]))
+        fiberdata = dln.addcatcols(fiberdata,np.dtype([('objType',str,20)]))
         fiberdata['objType'] = 'OBJECT'   # default
         category = np.char.array(fiberdata['category'].astype(str)).upper()
         skyind, = np.where( (fiberdata['fiberId']>=0) & (fiberdata['spectrographId']==2) &

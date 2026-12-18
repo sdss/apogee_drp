@@ -1401,7 +1401,7 @@ def obj2coords(tmassname):
     ra *= 15     # convert to degrees
     # DEC: -7717269 = -71d 17m 26.9s
     dec = np.float64(name[9:11]) + np.float64(name[11:13])/60. + np.float64(name[13:])/10./3600.
-    dec *= np.float(name[8]+'1')  # dec sign
+    dec *= float(name[8]+'1')  # dec sign
 
     return ra,dec
 

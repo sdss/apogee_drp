@@ -277,7 +277,7 @@ def makesumfile2(telescope='lco25m',apred='daily', ndo=None):
                    ('LOGSNR_HMAG_COEF_1',     np.float64,2),
                    ('ZERO',                   np.float64),
                    ('ZERONORM',               np.float64),
-                   ('EXPTYPE',                np.str),
+                   ('EXPTYPE',                str),
                    ('DITHERPOS',              np.float64),
                    ('N_10pt0_11pt5',          np.int16),
                    ('FIBID',                  np.int16,300),
@@ -558,7 +558,7 @@ def loadframes(filename,hdulist,framenum,load=None,nfowler=2,chip=2,lastread=Non
     #for i in range(nfiles):
     #    base = os.path.basename(files[i])
     #    # apRaw-28190009-059.fits
-    #    readnum[i] = np.int(base[15:18])
+    #    readnum[i] = int(base[15:18])
     # If readnum input then only use reads up to that number
     if lastread is not None:
         gdf, = np.where(readnum <= int(lastread))
@@ -582,7 +582,7 @@ def loadframes(filename,hdulist,framenum,load=None,nfowler=2,chip=2,lastread=Non
     if nfiles<3:
         raise Exception("Not enough reads ("+str(nfiles)+")")
     if nfiles<(2*nfowler+1):
-        nfowler_use = np.int(np.floor((nfiles-1)/2.))
+        nfowler_use = int(np.floor((nfiles-1)/2.))
         print("Not enough reads ("+str(nfiles)+") for Nfowler="+str(nfowler)+".  Using "+str(nfowler_use)+" instead")
     #if nfiles<nfowler:
     #    raise Exception("Not enough reads ("+str(nfiles)+") for Nfowler="+str(nfowler))
@@ -655,7 +655,7 @@ def fowler(bframes,eframes):
     else:
         im_beg = np.array(bframes[0].im.copy(),dtype=float)*0
         for i in range(nbeg): im_beg += np.array(bframes[i].im.copy(),dtype=float)
-        im_beg /= np.float(nbeg)
+        im_beg /= float(nbeg)
     # End sample
     nend = len(eframes)
     if (nend==1):
@@ -663,7 +663,7 @@ def fowler(bframes,eframes):
     else:
         im_end = np.array(eframes[0].im.copy(),dtype=float)*0
         for i in range(nend): im_end += np.array(eframes[i].im.copy(),dtype=float)
-        im_end /= np.float(nend)
+        im_end /= float(nend)
     # The middle read will be used twice for 3 reads
     # Subtract beginning from end
     im = im_end - im_beg
@@ -715,7 +715,7 @@ def noisemodel(im,nreads,noise,gain):
     """
 
     # need nread, ngdreads, noise, gain
-    ngdreads = np.float(nreads-1)
+    ngdreads = float(nreads-1)
 
     ## READ NOISE
     #if n_elements(rdnoiseim) gt 0 then begin
@@ -730,7 +730,7 @@ def noisemodel(im,nreads,noise,gain):
     impos = im.copy()
     bad = (impos < 0)
     impos[bad] = 0
-    sample_noise = np.sqrt( 12*(ngdreads-1)/(np.float(nreads)*(ngdreads+1))*noise**2 + 6.*(ngdreads**2+1)/(5*ngdreads*(ngdreads+1))*impos*gain )
+    sample_noise = np.sqrt( 12*(ngdreads-1)/(float(nreads)*(ngdreads+1))*noise**2 + 6.*(ngdreads**2+1)/(5*ngdreads*(ngdreads+1))*impos*gain )
     sample_noise /= gain  # convert to ADU
 
     # Start the variance array
@@ -823,7 +823,7 @@ def boxextract(frame,tracestr,fibers=None,xlo=0,xhi=None):
     err = frame.err.copy().T
     nx,ny = flux.shape
     # Loop through the Fibers
-    ncol = np.int(xhi-xlo+1)
+    ncol = int(xhi-xlo+1)
     x = np.arange(xlo,xhi+1)
     nfibers = len(fibers)
     oflux = np.zeros((nfibers,ncol))
@@ -832,9 +832,9 @@ def boxextract(frame,tracestr,fibers=None,xlo=0,xhi=None):
         fwhm = tracestr['FWHM'][fibers[i]]
         coef = tracestr['COEF'][fibers[i]]
         ymid = np.polyval(coef[::-1],x)   # reverse order
-        ylo = np.int(np.min(np.floor(ymid-fwhm)))
+        ylo = int(np.min(np.floor(ymid-fwhm)))
         if ylo<0: ylo=0
-        yhi = np.int(np.max(np.ceil(ymid+fwhm)))
+        yhi = int(np.max(np.ceil(ymid+fwhm)))
         if yhi>(ny-1): yhi=ny-1
         num = yhi-ylo+1
 
@@ -940,9 +940,9 @@ def snrcat(spec,plugmap1=None,plugmap2=None,fps=False):
     """
 
     nfibers,npix = spec.flux.shape
-    dtype = np.dtype([('apogee_id',np.str,30),('catalogid',np.int),('ra',np.float64),('dec',np.float64),('hmag',np.float),
-                      ('objtype',np.str,30),('fiberid',np.int),('fiberindex',np.int),('flux',np.float),('err',np.float),
-                      ('snr',np.float)])
+    dtype = np.dtype([('apogee_id',str,30),('catalogid',int),('ra',np.float64),('dec',np.float64),('hmag',float),
+                      ('objtype',str,30),('fiberid',int),('fiberindex',int),('flux',float),('err',float),
+                      ('snr',float)])
     cat = np.zeros(nfibers,dtype=dtype)
 
     # Load the spectral data
@@ -1067,7 +1067,7 @@ apPlateSum-5815-56396.fits
 
     # Predicted S/N at end of exposure
     #  (S/N)^2 should scale with time
-    snr_predict = np.sqrt( snr_fid**2*np.float(nframes)/np.float(nreads) )
+    snr_predict = np.sqrt( snr_fid**2*float(nframes)/float(nreads) )
 
     # Calculate zeropoints from known H band mags.
     # Use a static zeropoint to calculate sky brightness.
@@ -1078,9 +1078,9 @@ apPlateSum-5815-56396.fits
     zerorms = mad(cat['hmag'][fiberobj] + (2.5 * np.log10(cat['flux'][fiberobj])))
     zeronorm = zero - (2.5 * np.log10(nreads))
 
-    dtype = np.dtype([('framenum',int),('read',int),('hmag_fid',np.float),('snr_fid',np.float),
-                      ('snr_fid_scale',float),('logsnr_hmag_coef_all',(np.float,2)),('logsnr_hmag_coef',(np.float,2)),
-                      ('snr_predict',np.float),('zero',float),('zeronorm',float)])
+    dtype = np.dtype([('framenum',int),('read',int),('hmag_fid',float),('snr_fid',float),
+                      ('snr_fid_scale',float),('logsnr_hmag_coef_all',(float,2)),('logsnr_hmag_coef',(float,2)),
+                      ('snr_predict',float),('zero',float),('zeronorm',float)])
     coefstr = np.zeros(1,dtype=dtype)
     coefstr['hmag_fid'] = hfid
     coefstr['snr_fid'] = snr_fid
@@ -1145,7 +1145,7 @@ def runquick(filename,hdulist=None,framenum=None,mjd=None,load=None,psfnums=None
     if load.telescope == 'lco25m' and imjd >= 59809: fps = True
 
     head = fits.getheader(filename)#eframes[0].head.copy()   # header of first read
-    nframes = np.int(head['NFRAMES'])
+    nframes = int(head['NFRAMES'])
     exptype = head['EXPTYPE']
     plateid = head['PLATEID']
     if exptype is None: exptype=''
