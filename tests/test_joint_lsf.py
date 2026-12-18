@@ -639,3 +639,97 @@ class TestFieldTolerance(unittest.TestCase):
         fields[5, 1] = 0.98
         with self.assertRaises(RuntimeError):
             _check_instrument_fields(fields)
+
+
+class ParallelFiberFitTests(unittest.TestCase):
+    """NativeLSFCalibration.fit(nproc=N) must give exactly the serial result."""
+
+    def _assert_same(self, a, b):
+        self.assertEqual(a.status, b.status)
+        self.assertEqual(list(a.models), list(b.models))
+        for fiber in a.models:
+            np.testing.assert_array_equal(
+                a.models[fiber].coefficients, b.models[fiber].coefficients
+            )
+            for chip in range(3):
+                np.testing.assert_array_equal(
+                    a.models[fiber].parameters(chip), b.models[fiber].parameters(chip)
+                )
+
+    def test_parallel_airglow_fit_matches_serial(self):
+        with TemporaryDirectory() as directory:
+            true, sky, fpi, sc, fc, peaks = synthetic_files(
+                Path(directory), sky_centers=np.arange(25.3, 495, 31.1)
+            )
+            kw = dict(line_catalog=sc, fibers=[21, 22, 23], degree=1, horder=5,
+                      fill_missing=False)
+            serial = NativeLSFCalibration.fit(sky, nproc=1, **kw)
+            parallel = NativeLSFCalibration.fit(sky, nproc=3, **kw)
+        self.assertEqual(serial.status[22], "OK")
+        self.assertNotEqual(serial.status[21], "OK")
+        self._assert_same(serial, parallel)
+
+    def test_parallel_joint_fit_matches_serial(self):
+        with TemporaryDirectory() as directory:
+            true, sky, fpi, sc, fc, peaks = synthetic_files(Path(directory))
+            kw = dict(line_catalog=sc, fibers=[21, 22], degree=1, horder=5,
+                      fill_missing=False, fpi_files=fpi, fpi_catalog=fc,
+                      fpi_options=dict(fpi_peak_table=peaks,
+                                       max_fpi_lines_per_chip=12, max_nfev=160))
+            serial = NativeLSFCalibration.fit(sky, nproc=1, **kw)
+            parallel = NativeLSFCalibration.fit(sky, nproc=2, **kw)
+        self.assertEqual(serial.status[22], "OK")
+        self._assert_same(serial, parallel)
+
+    def test_parallel_raise_names_the_failed_fiber(self):
+        with TemporaryDirectory() as directory:
+            true, sky, fpi, sc, fc, peaks = synthetic_files(Path(directory))
+            with self.assertRaisesRegex(RuntimeError, "Native LSF fiber 21"):
+                NativeLSFCalibration.fit(sky, line_catalog=sc, fibers=[21, 22],
+                                         degree=1, horder=5, fill_missing=False,
+                                         on_error="raise", nproc=2)
+            with self.assertRaises(ValueError):
+                NativeLSFCalibration.fit(sky, line_catalog=sc, fibers=[22], nproc=0)
+
+
+class WidthOutlierTests(unittest.TestCase):
+    """reject_width_outliers removes a fiber much broader than its neighbors."""
+
+    def test_broad_fiber_is_rejected_and_filled(self):
+        from dataclasses import replace
+        with TemporaryDirectory() as directory:
+            true, sky, fpi, sc, fc, peaks = synthetic_files(
+                Path(directory), sky_centers=np.arange(25.3, 495, 31.1)
+            )
+            fit = NativeLSFCalibration.fit(
+                sky, line_catalog=sc, fibers=[22], degree=1, horder=5,
+                fill_missing=False,
+            )
+            base = fit.models[22]
+            models = {}
+            for f in range(10, 21):
+                c = base.coefficients.copy()
+                c[0, 0] *= 1 + 0.002 * (f - 15)   # small, smooth variation
+                models[f] = replace(base, coefficients=c,
+                                    diagnostics=dict(base.diagnostics))
+            broad = models[15].coefficients.copy()
+            broad[0] *= 1.5
+            broad[-1] *= 1.5
+            models[15] = replace(models[15], coefficients=broad)
+            cal = NativeLSFCalibration(models, {f: "OK" for f in models}, {})
+            rejected = cal.reject_width_outliers(0.25, neighbors=3)
+            self.assertEqual(rejected, [15])
+            self.assertTrue(cal.status[15].startswith("WIDTH_OUTLIER"))
+            self.assertNotIn(15, cal.models)
+            self.assertIn(15, cal.provenance["width_outliers"]["rejected"])
+            cal.fill_missing([15], neighbors=3, check_peaks=False)
+            self.assertTrue(cal.status[15].startswith("FILLED_"))
+            # Filled from the neighbors: close to the unperturbed width.
+            np.testing.assert_allclose(
+                cal.models[15].coefficients[0, 0], base.coefficients[0, 0],
+                rtol=0.03)
+            # A 5% excursion is kept
+            cal2 = NativeLSFCalibration(dict(models), {f: "OK" for f in models}, {})
+            mild = models[15].coefficients.copy() / 1.5 * 1.05
+            cal2.models[15] = replace(models[15], coefficients=mild)
+            self.assertEqual(cal2.reject_width_outliers(0.25, neighbors=3), [])

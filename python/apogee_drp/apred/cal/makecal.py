@@ -884,8 +884,12 @@ def lsf(name: str, context: CalibrationContext) -> None:
         multiwave(waveid, deps)
     if row["psfid"] and not context.load.product_exists("psf", int(row["psfid"])):
         psf(int(row["psfid"]), deps)
+    # Optional fpiid column: FPI exposure for the joint airglow+FPI fit.
+    fpiid = int(row["fpiid"]) if "fpiid" in row.dtype.names else 0
     build_lsf(
         frames, context.calid(calibrations, "multiwaveid", "waveid"),
+        fpiid=fpiid if fpiid > 0 else None,
+        native_nproc=int(context.option("nproc", os.environ.get("SLURM_CPUS_ON_NODE", 1))),
         darkid=calibrations.get("darkid"),
         flatid=calibrations.get("flatid"), psfid=row["psfid"],
         fiberid=calibrations.get("fiberid"), full=context.full,

@@ -14,7 +14,7 @@ from apogee_drp.utils.native_lsf import NativeLSFCalibration
 
 
 class GlobalBuilderTests(unittest.TestCase):
-    def _check_builder(self, fpiid=None, shared=False):
+    def _check_builder(self, fpiid=None, shared=False, fiber_major=False):
         # Execute the real builder source, substituting only the site loader,
         # raw-exposure preparation and product lock. Numerical modules are real.
         path = Path(__file__).parents[1] / "python/apogee_drp/apred/cal/lsf.py"
@@ -54,13 +54,17 @@ class GlobalBuilderTests(unittest.TestCase):
                     ]
                 ).writeto(p)
 
+            # The loader may return [pixel, fiber] or, as apload does at
+            # Utah, [fiber, pixel]; the builder must accept both.
+            shape = (300, 64) if fiber_major else (64, 300)
+
             def spectrum(frame):
                 return {
                     c: dict(
                         header=fits.Header({"DITHPIX": 0.5}),
-                        flux=np.ones((64, 300)) * frame,
-                        err=np.ones((64, 300)) * 2,
-                        mask=np.zeros((64, 300), int),
+                        flux=np.ones(shape) * frame,
+                        err=np.ones(shape) * 2,
+                        mask=np.zeros(shape, int),
                     )
                     for c in "abc"
                 }
@@ -111,6 +115,7 @@ class GlobalBuilderTests(unittest.TestCase):
                     for path in kwargs["fpi_files"]:
                         with fits.open(path) as h:
                             np.testing.assert_array_equal(h[1].data, 3.0)
+                            assert h[1].data.shape == (300, 64)
                             assert h[4].data.shape == (300, 64)
                             assert h[5].data.shape == (300, 14)
                 return cal
@@ -148,6 +153,10 @@ class GlobalBuilderTests(unittest.TestCase):
 
     def test_builder_processes_fpi_exposures_and_supplies_native_data(self):
         self._check_builder(fpiid=[3])
+
+    def test_builder_accepts_fiber_major_spectra_for_sky_and_fpi(self):
+        # apload.spectrum returns [fiber, pixel] (300, 2048) arrays.
+        self._check_builder(fpiid=[3], fiber_major=True)
 
     def test_builder_forwards_shared_source_option(self):
         self._check_builder(fpiid=[3], shared=True)

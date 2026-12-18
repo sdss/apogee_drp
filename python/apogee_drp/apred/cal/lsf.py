@@ -1032,7 +1032,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
               native_fill_neighbors=5, native_check_filled_peaks=True,
               native_sigma_options=None, fpiid=None, fpi_files=None,
               fpi_catalog=None, fpi_options=None, fpi_fallback="airglow",
-              fpi_shared=False):
+              fpi_shared=False, native_nproc=1):
     """Build an APOGEE LSF calibration (apLSF) from sky or lamp exposures.
 
     Python replacement for IDL ``mklsf.pro``.  ``makecal("lsf", lsfid)``
@@ -1164,6 +1164,9 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
     fpi_shared : bool, optional, keyword-only
         Fit one etalon width and common FPI wavelengths for all fibers.
         Needs a single FPI exposure.  Default False.
+    native_nproc : int, optional, keyword-only
+        Global fit: processes for the independent per-fiber fits.  Same
+        result as serial.  Default 1.
 
     Returns
     -------
@@ -1281,12 +1284,12 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 # solution shifted to the sky lines (process(..., skywave=True)),
                 # as IDL mklsf uses.
                 onedfile = load.filename("1D", num=frames[0], mjd=load.cmjd(frames[0]))
+                def _fiber_pixel(array):
+                    # [fiber, pixel], whichever way the loader returns it
+                    array = np.asarray(array)
+                    return array.T if array.shape[0] != 300 else array
                 for chip in CHIPS:
                     wavefile = onedfile.replace("1D-", "1D-" + chip + "-")
-                    def _fiber_pixel(array):
-                        # [fiber, pixel], whichever way the loader returns it
-                        array = np.asarray(array)
-                        return array.T if array.shape[0] != 300 else array
                     combined = combine_frames([
                         dict(header=sp[chip]["header"],
                              flux=_fiber_pixel(sp[chip]["flux"]),
@@ -1321,9 +1324,9 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                             [
                                 dict(
                                     header=sp[chip]["header"],
-                                    flux=sp[chip]["flux"].T,
-                                    err=sp[chip]["err"].T,
-                                    mask=sp[chip]["mask"].T,
+                                    flux=_fiber_pixel(sp[chip]["flux"]),
+                                    err=_fiber_pixel(sp[chip]["err"]),
+                                    mask=_fiber_pixel(sp[chip]["mask"]),
                                 )
                                 for sp in fpi_spectra
                             ]
@@ -1359,7 +1362,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                     sigma_options=native_sigma_options,
                     fpi_files=fpi_inputs, fpi_catalog=fpi_catalog,
                     fpi_options=joint_options, fpi_fallback=fpi_fallback,
-                    fpi_shared=fpi_shared)
+                    fpi_shared=fpi_shared, nproc=native_nproc)
                 calibration.provenance.update(
                     exposures=frames, waveid=str(waveid), apred=apred,
                     telescope=telescope, fpi_exposures=fpi_frames)

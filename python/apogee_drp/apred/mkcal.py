@@ -150,11 +150,13 @@ def readcal(calfile):
     dtdict['multiwave'] = np.dtype([('mjd1',int),('mjd2',int),('name',np.str,50),('frames',np.str,1000)])
     
     # -- LSF --
-    #  mjd1, mjd2, name, frames, psfid
+    #  mjd1, mjd2, name, frames, psfid[, fpiid]
     #  lsf 55800 56130 03430016 03430016 03430020
-    #  lsf 56130 56512 07510018 07510018 07510022
+    #  lsf 60916 99999 53780015 53780015 53780002 53780008
+    #  fpiid (optional): FPI exposure for the joint airglow+FPI fit; 0 or
+    #  missing means airglow lines only.
     dtdict['lsf'] = np.dtype([('mjd1',int),('mjd2',int),('name',np.str,50),('frames',np.str,100),
-                               ('psfid',int)])
+                               ('psfid',int),('fpiid',int)])
     # -- Det --
     #  mjd1, mjd2, name, linid
     #  det        99999 99999 55640     0
