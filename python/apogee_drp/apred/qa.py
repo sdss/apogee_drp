@@ -33,7 +33,8 @@ import matplotlib.colors as mplcolors
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
 from mpl_toolkits.axes_grid1.colorbar import colorbar
 from scipy.signal import medfilt2d as ScipyMedfilt2D
-from scipy.signal import medfilt, convolve, boxcar, argrelextrema, find_peaks
+from scipy.signal import medfilt, convolve, argrelextrema, find_peaks
+from scipy.signal.windows import boxcar
 from scipy.optimize import curve_fit
 from scipy import interpolate
 import datetime
@@ -604,10 +605,10 @@ def makePlateSum(load=None, telescope=None, ims=None, imsReduced=None, plate=Non
     mjd1 = 0.
 
     # FITS table structure.
-    dt = np.dtype([('TELESCOPE', np.str, 6),
+    dt = np.dtype([('TELESCOPE', str, 6),
                    ('PLATE',     np.int32),
                    ('NREADS',    np.int32),
-                   ('DATEOBS',   np.str, 30),
+                   ('DATEOBS',   str, 30),
                    ('EXPTIME',   np.int32),
                    ('SECZ',      np.float64),
                    ('HA',        np.float64),
@@ -615,8 +616,8 @@ def makePlateSum(load=None, telescope=None, ims=None, imsReduced=None, plate=Non
                    ('SEEING',    np.float64),
                    ('FWHM',      np.float64),
                    ('GDRMS',     np.float64),
-                   ('CART',      np.str, 30),
-                   ('PLUGID',    np.str, 30),
+                   ('CART',      str, 30),
+                   ('PLUGID',    str, 30),
                    ('DITHER',    np.float64),
                    ('MJD',       np.int32),
                    ('IM',        np.int32),
@@ -4501,8 +4502,8 @@ def makeCalFits(load=None, ims=None, types=None, mjd=None, instrument=None, clob
         nfibers = len(fibers)
 
         # Make output structure.
-        dt = np.dtype([('NAME',    np.str,30),
-                       ('MJD',     np.str,30),
+        dt = np.dtype([('NAME',    str,30),
+                       ('MJD',     str,30),
                        ('JD',      np.float64),
                        ('NFRAMES', np.int16),
                        ('NREAD',   np.int16),
@@ -4639,8 +4640,8 @@ def makeDarkFits(load=None, ims=None, mjd=None, instrument=None, clobber=None):
         nquad = 4
 
         # Make output structure.
-        dt = np.dtype([('NAME',    np.str, 30),
-                       ('MJD',     np.str, 30),
+        dt = np.dtype([('NAME',    str, 30),
+                       ('MJD',     str, 30),
                        ('JD',      np.float64),
                        ('NFRAMES', np.int16),
                        ('NREAD',   np.int16),
@@ -4648,7 +4649,7 @@ def makeDarkFits(load=None, ims=None, mjd=None, instrument=None, clobber=None):
                        ('QRTZ',    np.int16),
                        ('UNE',     np.int16),
                        ('THAR',    np.int16),
-                       ('EXPTYPE', np.str, 30),
+                       ('EXPTYPE', str, 30),
                        ('MEAN',    np.float64, (nquad,nchips)),
                        ('SIG',     np.float64, (nquad,nchips))])
 
@@ -4728,11 +4729,11 @@ def makeExpFits(instrument=None, apodir=None, apred=None, load=None, mjd=None, c
 
         # Make output structure.
         dt = np.dtype([('MJD',       np.int32),
-                       ('DATEOBS',   np.str, 30),
+                       ('DATEOBS',   str, 30),
                        ('JD',        np.float64),
                        ('NUM',       np.int32),
                        ('NFRAMES',   np.int16),
-                       ('IMAGETYP',  np.str, 30),
+                       ('IMAGETYP',  str, 30),
                        ('PLATEID',   np.int16),
                        ('CARTID',    np.int16),
                        ('RA',        np.float64),
@@ -4742,7 +4743,7 @@ def makeExpFits(instrument=None, apodir=None, apred=None, load=None, mjd=None, c
                        ('QRTZ',      np.int16),
                        ('THAR',      np.int16),
                        ('UNE',       np.int16),
-                       ('FFS',       np.str, 30),
+                       ('FFS',       str, 30),
                        ('LN2LEVEL',  np.float32),
                        ('DITHPIX',   np.float32),
                        ('TRACEDIST', np.float32),

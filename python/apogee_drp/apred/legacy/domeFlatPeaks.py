@@ -27,7 +27,8 @@ import matplotlib.ticker as ticker
 import matplotlib.colors as mplcolors
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
 from mpl_toolkits.axes_grid1.colorbar import colorbar
-from scipy.signal import medfilt, convolve, boxcar, argrelextrema, find_peaks
+from scipy.signal import medfilt, convolve, argrelextrema, find_peaks
+from scipy.signal.windows import boxcar
 
 ###################################################################################################
 def FindAllPeaks(apred='daily', telescope='apo25m', medianrad=100, mjdstart=None):
@@ -75,7 +76,7 @@ def FindAllPeaks(apred='daily', telescope='apo25m', medianrad=100, mjdstart=None
     dt = np.dtype([('PSFID',           np.int32),
                    ('PLATEID',         np.int32),
                    ('CARTID',          np.int16),
-                   ('DATEOBS',         np.str, 23),
+                   ('DATEOBS',         str, 23),
                    ('MJD',             np.int32),
                    ('EXPTIME',         np.float64),
                    ('NREAD',           np.int16),
@@ -272,7 +273,7 @@ def FindFiberPeaks(apred='daily', telescope='apo25m', medianrad=100, mjdstart=No
     dt = np.dtype([('PSFID',           np.int32),
                    ('PLATEID',         np.int32),
                    ('CARTID',          np.int16),
-                   ('DATEOBS',         np.str, 23),
+                   ('DATEOBS',         str, 23),
                    ('MJD',             np.int32),
                    ('EXPTIME',         np.float64),
                    ('NREAD',           np.int16),

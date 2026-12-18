@@ -1176,7 +1176,7 @@ def create_sumfiles_mjd(apred,telescope,mjd5,logger=None):
 
     # rv_components can sometimes be an object type
     if len(allvisitmjd)>0:
-        if allvisitmjd.dtype['rv_components'] == np.object:
+        if allvisitmjd.dtype['rv_components'] == object:
             allvisitmjd = Table(allvisitmjd)
             allvisitmjd['rv_components'] = np.zeros(len(allvisitmjd),dtype=np.dtype((np.float32,3)))    
     allvisitfile = load.filename('allVisit').replace('.fits','-'+telescope+'.fits')
@@ -1443,7 +1443,7 @@ def create_sumfiles(apred,telescope,mjd5=None,maxmjd=None,logger=None):
         logger.info(str(nustars)+' of '+str(len(np.unique(visit['apogee_id'])))+' stars left')
         
     # rv_components can sometimes be an object type
-    if allvisit.dtype['rv_components'] == np.object:
+    if allvisit.dtype['rv_components'] == object:
         allvisit = Table(allvisit)
         allvisit['rv_components'] = np.zeros(len(allvisit),dtype=np.dtype((np.float32,3)))
     allvisitfile = load.filename('allVisit')#.replace('.fits','-'+telescope+'.fits')
@@ -1583,7 +1583,7 @@ def create_sumfiles_carton(apred,telescope,carton,logger=None):
     #cols = ','.join(vcols+rvcols)        
     #allvisit = db.query('visit_latest',cols=cols,where="apred_vers='"+apred+"' and telescope='"+telescope+"'")
     # rv_components can sometimes be an object type
-    if allvisit.dtype['rv_components'] == np.object:
+    if allvisit.dtype['rv_components'] == object:
         allvisit = Table(allvisit)
         allvisit['rv_components'] = np.zeros(len(allvisit),dtype=np.dtype((np.float32,3)))
     allvisitfile = load.filename('allVisit')#.replace('.fits','-'+telescope+'.fits')

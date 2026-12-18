@@ -1182,11 +1182,11 @@ def tellfitstats1(outfile='tellfitstats3.fits', mjdstart=59146, mjdstop=59647,
 
         # Structure for exposure level info
         dt = np.dtype([('EXPNUM',       np.int32),
-                       ('FIELD',        np.str, 30),
+                       ('FIELD',        str, 30),
                        ('PLATE',        np.int32),
                        ('MJD',          np.int32),
                        ('JD',           np.float64),
-                       ('DATEOBS',      np.str, 30),
+                       ('DATEOBS',      str, 30),
                        ('SEEING',       np.float64),
                        ('ZERO',         np.float64),
                        ('MOONDIST',     np.float64),
@@ -1226,7 +1226,7 @@ def tellfitstats1(outfile='tellfitstats3.fits', mjdstart=59146, mjdstop=59647,
         out = np.zeros(nexp, dtype=dt)
 
         # Structure for individual star level info
-        dtstar = np.dtype([('APOGEE_ID', np.str, 18),
+        dtstar = np.dtype([('APOGEE_ID', str, 18),
                            ('RA',        np.float64),
                            ('DEC',       np.float64),
                            ('ETA',       np.float64),
@@ -1235,11 +1235,11 @@ def tellfitstats1(outfile='tellfitstats3.fits', mjdstart=59146, mjdstop=59647,
                            ('HMAG',      np.float64),
                            ('KMAG',      np.float64),
                            ('EXPNUM',    np.int32),
-                           ('FIELD',     np.str, 30),
+                           ('FIELD',     str, 30),
                            ('PLATE',     np.int32),
                            ('MJD',       np.int32),
                            ('JD',        np.float64),
-                           ('DATEOBS',   np.str, 30),
+                           ('DATEOBS',   str, 30),
                            ('SEEING',    np.float64),
                            ('ZERO',      np.float64),
                            ('MOONDIST',  np.float64),
@@ -3500,7 +3500,7 @@ def rvparams(allv4=None, allv5=None, remake=False, restrict=False):
         ngd = len(gdIDs)
         print(ngd)
 
-        dt = np.dtype([('APOGEE_ID', np.str, 18),
+        dt = np.dtype([('APOGEE_ID', str, 18),
                        ('JMAG',      np.float64),
                        ('HMAG',      np.float64),
                        ('KMAG',      np.float64),

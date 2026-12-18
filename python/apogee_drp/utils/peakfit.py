@@ -18,7 +18,8 @@ import matplotlib.pyplot as plt
 import os
 from scipy.optimize import curve_fit
 from scipy.special import erf, erfc
-from scipy.signal import medfilt, convolve, boxcar, argrelextrema
+from scipy.signal import medfilt, convolve, argrelextrema
+from scipy.signal.windows import boxcar
 from scipy.ndimage import median_filter
 from dlnpyutils import utils as dln
 

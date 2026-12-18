@@ -388,8 +388,8 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
     planfiles = apogeedrp.makeplanfiles(load,[mjd5],slurm,clobber=True,logger=rootLogger)        
     nplanfiles = len(planfiles)
     # Start entry in daily_status table
-    daycat = np.zeros(1,dtype=np.dtype([('mjd',int),('telescope',(np.str,10)),('nplanfiles',int),
-                                        ('nexposures',int),('begtime',(np.str,50)),('success',bool)]))
+    daycat = np.zeros(1,dtype=np.dtype([('mjd',int),('telescope',(str,10)),('nplanfiles',int),
+                                        ('nexposures',int),('begtime',(str,50)),('success',bool)]))
     daycat['mjd'] = mjd5
     daycat['telescope'] = telescope
     daycat['nplanfiles'] = len(planfiles)
@@ -447,8 +447,8 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
     apogeedrp.runqa(load,[mjd5],slurm,clobber=clobber,logger=rootLogger)
 
     # Update daily_status table
-    daycat = np.zeros(1,dtype=np.dtype([('pk',int),('mjd',int),('telescope',(np.str,10)),('nplanfiles',int),
-                                        ('nexposures',int),('begtime',(np.str,50)),('endtime',(np.str,50)),('success',bool)]))
+    daycat = np.zeros(1,dtype=np.dtype([('pk',int),('mjd',int),('telescope',(str,10)),('nplanfiles',int),
+                                        ('nexposures',int),('begtime',(str,50)),('endtime',(str,50)),('success',bool)]))
     daycat['mjd'] = mjd5
     daycat['telescope'] = telescope
     daycat['nplanfiles'] = len(planfiles)
