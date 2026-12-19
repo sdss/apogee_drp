@@ -569,3 +569,37 @@ def test_iterate_row_fit_single_group_matches_numeric_jacobian_fit():
     wnum = func_multi_poly_loop(x, *pnum)
     # wavelength agreement far below 0.01 km/s (~5e-4 A at 16000 A)
     assert np.max(np.abs(wnew - wnum)) < 5e-5
+
+
+def _single_group_row_table(npoly=4, seed=11):
+    """Lines table with one row whose lines all come from group 3."""
+    x, truth = make_multi_poly_problem(ngroup=1, nlines=300, npoly=npoly, seed=seed)
+    truth[npoly + 1] = 0.0
+    lines = np.zeros(x.shape[1], dtype=[('row', int), ('peak', float), ('pixel', float),
+                                        ('bad', int), ('chip', int), ('group', int),
+                                        ('wave', float)])
+    lines['row'] = 7
+    lines['peak'] = 1000.
+    lines['pixel'] = x[0]
+    lines['chip'] = x[1]
+    lines['group'] = 3
+    lines['wave'] = func_multi_poly_loop(x, *truth)
+    return lines, truth
+
+
+def test_fit_row_single_group_in_multigroup_run_uses_single_group_start():
+    lines, truth = _single_group_row_table()
+    npoly, maxgroup = 4, 5
+    initpars1 = truth + np.array([0, 0, 1e-4, 0.3, 0.5, 0, -0.5])
+    # initpars of a multi-group run: npoly+3*maxgroup parameters
+    initpars = np.concatenate([initpars1[:npoly], np.tile(initpars1[npoly:], maxgroup)])
+    frameinfo = np.zeros(2, dtype=[('num', int), ('group', int)])
+    rowfit = wave._fit_row(lines, 7, frameinfo, npoly, 3, False, False, initpars, initpars1)
+    assert rowfit['ngroup'] == 1
+    assert len(rowfit['pars']) == npoly + 3
+    assert np.all(rowfit['popt'] != 0) or rowfit['popt'][npoly + 1] == 0
+    assert np.abs(rowfit['res']).max() < 1e-4
+    # a previous single-group solution is still used as the start
+    rowfit2 = wave._fit_row(lines, 7, frameinfo, npoly, 3, False, False,
+                            rowfit['pars'], initpars1)
+    np.testing.assert_allclose(rowfit2['pars'], rowfit['pars'], rtol=1e-10, atol=1e-10)

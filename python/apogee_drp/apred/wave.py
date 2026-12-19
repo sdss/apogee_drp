@@ -1010,8 +1010,15 @@ def _fit_row(linestr,row,frameinfo,npoly,reject,test,verbose,initpars,initpars1)
         pars = np.zeros(npars)
         pars[:npoly] = pars0[:npoly]
         for igroup in range(ngroup): pars[npoly+igroup*3:npoly+(igroup+1)*3] = pars0[npoly:npoly+3]
-    else :
+    elif initpars is not None and len(initpars) == npoly+3 :
+        # previous good single-group solution
         pars = copy.copy(initpars)
+    else :
+        # A row with lines from only one group in a multi-group fit: initpars
+        #  holds npoly+3*maxgroup (or another row's multi-group) parameters,
+        #  which func_multi_poly would misread as a polynomial of the wrong
+        #  order.  Start from the single-group guess instead.
+        pars = copy.copy(initpars1)
 
     pars,popt,res,gd = _iterate_row_fit(x,y,pars,npoly,reject,test=test,verbose=verbose,
                                         row=row,pars0=pars0)
