@@ -1,6 +1,8 @@
 """Fit shared polynomial LSFs directly to extracted calibration emission lines.
 
-All three native detectors are fitted in a common log-wavelength coordinate.
+Coordinate units come from LineWindows. The native-pixel fitter joins detector
+pixels using measured chip offsets; the retained wavelength-based alternative
+uses a common logarithmic wavelength coordinate.
 Native pixel edges, masks, uncertainties, OH doublets and independent line
 centers/amplitudes/backgrounds are retained. This is an experimental calibration
 comparison; it does not automatically replace existing survey calibrations.
@@ -162,7 +164,7 @@ class LineWindows:
 
 
 def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_snr=15.0,
-                             line_catalog=None, min_lines_per_chip=6):
+                             line_catalog=None, min_lines_per_chip=6, wavelength_files=None):
     """Select clean, isolated line windows using the original saved line list.
 
     Uses paired flux/error/mask/wavelength arrays in each ap1D file. The saved
@@ -192,6 +194,11 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
         Line list (e.g. the airglow list).  Give this or ``saved_fit``.
     min_lines_per_chip : int, optional
         Fewest lines needed on each chip.  Default 6.
+    wavelength_files : sequence of str, optional
+        Three files whose wavelengths are used instead of those of ``files``,
+        for exposures without them (arc lamps): ap1D files (HDU 4) or apWave
+        files (the WAVELENGTH extension, e.g. the arc's own solution).
+        Default: the wavelengths in ``files``.
 
     Returns
     -------
@@ -221,12 +228,20 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
     row = 300 - int(fiber)
     all_values = []
     metadata = []
+    if wavelength_files is not None and len(wavelength_files) != len(files):
+        raise ValueError("Give one wavelength file per chip")
     for chip, path in enumerate(files):
         with fits.open(path) as h:
             f = np.array(h[1].data[row], float)
             e = np.array(h[2].data[row], float)
             mask = np.array(h[3].data[row], np.uint32)
-            wave = np.array(h[4].data[row], float)
+            if wavelength_files is None:
+                wave = np.array(h[4].data[row], float)
+        if wavelength_files is not None:
+            with fits.open(wavelength_files[chip]) as h:
+                # An ap1D file (HDU 4) or an apWave file (WAVELENGTH extension).
+                hdu = h["WAVELENGTH"] if "WAVELENGTH" in h else h[4]
+                wave = np.array(hdu.data[row], float)
         if not np.isfinite(wave).all() or np.any(wave <= 0):
             raise ValueError(f"Invalid wavelength solution for chip {chip}, fiber {fiber}")
         logmap = CubicSpline(np.arange(len(wave)), np.log10(wave))
@@ -509,10 +524,11 @@ def project_lines(profile, lines, derivatives=None):
     parameters. Thus the nonlinear optimizer only handles LSF fields and line
     centers; amplitudes/backgrounds do not increase its parameter dimension.
     """
-    inv = np.where(lines.valid, 1 / lines.error, 0.0)
+    inv = np.zeros_like(lines.error, dtype=float)
+    np.divide(1.0, lines.error, out=inv, where=lines.valid)
     x = lines.x / max(float(np.max(np.abs(lines.x))), 1.0)
     design = np.stack([profile, np.ones_like(profile), x], axis=-1) * inv[..., None]
-    y = lines.flux * inv
+    y = np.where(lines.valid, lines.flux, 0.0) * inv
     normal = np.einsum("ijk,ijl->ikl", design, design)
     inverse = np.linalg.inv(normal)
     coefficients = np.einsum("ijk,ik->ij", inverse, np.einsum("ijk,ij->ik", design, y))
@@ -538,7 +554,17 @@ def project_lines(profile, lines, derivatives=None):
     return residual, projected, coefficients
 
 
-def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory=None):
+def fit_native_polynomial(
+    lines,
+    degree=2,
+    horder=5,
+    max_nfev=160,
+    model_factory=None,
+    extra_initial=None,
+    extra_bounds=None,
+    extra_prior=None,
+    check_points=None,
+):
     """Fit measured line bins with one shared polynomial LSF and free centers.
 
     The coordinate units come from LineWindows. The default model is the
@@ -547,6 +573,15 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
     Uses only lines marked train. Validation lines are assessed separately by
     fitting their own center/amplitude/background while keeping the LSF fixed.
     Native uncertainties are not rescaled to force chi-square to unity.
+    extra_initial/extra_bounds optionally add shared source parameters after
+    the instrument coefficients. The custom model's profile Jacobian must
+    provide the matching extra columns, before the per-line center derivative.
+    extra_prior is an optional (mean,sigma) constraint for one such parameter.
+    check_points optionally replaces the grid on which the soft physical-field
+    constraints are applied (default: 160 points from the first to the last
+    line); pass the grid a later field check uses, so both agree.
+    Its reported linearized error marginalizes over the fitted nuisance values
+    within the adopted model; intrinsic-profile/systematic errors are excluded.
 
     Parameters
     ----------
@@ -583,14 +618,31 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
     coefs[-1, 0] = 4.0
     factory = NativePolynomialLSF if model_factory is None else model_factory
     model = factory(coefs, origin, scale, horder, {})
-    nshared = coefs.size
+    ncoefs = coefs.size
+    extra_initial = np.asarray([] if extra_initial is None else extra_initial, float)
+    nextra = len(extra_initial)
+    if nextra and extra_bounds is None:
+        raise ValueError("Bounds required for extra source parameters")
+    if extra_prior is not None:
+        if (
+            nextra != 1
+            or len(extra_prior) != 2
+            or not np.isfinite(extra_prior).all()
+            or extra_prior[1] <= 0
+        ):
+            raise ValueError("Source prior must be a finite (mean,positive sigma) pair")
+    nshared = ncoefs + nextra
     nline = len(data.centers)
     coverage = lines.provenance.get("files", [])
     qlo = min([lines.centers.min()] + [r["q_min"] for r in coverage if "q_min" in r])
     qhi = max([lines.centers.max()] + [r["q_max"] for r in coverage if "q_max" in r])
     # Constrain the model over complete detector coverage, including regions
     # between the outermost calibration lines and the detector boundaries.
-    qcheck = np.linspace(qlo, qhi, 160)
+    qcheck = (
+        np.linspace(qlo, qhi, 160)
+        if check_points is None
+        else np.asarray(check_points, float)
+    )
     vcheck = cheb.chebvander((qcheck - origin) / scale, degree)
     cache = {}
 
@@ -600,7 +652,9 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
         """
         if "x" in cache and np.array_equal(cache["x"], parameters):
             return cache["r"], cache["j"]
-        model.coefficients = parameters[:nshared].reshape(coefs.shape)
+        model.coefficients = parameters[:ncoefs].reshape(coefs.shape)
+        if nextra:
+            model.extra = parameters[ncoefs:nshared]
         shift = parameters[nshared:]
         field = model.fields(qcheck)
         constraint = np.array(
@@ -634,10 +688,15 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
             [
                 jac,
                 np.column_stack(
-                    [pj.reshape(-1, nshared), np.zeros((penalty.size, nline))]
+                    [pj.reshape(-1, ncoefs), np.zeros((penalty.size, nextra + nline))]
                 ),
             ]
         )
+        if extra_prior is not None:
+            prior_row = np.zeros((1, nshared + nline))
+            prior_row[0, ncoefs] = 1 / extra_prior[1]
+            r = np.r_[r, (parameters[ncoefs] - extra_prior[0]) / extra_prior[1]]
+            j = np.vstack([j, prior_row])
         cache.update(x=parameters.copy(), r=r, j=j)
         return r, j
 
@@ -648,14 +707,14 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
     low[-1], high[-1] = -10, 10
     low[-1, 0], high[-1, 0] = 0.5, 15.0
     low[-2], high[-2] = -0.4, 0.4
-    initial = np.r_[coefs.ravel(), np.zeros(nline)]
+    initial = np.r_[coefs.ravel(), extra_initial, np.zeros(nline)]
     result = least_squares(
         lambda x: evaluate(x)[0],
         initial,
         jac=lambda x: evaluate(x)[1],
         bounds=(
-            np.r_[low.ravel(), np.full(nline, -0.8)],
-            np.r_[high.ravel(), np.full(nline, 0.8)],
+            np.r_[low.ravel(), extra_bounds[0] if nextra else [], np.full(nline, -0.8)],
+            np.r_[high.ravel(), extra_bounds[1] if nextra else [], np.full(nline, 0.8)],
         ),
         x_scale="jac",
         max_nfev=max_nfev,
@@ -665,7 +724,9 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
     )
     if not result.success:
         raise RuntimeError(result.message)
-    model.coefficients = result.x[:nshared].reshape(coefs.shape)
+    model.coefficients = result.x[:ncoefs].reshape(coefs.shape)
+    if nextra:
+        model.extra = result.x[ncoefs:nshared]
     model.diagnostics = dict(
         nfev=result.nfev,
         seconds=time.perf_counter() - start,
@@ -676,6 +737,37 @@ def fit_native_polynomial(lines, degree=2, horder=5, max_nfev=160, model_factory
         message=result.message,
         condition="centers free; H1=H2=0",
     )
+    if hasattr(data, "source"):
+        model.diagnostics["training_centers"] = [
+            dict(
+                source="fpi" if data.source[i] else "airglow",
+                chip=int(data.chip[i]),
+                id=int(data.ids[i]),
+                initial=float(data.centers[i]),
+                shift_pixels=float(result.x[nshared + i]),
+                fitted=float(data.centers[i] + result.x[nshared + i]),
+            )
+            for i in range(nline)
+        ]
+    if nextra:
+        norms = np.linalg.norm(result.jac, axis=0)
+        scaled_jac = result.jac / np.maximum(norms, 1e-30)
+        singular = np.linalg.svd(scaled_jac, compute_uv=False)
+        identifiable = bool(singular[-1] > 1e-8 * singular[0])
+        if identifiable:
+            covariance = (
+                np.linalg.pinv(scaled_jac.T @ scaled_jac, rcond=1e-14)
+                / norms[:, None]
+                / norms[None, :]
+            )
+            errors = np.sqrt(
+                np.maximum(np.diag(covariance)[ncoefs:nshared], 0)
+            ).tolist()
+        else:
+            errors = [None] * nextra
+        model.diagnostics.update(
+            extra_parameter_errors=errors, extra_parameters_identifiable=identifiable
+        )
     return model
 
 
@@ -721,7 +813,7 @@ def evaluate_held_out(model, lines):
         residual, linear, pred = project_lines(profile, line)
         valid = line.valid[0]
         n = int(valid.sum())
-        peak = max(float(linear[0, 0] * np.max(profile[0])), 1.0)
+        peak = max(float(linear[0, 0] * np.max(profile[0, valid])), 1.0)
         error = (pred[0] - line.flux[0])[valid]
         results.append(
             dict(

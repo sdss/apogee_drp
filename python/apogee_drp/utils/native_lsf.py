@@ -48,6 +48,122 @@ class NativeLSFUnavailable(ValueError):
     """Raised by :meth:`NativeLSFCalibration.model` for a fiber with no LSF."""
 
 
+# Settings shared by every fiber of one NativeLSFCalibration.fit call, set
+# once per worker process (or in this process when nproc=1).
+_FIBER_WORKER = {}
+
+
+def _model_fwhm(model, columns, halfrange=12.0, nsample=481):
+    """FWHM (native pixels) of a NativePixelLSF profile, shape (3, ncolumns)."""
+    offsets = np.linspace(-halfrange, halfrange, nsample)
+    out = np.full((3, len(columns)), np.nan)
+    for chip in range(3):
+        try:
+            prof = np.asarray(
+                model.native_profiles(np.asarray(columns, float), offsets, chip), float
+            )
+        except ValueError:
+            continue
+        for j, y in enumerate(prof):
+            if not np.isfinite(y).all() or y.max() <= 0:
+                continue
+            above = np.flatnonzero(y >= y.max() / 2)
+            a, b = above[0], above[-1]
+            if a == 0 or b == len(y) - 1:
+                continue
+            half = y.max() / 2
+            left = np.interp(half, [y[a - 1], y[a]], [offsets[a - 1], offsets[a]])
+            right = np.interp(half, [y[b + 1], y[b]], [offsets[b + 1], offsets[b]])
+            out[chip, j] = right - left
+    return out
+
+
+def _init_fiber_worker(settings):
+    _FIBER_WORKER.clear()
+    _FIBER_WORKER.update(settings)
+
+
+def _fit_fiber_worker(task):
+    """Fit one fiber (the body of NativeLSFCalibration.fit's fiber loop).
+
+    Returns ``(fiber, model, message, exc)``: on success ``exc`` is None; on
+    a ValueError, RuntimeError or LinAlgError ``model`` is None, ``message``
+    is ``str(exc)`` and ``exc`` the exception.  Other exceptions propagate.
+    """
+    fiber, fiber_degree = task
+    s = _FIBER_WORKER
+    files, saved_fit, line_catalog = s["files"], s["saved_fit"], s["line_catalog"]
+    horder, min_snr, halfwidth = s["horder"], s["min_snr"], s["halfwidth"]
+    fpi_files = s["fpi_files"]
+    try:
+        if fpi_files is not None:
+            from .joint_lsf import fit_joint_native, FPIDataUnavailable
+
+            try:
+                model, lines, _ = fit_joint_native(
+                    files,
+                    fpi_files,
+                    fiber=fiber,
+                    line_catalog=line_catalog,
+                    saved_fit=saved_fit,
+                    fpi_catalog=s["fpi_catalog"],
+                    degree=fiber_degree,
+                    horder=horder,
+                    halfwidth=halfwidth,
+                    min_snr=min_snr,
+                    **(s["fpi_options"] or {}),
+                )
+            except (
+                FPIDataUnavailable,
+                RuntimeError,
+                np.linalg.LinAlgError,
+            ) as exc:
+                if s["fpi_fallback"] == "raise":
+                    raise
+                lines = load_calibration_windows(
+                    files,
+                    saved_fit,
+                    fiber=fiber,
+                    halfwidth=halfwidth,
+                    min_snr=min_snr,
+                    line_catalog=line_catalog,
+                )
+                model, lines = fit_native_pixel(
+                    lines, files, fiber, degree=fiber_degree, horder=horder
+                )
+                validation, _, _ = evaluate_held_out(model, lines)
+                model.diagnostics.update(
+                    validation=validation, joint_fpi_fallback=str(exc)
+                )
+            model.diagnostics["input_provenance"] = lines.provenance
+        else:
+            lines = load_calibration_windows(
+                files,
+                saved_fit,
+                fiber=fiber,
+                halfwidth=halfwidth,
+                min_snr=min_snr,
+                line_catalog=line_catalog,
+            )
+            if s["coordinate"] == "pixel":
+                model, lines = fit_native_pixel(
+                    lines, files, fiber, degree=fiber_degree, horder=horder
+                )
+            else:
+                model = fit_native_polynomial(
+                    lines, degree=fiber_degree, horder=horder
+                )
+            validation, _, _ = evaluate_held_out(model, lines)
+            model.diagnostics.update(
+                validation=validation, input_provenance=lines.provenance
+            )
+        if not np.isfinite(model.coefficients).all():
+            raise ValueError("Nonfinite fitted coefficients")
+        return fiber, model, "OK", None
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+        return fiber, None, str(exc), exc
+
+
 def default_line_catalog():
     """Find the airglow line list used to fit the LSF.
 
@@ -248,6 +364,13 @@ class NativeLSFCalibration:
         fill_neighbors=5,
         check_filled_peaks=True,
         sigma_options=None,
+        fpi_files=None,
+        fpi_catalog=None,
+        fpi_options=None,
+        fpi_fallback="airglow",
+        fpi_shared=False,
+        nproc=1,
+        width_outlier_threshold=0.25,
     ):
         """Fit the LSF of each fiber from the ap1D files of an LSF exposure.
 
@@ -263,10 +386,14 @@ class NativeLSFCalibration:
         3. On failure, record the reason in ``status`` (or raise with
            ``on_error="raise"``).
 
-        Then, for pixel models (unless ``fill_missing=False``), failed
-        fibers are estimated from measured neighbors (:meth:`fill_missing`)
-        and, with ``check_filled_peaks``, the estimate's sigma is refined
-        against the fiber's own lines.
+        Then, for pixel models (unless ``fill_missing=False``), fibers whose
+        width departs from their neighbors' by more than
+        ``width_outlier_threshold`` are rejected
+        (:meth:`reject_width_outliers`), and failed and rejected fibers are
+        estimated from measured neighbors (:meth:`fill_missing`).  With
+        ``check_filled_peaks``, a failed fiber's estimate has its sigma
+        refined against the fiber's own lines; a rejected fiber's lines are
+        not trusted, so its estimate is kept as is.
 
         Parameters
         ----------
@@ -308,6 +435,37 @@ class NativeLSFCalibration:
         sigma_options : dict, optional, keyword-only
             Options for that refinement
             (:func:`~apogee_drp.utils.sigma_refinement.refine_sigma`).
+        fpi_files : sequence of str, optional, keyword-only
+            The three ap1D files of an FPI exposure.  Adds the etalon peaks
+            to each fiber's fit, modeled as the instrumental LSF convolved
+            with the etalon's own line profile
+            (:func:`~apogee_drp.utils.joint_lsf.fit_joint_native`).  The
+            exported coefficients are still the instrumental LSF.  Pixel
+            models only.  Default None (airglow lines only).
+        fpi_catalog : str, Path or Table, optional, keyword-only
+            FPI fiducial wavelengths (APO or LCO).
+        fpi_options : dict, optional, keyword-only
+            Options of the joint fit, e.g. the etalon line shape and peak
+            selection.
+        width_outlier_threshold : float or None, optional, keyword-only
+            Pixel models with filling: reject a fiber whose FWHM differs
+            from the median of its measured neighbors by more than this
+            fraction in any chip, e.g. a sky fiber with a star in it.
+            None turns the check off.  Default 0.25.
+        fpi_fallback : {"airglow", "raise"}, optional, keyword-only
+            When the joint fit of a fiber fails: fall back to an
+            airglow-only fit, flagged in the diagnostics, or raise.
+            Default ``"airglow"``.
+        fpi_shared : bool, optional, keyword-only
+            Fit one etalon line width and common FPI wavelengths for all
+            fibers together (:func:`~apogee_drp.utils.ensemble_lsf.fit_shared_native`)
+            instead of per fiber.  Needs ``fpi_files``, pixel models, one
+            degree and a line catalog.  Default False.
+        nproc : int, optional, keyword-only
+            Number of processes for the per-fiber fits (step 1-3), which are
+            independent.  The result is the same as the serial fit (1, the
+            default).  Not used with ``fpi_shared``, which has its own
+            workers.
 
         Returns
         -------
@@ -321,6 +479,12 @@ class NativeLSFCalibration:
             If no fiber could be fit, or a fiber failed with
             ``on_error="raise"``.
         """
+        if fpi_fallback not in ("airglow", "raise"):
+            raise ValueError("fpi_fallback must be airglow or raise")
+        if fpi_files is not None and coordinate != "pixel":
+            raise ValueError("Joint FPI calibration requires native pixel coordinates")
+        if fpi_files is not None and len(fpi_files) != 3:
+            raise ValueError("Supply three FPI files")
         if coordinate not in ("pixel", "log_wavelength"):
             raise ValueError("coordinate must be pixel or log_wavelength")
         if len(files) != 3 or on_error not in ("record", "raise"):
@@ -353,40 +517,99 @@ class NativeLSFCalibration:
             ):
                 raise ValueError("Invalid per-fiber polynomial degree override")
             degree_overrides[int(fiber_id)] = int(value)
+        if fpi_shared:
+            if fpi_files is None:
+                raise ValueError("fpi_shared requires FPI spectra")
+            if coordinate != "pixel" or degree_overrides or saved_fit is not None:
+                raise ValueError(
+                    "Shared FPI fitting requires pixel coordinates, one degree, and a line catalog"
+                )
+            from .ensemble_lsf import fit_shared_native
+
+            options = dict(fpi_options or {})
+            if not options.pop("fit_intrinsic", True):
+                raise ValueError(
+                    "Shared source fitting estimates the common width; omit fit_intrinsic=False"
+                )
+            result = fit_shared_native(
+                files,
+                fpi_files,
+                fibers=fibers,
+                line_catalog=line_catalog,
+                fpi_catalog=fpi_catalog,
+                degree=degree,
+                horder=horder,
+                min_snr=min_snr,
+                halfwidth=halfwidth,
+                on_error=on_error,
+                logger=logger,
+                **options,
+            )
+            if fill_missing is None or fill_missing:
+                settings = dict(
+                    line_catalog=line_catalog, min_snr=min_snr, halfwidth=halfwidth
+                )
+                settings.update(sigma_options or {})
+                result._fill_width_outliers(
+                    width_outlier_threshold, fill_method, fill_neighbors, files
+                )
+                result.fill_missing(
+                    [f for f in fibers if f not in result.models],
+                    method=fill_method,
+                    neighbors=fill_neighbors,
+                    files=files,
+                    check_peaks=check_filled_peaks,
+                    sigma_options=settings,
+                )
+            return result
         models, status = {}, {}
-        for fiber in fibers:
-            try:
-                lines = load_calibration_windows(
-                    files,
-                    saved_fit,
-                    fiber=fiber,
-                    halfwidth=halfwidth,
-                    min_snr=min_snr,
-                    line_catalog=line_catalog,
-                )
-                fiber_degree = degree_overrides.get(fiber, degree)
-                if coordinate == "pixel":
-                    model, lines = fit_native_pixel(
-                        lines, files, fiber, degree=fiber_degree, horder=horder
-                    )
+        settings = dict(
+            files=files,
+            saved_fit=saved_fit,
+            line_catalog=line_catalog,
+            horder=horder,
+            min_snr=min_snr,
+            halfwidth=halfwidth,
+            coordinate=coordinate,
+            fpi_files=fpi_files,
+            fpi_catalog=fpi_catalog,
+            fpi_options=fpi_options,
+            fpi_fallback=fpi_fallback,
+        )
+        tasks = [(fiber, degree_overrides.get(fiber, degree)) for fiber in fibers]
+        nproc = 1 if nproc is None else int(nproc)
+        if nproc < 1:
+            raise ValueError("nproc must be at least 1")
+        if nproc == 1 or len(tasks) == 1:
+            _init_fiber_worker(settings)
+            results = map(_fit_fiber_worker, tasks)
+            pool = None
+        else:
+            import multiprocessing
+
+            pool = multiprocessing.Pool(
+                min(nproc, len(tasks)),
+                initializer=_init_fiber_worker,
+                initargs=(settings,),
+            )
+            # imap keeps fiber order, so the result is the same as the serial loop.
+            results = pool.imap(_fit_fiber_worker, tasks)
+        try:
+            for fiber, model, message, exc in results:
+                if exc is not None:
+                    if on_error == "raise":
+                        raise RuntimeError(f"Native LSF fiber {fiber}: {exc}") from exc
+                    status[fiber] = message
                 else:
-                    model = fit_native_polynomial(
-                        lines, degree=fiber_degree, horder=horder
-                    )
-                validation, _, _ = evaluate_held_out(model, lines)
-                model.diagnostics.update(
-                    validation=validation, input_provenance=lines.provenance
-                )
-                if not np.isfinite(model.coefficients).all():
-                    raise ValueError("Nonfinite fitted coefficients")
-                models[fiber] = model
-                status[fiber] = "OK"
-            except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
-                if on_error == "raise":
-                    raise RuntimeError(f"Native LSF fiber {fiber}: {exc}") from exc
-                status[fiber] = str(exc)
-            if logger:
-                logger.info("Native LSF fiber %s: %s", fiber, status[fiber])
+                    models[fiber] = model
+                    status[fiber] = "OK"
+                if logger:
+                    logger.info("Native LSF fiber %s: %s", fiber, status[fiber])
+        finally:
+            if pool is not None:
+                pool.terminate()
+                pool.join()
+            _FIBER_WORKER.clear()
         if not models:
             raise RuntimeError("No successful native LSF fibers; " + str(status))
         result = cls(
@@ -394,6 +617,7 @@ class NativeLSFCalibration:
             status,
             dict(
                 files=[str(f) for f in files],
+                fpi_files=None if fpi_files is None else [str(f) for f in fpi_files],
                 degree=degree,
                 horder=horder,
                 coordinate=coordinate,
@@ -408,6 +632,9 @@ class NativeLSFCalibration:
             sigma_settings=dict(line_catalog=line_catalog,saved_fit=saved_fit,
                                 min_snr=min_snr,halfwidth=halfwidth)
             if sigma_options:sigma_settings.update(sigma_options)
+            result._fill_width_outliers(
+                width_outlier_threshold, fill_method, fill_neighbors, files
+            )
             result.fill_missing(
                 [f for f in fibers if f not in models],
                 method=fill_method,
@@ -417,6 +644,79 @@ class NativeLSFCalibration:
                 sigma_options=sigma_settings,
             )
         return result
+
+    def _fill_width_outliers(self, threshold, method, neighbors, files):
+        """fit(): reject width outliers and fill them without the peak check."""
+        if threshold is None:
+            return
+        if not all(isinstance(m, NativePixelLSF) for m in self.models.values()):
+            return
+        rejected = self.reject_width_outliers(threshold, neighbors=neighbors)
+        if rejected:
+            self.fill_missing(
+                rejected, method=method, neighbors=neighbors, files=files,
+                check_peaks=False,
+            )
+
+    def reject_width_outliers(self, threshold=0.25, *, neighbors=5,
+                              columns=np.arange(100, 2000, 100)):
+        """Remove measured fibers whose width departs from their neighbors'.
+
+        For each measured (not filled) fiber, the FWHM of its profile is
+        evaluated on each chip at ``columns`` and compared with the median
+        of the ``neighbors`` nearest measured fibers on each side.  A fiber
+        that differs by more than ``threshold`` (a fraction) at any column
+        is removed from ``models`` and its status set to ``WIDTH_OUTLIER``
+        with the deviation, so that :meth:`fill_missing` can replace it.
+        This catches fits that succeed on contaminated data, e.g. a sky
+        fiber with a star in it.
+
+        Parameters
+        ----------
+        threshold : float, optional
+            Largest accepted fractional difference.  Default 0.25.
+        neighbors : int, optional, keyword-only
+            Measured fibers on each side forming the reference.  Default 5.
+        columns : array of int, optional, keyword-only
+            Detector columns where the FWHM is evaluated.
+
+        Returns
+        -------
+        rejected : list of int
+            The fibers removed.
+        """
+        if not threshold > 0:
+            raise ValueError("threshold must be positive")
+        measured = sorted(
+            f for f, m in self.models.items()
+            if isinstance(m, NativePixelLSF) and not m.diagnostics.get("filled", False)
+        )
+        if len(measured) < 3:
+            return []
+        fwhm = np.array([_model_fwhm(self.models[f], columns) for f in measured])
+        rejected, deviation = [], {}
+        for i, fiber in enumerate(measured):
+            lo, hi = max(0, i - neighbors), min(len(measured), i + neighbors + 1)
+            others = [j for j in range(lo, hi) if j != i]
+            reference = np.nanmedian(fwhm[others], axis=0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                dev = np.abs(fwhm[i] / reference - 1)
+            worst = np.nanmax(dev) if np.isfinite(dev).any() else np.inf
+            if not worst <= threshold:
+                rejected.append(fiber)
+                chip = "abc"[int(np.nanargmax(np.nanmax(dev, axis=1)))] if np.isfinite(dev).any() else "?"
+                deviation[fiber] = (chip, worst)
+        for fiber in rejected:
+            chip, worst = deviation[fiber]
+            del self.models[fiber]
+            self.status[fiber] = (
+                f"WIDTH_OUTLIER (chip {chip}, {100 * worst:.0f}% from neighbors)"
+            )
+        self.provenance["width_outliers"] = dict(
+            threshold=float(threshold), neighbors=int(neighbors),
+            rejected={int(f): self.status[f] for f in rejected},
+        )
+        return rejected
 
     @property
     def filled_fibers(self):
@@ -809,6 +1109,8 @@ class NativeLSFCalibration:
             template.data = template.data[:0].copy()
             template.header["LSFFILL"] = False
             template.header["SIGREFIN"] = False
+            template.header["JNTFPI"] = False
+            template.header["FPIWARN"] = False
             return template
         stored_size = max(self.model(f).coefficients.size for f in selected)
         rows = []
@@ -851,8 +1153,41 @@ class NativeLSFCalibration:
                 [self.model(f).chip_offsets for f in selected]
             )
             table["NPIX"] = np.array([self.model(f).npix for f in selected])
+        # Daily width updates (ChipAdjustedLSF): COEFFICIENTS hold the
+        # reference model and CHIP_SIGMA_OFFSETS the per-chip sigma correction
+        # [a_k, b_k] (native pixels) added to it; see joint_lsf.adjusted_width_lsf.
+        from .joint_lsf import ChipAdjustedLSF, ChipScaledLSF
+        updated = [isinstance(self.model(f), ChipScaledLSF) for f in selected]
+        wing_follow = None
+        if any(updated):
+            if not all(isinstance(self.model(f), ChipAdjustedLSF) for f in selected):
+                raise ValueError(
+                    "GLOBAL_LSF stores only additive per-chip updates, for every fiber"
+                )
+            offsets = np.zeros((len(selected), 3, 2))
+            for i, f in enumerate(selected):
+                c = self.model(f).chip_coefficients
+                offsets[i, :, : c.shape[1]] = c
+            table["CHIP_SIGMA_OFFSETS"] = offsets
+            follow = {bool(self.model(f).scale_wing) for f in selected}
+            if len(follow) != 1:
+                raise ValueError("All fibers must use the same wing rule")
+            wing_follow = follow.pop()
         hdu = fits.BinTableHDU(table, name="GLOBAL_LSF")
+        hdu.header["LSFUPD"] = (
+            "CHIP_ADDITIVE" if any(updated) else "NONE",
+            "Per-chip sigma update of the reference model",
+        )
+        if wing_follow is not None:
+            hdu.header["WINGFOLW"] = (wing_follow, "Wing sigma follows core change")
         hdu.header["LSFVER"] = 2 if pixel else 1
+        hdu.header["FPIWARN"] = any(
+            m.diagnostics.get("joint_fpi", {}).get("quality", "OK") != "OK"
+            for m in (self.model(f) for f in selected)
+        )
+        hdu.header["JNTFPI"] = any(
+            bool(self.model(f).diagnostics.get("joint_fpi")) for f in selected
+        )
         hdu.header["SIGREFIN"] = any(self.model(f).diagnostics.get("sigma_data_constrained",False) for f in selected)
         hdu.header["LSFFILL"] = any(
             self.model(f).diagnostics.get("filled", False) for f in selected
@@ -922,6 +1257,17 @@ class NativeLSFCalibration:
                 models[fiber] = NativePixelLSF(
                     *args, chip_offsets=offsets, npix=int(r["NPIX"])
                 )
+                if h.header.get("LSFUPD", "NONE") == "CHIP_ADDITIVE":
+                    from .joint_lsf import ChipAdjustedLSF
+                    base = models[fiber]
+                    diagnostics = base.diagnostics
+                    base.diagnostics = {}
+                    models[fiber] = ChipAdjustedLSF(
+                        base,
+                        np.array(r["CHIP_SIGMA_OFFSETS"], float).reshape(3, 2),
+                        bool(h.header.get("WINGFOLW", True)),
+                    )
+                    models[fiber].diagnostics = diagnostics
             else:
                 models[fiber] = NativePolynomialLSF(*args)
         status = {
@@ -971,6 +1317,8 @@ class NativeLSFCalibration:
         halfwidth=16,
         projection_degree=3,
         max_projection_error=0.01,
+        extra_hdus=None,
+        header_cards=None,
     ):
         """Write the apLSF-a/b/c files (and optionally one combined file).
 
@@ -989,7 +1337,8 @@ class NativeLSFCalibration:
         Parameters
         ----------
         files : sequence of str
-            The three ap1D files the calibration was fit to (wavelengths).
+            The three ap1D files the calibration was fit to (wavelengths
+            from HDU 4), or three apWave files (WAVELENGTH extension).
         outputs : sequence of str
             The three apLSF files to write.
         global_output : str, optional, keyword-only
@@ -1003,6 +1352,10 @@ class NativeLSFCalibration:
             Default 3.
         max_projection_error : float, optional, keyword-only
             Largest allowed relative projection error.  Default 0.01.
+        extra_hdus : sequence of HDU, optional, keyword-only
+            Appended to every chip file (e.g. the DAILY_LSF table).
+        header_cards : dict, optional, keyword-only
+            Extra primary-header keywords for every chip file.
 
         Notes
         -----
@@ -1029,6 +1382,21 @@ class NativeLSFCalibration:
                     bool(diagnostics.get("filled", False)),
                     str(diagnostics.get("original_failure", current)),
                     ",".join(map(str, diagnostics.get("source_fibers", []))),
+                    float(
+                        diagnostics.get("joint_fpi", {}).get(
+                            "fwhm_kms_at_reference", np.nan
+                        )
+                    ),
+                    float(
+                        diagnostics.get("joint_fpi", {}).get("fwhm_error_kms") or np.nan
+                    ),
+                    diagnostics.get("joint_fpi", {}).get(
+                        "quality",
+                        "AIRGLOW_FALLBACK"
+                        if diagnostics.get("joint_fpi_fallback")
+                        else "NOT_USED",
+                    ),
+                    bool(diagnostics.get("joint_fpi", {}).get("fitted", False)),
                     bool(diagnostics.get("sigma_data_constrained",False)),
                     diagnostics.get("sigma_refinement",{}).get("status",
                         "NOT_CHECKED" if diagnostics.get("filled",False) else "DIRECT_FIT"),
@@ -1036,8 +1404,12 @@ class NativeLSFCalibration:
             )
         status = Table(
             rows=status_rows,
-            names=["FIBER", "STATUS", "FILLED", "ORIGINAL_STATUS", "SOURCES", "SIGMA_REFINED", "PEAK_CHECK"],
+            names=["FIBER", "STATUS", "FILLED", "ORIGINAL_STATUS", "SOURCES",
+                   "FPI_FWHM", "FPI_ERR", "FPIQUAL", "FPI_FIT",
+                   "SIGMA_REFINED", "PEAK_CHECK"],
         )
+        status["FPI_FWHM"].unit = "km/s"
+        status["FPI_ERR"].unit = "km/s"
         status_hdu = fits.BinTableHDU(status, name="FIBER_STATUS")
         offsets = np.arange(-halfwidth, halfwidth + 1)
         prepared = []
@@ -1045,7 +1417,8 @@ class NativeLSFCalibration:
             for chip, (source, target) in enumerate(zip(files, outputs)):
                 with fits.open(source, memmap=True) as hdul:
                     header = hdul[0].header.copy()
-                    wavelengths = np.array(hdul[4].data, float)
+                    hdu = hdul["WAVELENGTH"] if "WAVELENGTH" in hdul else hdul[4]
+                    wavelengths = np.array(hdu.data, float)
                 if wavelengths.shape[0] != 300:
                     raise ValueError("Expected 300 native fiber rows")
                 npix = wavelengths.shape[1]
@@ -1085,6 +1458,13 @@ class NativeLSFCalibration:
                     pars[:, 300 - f] = 0
                     pars[: len(v), 300 - f] = v
                 header["LSFMETHD"] = (3, "Global fit to all three chips per fiber")
+                header["JNTFPI"] = any(
+                    bool(m.diagnostics.get("joint_fpi")) for m in self.models.values()
+                )
+                header["FPIWARN"] = any(
+                    m.diagnostics.get("joint_fpi", {}).get("quality", "OK") != "OK"
+                    for m in self.models.values()
+                )
                 header["LSFVER"] = 1
                 header["LSFCOORD"] = "PIXEL"
                 header["LSFGLOB"] = True
@@ -1094,6 +1474,8 @@ class NativeLSFCalibration:
                     isinstance(m, NativePixelLSF) for m in self.models.values()
                 )
                 header["PIXEXACT"] = pixel_model
+                for key, value in (header_cards or {}).items():
+                    header[key] = value
                 header.add_history(
                     "GLOBAL_LSF contains the shared per-fiber native model."
                 )
@@ -1116,6 +1498,7 @@ class NativeLSFCalibration:
                 )
                 product = fits.HDUList(
                     [primary, image, self.global_hdu(), status_hdu.copy(), quality]
+                    + [h.copy() for h in (extra_hdus or [])]
                 )
                 # Stage all three products before replacing any existing product.
                 Path(target).parent.mkdir(parents=True, exist_ok=True)
@@ -1124,10 +1507,16 @@ class NativeLSFCalibration:
                 )
                 os.close(fd)
                 prepared.append((temp, target))
-                product.writeto(temp, overwrite=True, checksum=True)
+                from .. import datamodel as dm
+                dm.write_files(
+                    dm.from_hdus("LSF", product, {"lsfcoef": pars, "lsfarray": cube}),
+                    "LSF", temp, overwrite=True, checksum=True)
                 del cube, product
             if global_output is not None:
                 head = fits.Header()
+                head["JNTFPI"] = any(
+                    bool(m.diagnostics.get("joint_fpi")) for m in self.models.values()
+                )
                 head["LSFMETHD"] = 3
                 head["LSFVER"] = 1
                 primary = fits.PrimaryHDU(header=head)
@@ -1217,6 +1606,8 @@ def _visit_global_lsf_hdu(chip_files, fiber):
         hdu.data = hdu.data[:0].copy()
         hdu.header["LSFFILL"] = False
         hdu.header["SIGREFIN"] = False
+        hdu.header["JNTFPI"] = False
+        hdu.header["FPIWARN"] = False
         hdu.header["LSFSTAT"] = "NO_LSF"
         hdu.header["FIBERID"] = int(fiber)
         return hdu
@@ -1238,6 +1629,10 @@ def _visit_global_lsf_hdu(chip_files, fiber):
             or first.origin != other.origin
             or first.scale != other.scale
             or not np.array_equal(first.coefficients, other.coefficients)
+            or not np.array_equal(
+                getattr(first, "chip_coefficients", None),
+                getattr(other, "chip_coefficients", None),
+            )
         ):
             raise ValueError(
                 "Chip calibrations do not share the same global native LSF"

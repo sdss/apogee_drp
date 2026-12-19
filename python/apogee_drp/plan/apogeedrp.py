@@ -11,6 +11,7 @@ from ..utils import spectra,yanny,apload,platedata,plan,email,info,slurm as slrm
 from ..apred import mkcal,calplots,qa,monitor
 from ..apred.cal.dependencies import calibration_dependency_tree
 from ..database import apogeedb
+from .. import dailylsf_enabled
 from . import mkplan,check
 from sdss_access.path import path
 from astropy.time import Time
@@ -567,6 +568,8 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
             filecode = 'Wave'
         if caltype=='FPI':
             filecode = 'WaveFPI'
+        if caltype=='DailyLSF':
+            filecode = 'LSF'
 
         num = expinfo['num'][i]
         mjd = int(expinfo['mjd'][i])
@@ -594,7 +597,7 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
         load = apload.ApLoad(apred=apred,telescope=chkcal['telescope'][i])
         # AP3D
         #-----
-        if caltype != 'DailyWave':
+        if caltype not in ('DailyWave','DailyLSF'):
             base = load.filename('2D',num=num,mjd=mjd)
             chfiles = [base.replace('2D-','2D-'+ch+'-') for ch in ['a','b','c']]
             chinfo3 = info.file_status(chfiles)
@@ -607,7 +610,7 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
             chkcal['success3d'][i] = True
         # AP2D
         #-----
-        if caltype != 'DailyWave':
+        if caltype not in ('DailyWave','DailyLSF'):
             base = load.filename('1D',num=num,mjd=mjd)
             chfiles = [base.replace('1D-','1D-'+ch+'-') for ch in ['a','b','c']]
             chinfo2 = info.file_status(chfiles)
@@ -622,6 +625,8 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
             base = load.filename('Wave',num=num).replace('Wave-','WaveFPI-'+str(mjd)+'-')
         elif caltype.lower()=='dailywave':
             base = load.filename('Wave',num=num)[0:-13]+str(num)+'.fits'
+        elif caltype.lower()=='dailylsf':
+            base = load.filename('LSF',num=num)[0:-13]+str(num)+'.fits'
         else:
             base = load.filename(caltype,num=num)
         chkcal['calfile'][i] = base
@@ -3124,7 +3129,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
        Dictionary of slurmpars settings.
     caltypes : list, optional
        List of calibration types to run.  The default is all of them.
-       ['psf','flux','arcs','dailywave','fpi','telluric']
+       ['psf','flux','arcs','dailywave','fpi','dailylsf','telluric']
     clobber : boolean, optional
        Overwrite existing files.  Default is False.
     logger : logger, optional
@@ -3151,7 +3156,10 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
         logger = dln.basiclogger()
 
     if caltypes is None:
-        caltypes = ['psf','flux','arcs','dailywave','fpi','telluric']
+        caltypes = ['psf','flux','arcs','dailywave','fpi','dailylsf','telluric']
+        if not dailylsf_enabled():
+            # Only on request until DailyLSF is switched on (etc/apogee_drp.yml)
+            caltypes.remove('dailylsf')
     else:
         caltypes = [c.lower() for c in caltypes]
         if 'wave' in caltypes:
@@ -3239,7 +3247,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
             exptype = ['DOMEFLAT','QUARTZFLAT']
         elif c=='arcs' or c=='dailywave' or c=='telluric':
             exptype = ['ARCLAMP']
-        elif c=='fpi':
+        elif c=='fpi' or c=='dailylsf':
             exptype = ['FPI','ARCLAMP']
         elif c=='telluric':
             exptype = ''
@@ -3253,7 +3261,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
     if len(calind)>0:
         expinfo = expinfo[calind]
     else:
-        if 'dailywave' not in caltypes and 'telluric' not in caltypes:
+        if 'dailywave' not in caltypes and 'telluric' not in caltypes and 'dailylsf' not in caltypes:
             logger.info('No calibration files to run')
             return None
         else:
@@ -3270,7 +3278,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
         if len(okay)>0:
             expinfo = expinfo[okay]
         else:
-            if 'dailywave' not in caltypes and 'telluric' not in caltypes:
+            if 'dailywave' not in caltypes and 'telluric' not in caltypes and 'dailylsf' not in caltypes:
                 logger.info('No calibration files to run')
                 return None
             else:
@@ -3284,8 +3292,8 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
             os.makedirs(calplandir,exist_ok=True)
 
     # Loop over calibration types
-    calnames = ['psf','flux','arcs','dailywave','fpi','telluric']
-    filecodes = ['PSF','Flux','Wave','Wave','WaveFPI','Telluric']
+    calnames = ['psf','flux','arcs','dailywave','fpi','dailylsf','telluric']
+    filecodes = ['PSF','Flux','Wave','Wave','WaveFPI','LSF','Telluric']
     chkcal = None
     for i,ctype in enumerate(calnames):
         # Only run for caltypes that we asked for
@@ -3449,6 +3457,42 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
                 else:
                     calinfo = []
                     ncal = 0
+            # --- DAILYLSF ---
+            elif ctype=='dailylsf':
+                # One per night: the reference LSF with the width measured from
+                #  the FPI (or arcs) of the 7 nearest nights, as DailyWave
+                ncal = len(mjds)
+                calinfo = np.zeros(ncal,dtype=np.dtype([('num',int),('mjd',int),('exptype',(str,20)),('observatory',(str,3)),
+                                                        ('configid',int),('designid',int),('fieldid',int)]))
+                calinfo['num'] = mjds
+                calinfo['mjd'] = mjds
+                calinfo['exptype'] = 'dailylsf'
+                calinfo['observatory'] = load.observatory
+                logger.info('DailyLSF calibration products')
+                logger.info('-----------------------------')
+                for j,m in enumerate(mjds):
+                    mind, = np.where(allexpinfo['mjd']==m)
+                    if len(mind)==0:
+                        logger.info(str(m)+' No exposures for MJD')
+                        calinfo['num'][j] = 0
+                        continue
+                    caldata = mkcal.getcal(calfile,m,verbose=False)
+                    if caldata['lsf'] is None:
+                        logger.info(str(m)+' No reference LSF calibration')
+                        calinfo['num'][j] = 0
+                        continue
+                    if load.product_exists('dailywave',int(m))==False:
+                        logger.info(str(m)+' DailyWave does not exist')
+                        calinfo['num'][j] = 0
+                        continue
+                    logger.info(str(m)+' reference LSF '+str(caldata['lsf']))
+                gdmjd, = np.where(calinfo['num'] != 0)
+                if len(gdmjd)>0:
+                    calinfo = calinfo[gdmjd]
+                    ncal = len(calinfo)
+                else:
+                    calinfo = []
+                    ncal = 0
             # --- TELLURIC ---
             elif ctype=='telluric':
                 ncal = len(mjds)
@@ -3481,6 +3525,9 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
                     if len(objind)==0:
                         logger.info(str(m)+' No object exposures')
                         continue
+                    # The night's DailyLSF replaces the reference LSF if it exists
+                    if dailylsf_enabled() and load.product_exists('dailylsf',int(m)):
+                        lsfid = int(m)
                     calinfo['num'][j] = str(m)+'-'+str(lsfid)
                     logger.info(str(m)+' '+str(m)+'-'+str(lsfid))
                 # Remove nights with issues
@@ -3503,13 +3550,13 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
                 docal[j] = True
                 if clobber is not True:
                     outfile = load.filename(filecodes[i], num=num1, mjd=mjd1)
-                    product = {'arcs':'wave','dailywave':'dailywave'}.get(ctype, ctype)
+                    product = {'arcs':'wave','dailywave':'dailywave','dailylsf':'dailylsf'}.get(ctype, ctype)
                     exists = load.product_exists(product, num1)
                     if exists:
                         logger.info(str(j+1)+'  '+os.path.basename(outfile)+' already exists and clobber==False')
                         docal[j] = False               
                 # Make sure the 2D files exist and the 3D step was run (not dailywave)
-                if docal[j]==True and ctype!='dailywave' and ctype!='telluric':
+                if docal[j]==True and ctype not in ('dailywave','dailylsf','telluric'):
                     base2d = load.filename('2D',num=num1,mjd=mjd1)
                     status2d = info.file_status([base2d.replace('2D-','2D-'+ch+'-') for ch in ['a','b','c']])
                     if status2d['okay'][0]==False:
@@ -3553,6 +3600,9 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
                     elif ctype=='dailywave':  # dailywave
                         cmd1 += ' --dailywave '+str(num1)
                         logfile1 = calplandir+'/'+load.prefix+'DailyWave-'+str(num1)+'_pbs.'+logtime+'.log' 
+                    elif ctype=='dailylsf':  # dailylsf
+                        cmd1 += ' --dailylsf '+str(num1)
+                        logfile1 = calplandir+'/'+load.prefix+'DailyLSF-'+str(num1)+'_pbs.'+logtime+'.log'
                     elif ctype=='fpi':  # fpi
                         cmd1 += ' --fpi '+str(num1)
                         logfile1 = calplandir+'/'+load.prefix+'FPI-'+str(num1)+'_pbs.'+logtime+'.log'

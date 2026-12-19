@@ -1004,17 +1004,43 @@ def fit_gauss_hermite_chip(
 
 def _write_chip(filename, parameters, array, header, *, apred, frameid,
                 method):
-    """Write one apLSF chip file: the parameter table (LSFPARS) and the sampled
-    LSF array.
+    """Write one apLSF chip file through the datamodel.
+
+    The LSF parameters (LSFPARS) are in the primary HDU, then the sampled
+    LSF array (LSF ARRAY).
+
+    Parameters
+    ----------
+    filename : str or Path
+    parameters : numpy.ndarray
+        LSF parameters, (nfiber, npar); written as float32, (npar, nfiber).
+    array : numpy.ndarray
+        LSF sampled at each pixel, (nwidth, nfiber, npix).
+    header : astropy.io.fits.Header
+        Primary header to start from (it isn't changed).
+    apred : str, keyword-only
+        Reduction version (APRED card).
+    frameid : int, keyword-only
+        LSF exposure number (LSFID card).
+    method : str, keyword-only
+        LSF profile type (LSFMETH card).
+
+    Returns
+    -------
+    None
     """
-    primary = fits.PrimaryHDU(parameters.T.astype(np.float32), header=header.copy())
+    from ... import datamodel as dm
+
+    coef = parameters.T.astype(np.float32)
+    primary = fits.PrimaryHDU(coef, header=header.copy())
     primary.header["EXTNAME"] = "LSFPARS"
     primary.header["LSFMETH"] = str(method)
     primary.header["APRED"] = str(apred)
     primary.header["LSFID"] = int(frameid)
     image = fits.ImageHDU(array, name="LSF ARRAY")
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList([primary, image]).writeto(filename, overwrite=True)
+    dm.write_files(dm.from_hdus("LSF", [primary, image],
+                                {"lsfcoef": coef, "lsfarray": array}),
+                   "LSF", str(filename))
 
 
 def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
@@ -1030,7 +1056,9 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
               native_coordinate="pixel", native_degree_overrides=None,
               native_fill_missing=None, native_fill_method="local_linear",
               native_fill_neighbors=5, native_check_filled_peaks=True,
-              native_sigma_options=None):
+              native_sigma_options=None, fpiid=None, fpi_files=None,
+              fpi_catalog=None, fpi_options=None, fpi_fallback="airglow",
+              fpi_shared=False, native_nproc=1):
     """Build an APOGEE LSF calibration (apLSF) from sky or lamp exposures.
 
     Python replacement for IDL ``mklsf.pro``.  ``makecal("lsf", lsfid)``
@@ -1143,6 +1171,28 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
         refine its sigma.  Default True.
     native_sigma_options : dict, optional, keyword-only
         Global fit: extra options for that check.
+    fpiid : int or sequence of int, optional, keyword-only
+        Global fit: FPI exposure(s) to process (with the same calibrations
+        and the sky exposures' wavelengths) and add to the fit, see
+        :meth:`NativeLSFCalibration.fit`.  Should be taken close in time
+        to the LSF exposures, since the instrumental LSF is assumed the
+        same.  Default None (airglow lines only).
+    fpi_files : sequence of str, optional, keyword-only
+        Global fit: three already extracted FPI ap1D-like files, instead
+        of ``fpiid``.
+    fpi_catalog : str, Path or Table, optional, keyword-only
+        FPI fiducial wavelengths.  Default for the telescope's observatory.
+    fpi_options : dict, optional, keyword-only
+        Options of the joint fit (etalon line shape, peak selection).
+    fpi_fallback : {"airglow", "raise"}, optional, keyword-only
+        Per-fiber failure of the joint fit: fall back to airglow only
+        (flagged) or raise.  Default ``"airglow"``.
+    fpi_shared : bool, optional, keyword-only
+        Fit one etalon width and common FPI wavelengths for all fibers.
+        Needs a single FPI exposure.  Default False.
+    native_nproc : int, optional, keyword-only
+        Global fit: processes for the independent per-fiber fits.  Same
+        result as serial.  Default 1.
 
     Returns
     -------
@@ -1183,6 +1233,14 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
     >>> cal.filled_fibers      # fibers estimated from their neighbors   # doctest: +SKIP
     """
     del fiberid, newwave, plot  # retained for API compatibility
+    if (fpiid is not None or fpi_files is not None) and not global_fit:
+        raise ValueError("FPI combination requires global native LSF fitting")
+    if fpiid is not None and fpi_files is not None:
+        raise ValueError("Supply fpiid or fpi_files, not both")
+    if fpi_shared and fpiid is not None and len(np.atleast_1d(fpiid)) != 1:
+        raise ValueError(
+            "Shared source fitting requires one FPI exposure; do not average drifting resonances"
+        )
     frames = [int(value) for value in np.atleast_1d(lsfid)]
     if not frames:
         raise ValueError("lsfid must contain at least one exposure")
@@ -1218,6 +1276,28 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
             verbose=verbose,
         )
 
+        fpi_frames = None
+        fpi_spectra = None
+        if fpiid is not None:
+            fpi_frames = [int(value) for value in np.atleast_1d(fpiid)]
+            if not fpi_frames:
+                raise ValueError("No FPI exposure IDs supplied")
+            process(
+                fpi_frames,
+                load=load,
+                darkid=darkid,
+                flatid=flatid,
+                psfid=int(psfid),
+                waveid=waveid,
+                fluxid=None,
+                doproc=True,
+                skywave=False,
+                clobber=clobber,
+                onedclobber=clobber,
+                unlock=unlock,
+                verbose=verbose,
+            )
+            fpi_spectra = [load.spectrum(frame) for frame in fpi_frames]
         spectra = [load.spectrum(frame) for frame in frames]
         if global_fit:
             from tempfile import TemporaryDirectory
@@ -1230,12 +1310,12 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 # solution shifted to the sky lines (process(..., skywave=True)),
                 # as IDL mklsf uses.
                 onedfile = load.filename("1D", num=frames[0], mjd=load.cmjd(frames[0]))
+                def _fiber_pixel(array):
+                    # [fiber, pixel], whichever way the loader returns it
+                    array = np.asarray(array)
+                    return array.T if array.shape[0] != 300 else array
                 for chip in CHIPS:
                     wavefile = onedfile.replace("1D-", "1D-" + chip + "-")
-                    def _fiber_pixel(array):
-                        # [fiber, pixel], whichever way the loader returns it
-                        array = np.asarray(array)
-                        return array.T if array.shape[0] != 300 else array
                     combined = combine_frames([
                         dict(header=sp[chip]["header"],
                              flux=_fiber_pixel(sp[chip]["flux"]),
@@ -1262,6 +1342,39 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                         fits.ImageHDU(combined["mask"]), fits.ImageHDU(wavelength),
                         fits.ImageHDU(wavecoeff)]).writeto(path)
                     inputs.append(path)
+                fpi_inputs = fpi_files
+                if fpi_spectra is not None:
+                    fpi_inputs = []
+                    for chip, reference_file in zip(CHIPS, inputs):
+                        combined = combine_frames(
+                            [
+                                dict(
+                                    header=sp[chip]["header"],
+                                    flux=_fiber_pixel(sp[chip]["flux"]),
+                                    err=_fiber_pixel(sp[chip]["err"]),
+                                    mask=_fiber_pixel(sp[chip]["mask"]),
+                                )
+                                for sp in fpi_spectra
+                            ]
+                        )
+                        with fits.open(reference_file) as reference:
+                            hdus = fits.HDUList(
+                                [
+                                    fits.PrimaryHDU(header=combined["header"]),
+                                    fits.ImageHDU(combined["flux"]),
+                                    fits.ImageHDU(combined["err"]),
+                                    fits.ImageHDU(combined["mask"]),
+                                    fits.ImageHDU(reference[4].data.copy()),
+                                    fits.ImageHDU(reference[5].data.copy()),
+                                ]
+                            )
+                        path = Path(temporary) / f"fpi-ap1D-{chip}.fits"
+                        hdus.writeto(path)
+                        fpi_inputs.append(path)
+                joint_options = dict(fpi_options or {})
+                joint_options.setdefault(
+                    "observatory", "lco" if telescope.startswith("lco") else "apo"
+                )
                 calibration = NativeLSFCalibration.fit(
                     inputs, fibers=fibers, degree=native_degree,
                     horder=native_horder, line_catalog=line_catalog,
@@ -1272,10 +1385,13 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                     fill_method=native_fill_method,
                     fill_neighbors=native_fill_neighbors,
                     check_filled_peaks=native_check_filled_peaks,
-                    sigma_options=native_sigma_options)
+                    sigma_options=native_sigma_options,
+                    fpi_files=fpi_inputs, fpi_catalog=fpi_catalog,
+                    fpi_options=joint_options, fpi_fallback=fpi_fallback,
+                    fpi_shared=fpi_shared, nproc=native_nproc)
                 calibration.provenance.update(
                     exposures=frames, waveid=str(waveid), apred=apred,
-                    telescope=telescope)
+                    telescope=telescope, fpi_exposures=fpi_frames)
                 calibration.write(
                     inputs, outputs[:3], global_output=outputs[3],
                     overwrite=True,

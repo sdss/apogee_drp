@@ -1,6 +1,6 @@
 # Design: a common data model for APOGEE pipeline files
 
-Status: steps 1-5 and Phase 3 done (2026-12-12 to 12-17), except the LSF writers (step 4), which wait for `joint-fpi-lsf` to be rebased onto this work.
+Status: steps 1-5 and Phase 3 done (2026-12-12 to 12-18), the LSF writers included (section 14).
 
 ## 1. Goal
 
@@ -158,7 +158,7 @@ Each step is merged on its own after a check against real data. All runs write t
 1. **Engine, layouts, containers and round-trip tests: done.** Layouts cover every file type in section 4.2, calibrations included.
 2. **Visit code: done (section 8).** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
 3. **ap2d and ap3d: done (section 9).** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
-4. **Calibration code**, one product at a time, reads and writes through `dm`. Detector calibrations (BPM, Dark, DarkRate, Detector, Flat, Littrow, Persist) and the apTelluric grid read: done (section 10). PSF/EPSF/ETrace/Fiber/Sparse/PSFModel, Flux, Wave/DailyWave, WaveFPI and the Telluric writer: done (section 11). Still to do: LSF, which waits for `joint-fpi-lsf` (DailyLSF) to be merged, since that branch rewrites `cal/lsf.py` and `utils/native_lsf.py`.
+4. **Calibration code**, one product at a time, reads and writes through `dm`. Detector calibrations (BPM, Dark, DarkRate, Detector, Flat, Littrow, Persist) and the apTelluric grid read: done (section 10). PSF/EPSF/ETrace/Fiber/Sparse/PSFModel, Flux, Wave/DailyWave, WaveFPI and the Telluric writer: done (section 11). LSF and DailyLSF: done with the `joint-fpi-lsf` merge (section 14).
 5. **`ApLoad.read()`: done (section 12).**
 
 This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py` (step 2 does it). The other Phase 3 items, splitting the sinc math out of `combine.py` and merging the two dither modules, are independent.
@@ -276,3 +276,19 @@ It is a thin wrapper over `dm.filenames` and `dm.read_files`. As decided (sectio
 - Unit tests on Utah: 1082 passed, 29 skipped. A new test reads a synthetic apPlate with a PAIR table and an unreadable file.
 - ap1dvisit on plan apPlan-28742-61381, with old and new code in the same job: 353 files. The only differences are the run-directory paths in the URI column of the apVisit and apVisitSum files.
 - `dither.dat` from the old `main()`, the new `dither_history` and the alias are byte-identical on the run's real apPlate file. The unreadable file is skipped by all three.
+
+## 14. Step 4 results, LSF (2026-12-18)
+
+Done on `joint-fpi-lsf` after merging `daily` into it.
+
+- **Writers.** Both apLSF writers go through `dm.from_hdus("LSF", ...)` and `dm.write_files`: `cal/lsf.py:_write_chip` and the native writer in `utils/native_lsf.py`. The native writer builds the reference LSFs and DailyLSF and still writes to a temporary file and renames it.
+- **`from_hdus`** now handles two more cases:
+  - The writer puts the first data array in the primary HDU, but the layout's primary is empty. The Python apLSF files have LSFPARS there. The container then gets `io.primary_offset = -1`, as on reading.
+  - The writer adds HDUs after the layout's own: GLOBAL_LSF, FIBER_STATUS, PROJECTION_QA and DAILY_LSF. They are kept unchanged in `io.extra_hdus`, deep-copied so that their card order and data stay as built.
+- **Reads.** `cal/telluric._load_lsf` reads both forms through `dm`: the Python form (LSFPARS in the primary) and IDL's (empty primary, LSFPARS, LSF ARRAY). The unused `_load_lsf_array` is removed; for an IDL file it read LSFPARS instead of LSF ARRAY.
+- **Not changed.** The per-night LSF_MONITOR table and the global-model file still write FITS directly, because they are not apLSF files.
+
+**Check.**
+- Local byte comparison of each writer's HDUs written directly against through `dm`: identical, checksums included. Reads of the Python and IDL forms match the raw arrays.
+- Unit tests on Utah: 1129 passed, 29 skipped, against 1087 for `daily` 36fc9994. A new test covers `from_hdus` with primary data and extra tables.
+- Known gap: reading an apLSF that has extra tables and writing it back is not byte-identical. The reader rebuilds those tables. No pipeline step rewrites an apLSF it has read.

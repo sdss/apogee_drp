@@ -7,3 +7,11 @@ option1:
         subsuboption1: [1, 2, 3]
 
 option2: 2.0
+
+# DailyLSF: nightly LSF width updates relative to a reference LSF
+# (apred/cal/dailylsf.py).  Off until it has been checked for a month in a
+# sandbox: the daily pipeline then neither builds DailyLSF files (unless
+# asked for by caltype) nor uses them, and reductions use the reference LSF.
+# Turn it on in ~/.apogee_drp/apogee_drp.yml, or for one run with the
+# environment variable APOGEE_DRP_DAILYLSF=1.
+dailylsf: false

@@ -265,7 +265,17 @@ class Visit:
 
     @property
     def lsf_files(self) -> list[str]:
-        """apLSF files (a, b, c)."""
+        """apLSF files (a, b, c).
+
+        An ``lsfid`` below 10000000 is an MJD: the night's DailyLSF
+        (apLSF-MJD) is used.  Otherwise it is the reference LSF's exposure
+        number.
+        """
+        if self.lsfid < 10000000:
+            files = list(self.load.product_files("dailylsf", self.lsfid))
+            if len(files) != 3:
+                raise ValueError(f"dailylsf {self.lsfid} resolved to {len(files)} files")
+            return [str(f) for f in files]
         return self._chip_files("LSF", num=self.lsfid)
 
     @property

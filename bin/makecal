@@ -37,6 +37,7 @@ if __name__ == '__main__' :
     parser.add_argument('--multiwave', type=int, help='multiwave ID')
     parser.add_argument('--dailywave', type=int, help='daily wavelength ID')
     parser.add_argument('--lsf', type=int, help='LSF ID')
+    parser.add_argument('--dailylsf', type=int, help='DailyLSF MJD (Python only)')
     parser.add_argument('--bpm', type=int, help='apBPM ID')
     parser.add_argument('--psf', type=int, help='PSF ID')
     parser.add_argument('--flux', type=int, help='apFlux ID')
@@ -68,7 +69,7 @@ if __name__ == '__main__' :
     argsdict = vars(args)
 
     # Check that we have some inputs 
-    chknames = ['file','det','dark','flat','wave','multiwave','dailywave','lsf','bpm',
+    chknames = ['file','det','dark','flat','wave','multiwave','dailywave','lsf','dailylsf','bpm',
                 'psf','flux','sparse','fiber','littrow','persist','modelpersist','response',
                 'modelpsf','fpi','telluric','mjd']
     inputs = []
@@ -132,7 +133,7 @@ if __name__ == '__main__' :
                     'fiber':'fiber','sparse':'sparse','littrow':'littrow',
                     'persist':'persist','response':'response','psf':'psf',
                     'flux':'flux','wave':'wave','dailywave':'dailywave',
-                    'fpi':'fpi','telluric':'telluric','lsf':'lsf',
+                    'fpi':'fpi','telluric':'telluric','lsf':'lsf','dailylsf':'dailylsf',
                     'multiwave':'multiwave','modelpsf':'modelpsf',
                     'modelpersist':'persistmodel'}
     BATCH_TYPES = ['dark','flat','bpm','wave','multiwave','lsf']

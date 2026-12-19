@@ -537,38 +537,42 @@ def _load_wave_grid(filename):
     return wavelength if wavelength.shape[0] <= wavelength.shape[1] else wavelength.T
 
 
-def _load_lsf_array(filename):
-    """LSF ARRAY extension of an apLSF file."""
-    with fits.open(filename) as hdus:
-        if len(hdus) > 1 and hdus[1].data is not None:
-            return np.asarray(hdus[1].data, float)
-        raise ValueError(f"LSF file has no LSF ARRAY extension: {filename}")
-
-
 def _load_lsf(filename):
-    """Load the parameter vectors, evaluated array, and fitting method."""
-    with fits.open(filename) as hdus:
-        if hdus[0].data is not None:
-            # Python LSF builder: LSFPARS in the primary, LSFMETH string.
-            phdu = hdus[0]
-            method = str(phdu.header.get("LSFMETH", "")).strip().upper()
-        elif "LSFPARS" in hdus and hdus["LSFPARS"].data is not None:
-            # IDL aplsf layout (production): empty primary, LSFPARS in ext 1,
-            # "LSF ARRAY" in ext 2.  IDL LSFs are always Gauss-Hermite; its
-            # LSFMETHD card is the fitting strategy, not the profile form.
-            phdu = hdus["LSFPARS"]
-            method = str(phdu.header.get("LSFMETH", "GAUSS-HERMITE")).strip().upper()
-        else:
-            raise ValueError(f"LSF file has no parameter array: {filename}")
-        if "LSF ARRAY" in hdus:
-            array = np.asarray(hdus["LSF ARRAY"].data, dtype=float)
-        else:
-            array = (None if len(hdus) <= 1 or hdus[1].data is None else
-                     np.asarray(hdus[1].data, dtype=float))
-        raw_parameters = np.asarray(phdu.data, dtype=float)
-        parameters = (_normalize_lsf_parameters(raw_parameters)
-                      if method in {"GAUSS-HERMITE", "GAUSS_HERMITE", "GH"}
-                      else raw_parameters)
+    """Load an apLSF file's parameters, sampled array and profile type.
+
+    Reads both forms through the datamodel: the Python LSF builders put
+    LSFPARS in the primary HDU with an LSFMETH card; IDL (production) has
+    an empty primary, LSFPARS in extension 1 and LSF ARRAY in extension 2,
+    and is always Gauss-Hermite (its LSFMETHD card is the fitting strategy,
+    not the profile form).
+
+    Parameters
+    ----------
+    filename : str or Path
+
+    Returns
+    -------
+    parameters : numpy.ndarray
+        LSF parameters, (npar, nfiber), normalized for Gauss-Hermite.
+    array : numpy.ndarray
+        LSF sampled at each pixel, (nwidth, nfiber, npix).
+    method : str
+        Profile type, upper case.
+    """
+    from ... import datamodel as dm
+
+    lsf = dm.read_files("LSF", str(filename))
+    if lsf.io.primary_offset == -1:
+        # Python LSF builder: LSFPARS in the primary, LSFMETH string.
+        method = str(lsf.header.get("LSFMETH", "")).strip().upper()
+    else:
+        head = lsf.io.headers.get("lsfcoef") or lsf.header
+        method = str(head.get("LSFMETH", "GAUSS-HERMITE")).strip().upper()
+    array = None if lsf.lsfarray is None else np.asarray(lsf.lsfarray, dtype=float)
+    raw_parameters = np.asarray(lsf.lsfcoef, dtype=float).T
+    parameters = (_normalize_lsf_parameters(raw_parameters)
+                  if method in {"GAUSS-HERMITE", "GAUSS_HERMITE", "GH"}
+                  else raw_parameters)
     return parameters, array, method
 
 

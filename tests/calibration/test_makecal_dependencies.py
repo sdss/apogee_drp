@@ -93,6 +93,7 @@ def test_every_dependency_type_has_a_registered_builder():
         'detector', 'dark', 'flat', 'bpm', 'fiber', 'sparse', 'littrow',
         'psf', 'modelpsf', 'fpi', 'persist', 'persistmodel', 'flux',
         'response', 'wave', 'multiwave', 'dailywave', 'telluric', 'lsf',
+        'dailylsf',
     }
 
     assert set(makecal_module.BUILDERS) == expected
