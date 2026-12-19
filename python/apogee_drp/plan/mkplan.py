@@ -1091,6 +1091,11 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         elif (((expinfo['exptype'][i]=='SKYFLAT') or (expinfo['designid'][i]=='-999')) and
               (qachk['okay'][i]==True) and (expinfo['exptype'][i] not in caltypes)):
             sky.append(int(expinfo['num'][i]))
+        # Plate era (as DR17 apmkplan.pro): short OBJECT exposures with
+        #   10<nread<15, taken after the first plate of the night, are sky frames
+        elif ((not fps) and (expinfo['exptype'][i]=='OBJECT') and
+              (expinfo['nread'][i]>10) and (expinfo['nread'][i]<15) and (qachk['okay'][i]==True)):
+            sky.append(int(expinfo['num'][i]))
         # Object exposure, used to be >15
         elif (expinfo['exptype'][i]=='OBJECT') and (expinfo['nread'][i]>13) and (qachk['okay'][i]==True):
             exp.append(int(expinfo['num'][i]))
