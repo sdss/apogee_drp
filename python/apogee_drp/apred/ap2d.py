@@ -730,7 +730,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             
         # Add chi-squared to header
         if extract_type==4 or extract_type==5:
-            goodmask = ((chstr['mask'] & PIXBADVAL) == 0)   # mask bad pixels
+            goodmask = ((np.asarray(chstr['mask']).astype(np.int64) & PIXBADVAL) == 0)   # mask bad pixels (int64: NumPy 2 will not mix the bad value with int16)
             ngoodpix = np.sum(goodmask)
             chisq = np.nansum((chstr['flux'][goodmask]-ymodel[goodmask])**2 / chstr['err'][goodmask]**2)
             rchisq = chisq / ngoodpix  # reduced chi-squared

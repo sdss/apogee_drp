@@ -9,6 +9,9 @@ import pytest
 
 from apogee_drp.apred.cal import utils as cal_utils
 
+# NumPy 2 moved AxisError to numpy.exceptions
+AxisError = getattr(getattr(np, "exceptions", None), "AxisError", None) or np.AxisError
+
 
 def calibration_frame(flux, err=None, mask=None, header=None):
     flux = np.asarray(flux)
@@ -665,7 +668,7 @@ def test_running_nanmedian_rejects_scalar():
 
 
 def test_running_nanmedian_rejects_invalid_axis():
-    with pytest.raises(np.AxisError):
+    with pytest.raises(AxisError):
         cal_utils.running_nanmedian([1.0, 2.0], width=3, axis=1)
 
 
@@ -772,5 +775,5 @@ def test_interpolate_nonfinite_rejects_scalar():
 
 
 def test_interpolate_nonfinite_rejects_invalid_axis():
-    with pytest.raises(np.AxisError):
+    with pytest.raises(AxisError):
         cal_utils.interpolate_nonfinite([1.0, np.nan], axis=1)

@@ -83,7 +83,9 @@ class BitMask():
                 bitval|=np.uint64(2**j)
             except :
                 print('WARNING: undefined name: ',n)
-        return bitval
+        # A Python int combines with any integer mask array; NumPy 2 refuses
+        # np.uint64 & signed-integer arrays (no common integer type).
+        return int(bitval)
 
 
     def badval(self) :
@@ -95,7 +97,7 @@ class BitMask():
             if level == 1 :
                 try: val=val | np.uint64(2**i)
                 except: pdb.set_trace()
-        return val
+        return int(val)   # Python int: see getval
 
     def warnval(self) :
         """
@@ -105,7 +107,7 @@ class BitMask():
         for i,level in enumerate(self.level) :
             if level == 2 :
                 val=val | np.uint64(2**i)
-        return val
+        return int(val)   # Python int: see getval
 
 class StarBitMask(BitMask):
     '''
