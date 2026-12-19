@@ -385,3 +385,30 @@ def test_makecal_modelpsf_builds_missing_sparse_and_psf_first(monkeypatch, tmp_p
                         lambda product, name: False, raising=False)
     makecal.modelpsf("12-34", context)
     assert order == [("sparse", 12, False), ("psf", 34, False), "modelpsf"]
+
+
+def _idl_scan(centers, rows):
+    """Reference: IDL apmkpsf_epsf row loop, one row at a time."""
+    k2, out = 0, []
+    for j in rows:
+        while centers[k2] < j and k2 < len(centers) - 1:
+            k2 += 1
+        out.append(k2)
+    return np.array(out)
+
+
+def test_next_trace_index_sorted_matches_searchsorted():
+    centers = np.array([10.2, 17.0, 23.9, 30.5])
+    rows = np.arange(4, 40)
+    np.testing.assert_array_equal(psfcal._next_trace_index(centers, rows),
+                                  _idl_scan(centers, rows))
+
+
+def test_next_trace_index_crossed_traces_follow_idl_scan():
+    # Trace 2 is fitted just above trace 3 near the chip edge (DR17 flat
+    # 13840034, chip a, columns 0-130): IDL keeps going instead of failing.
+    centers = np.array([500.4, 507.6, 514.8, 513.3, 520.3])
+    rows = np.arange(495, 530)
+    k2 = psfcal._next_trace_index(centers, rows)
+    np.testing.assert_array_equal(k2, _idl_scan(centers, rows))
+    assert np.all(np.diff(k2) >= 0)

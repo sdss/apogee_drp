@@ -384,6 +384,27 @@ def _idl_mean_frames(frames, bits):
         total = flux if total is None else total + flux
     return total / np.float32(len(frames))
 
+
+def _next_trace_index(centers, rows):
+    """For each row, the index of the trace at or above it, as IDL's scan
+    ``while trace[i,k2] lt j and k2 lt ntrace-1 do k2+=1`` finds it.
+
+    The scan only moves forward, so it also works when two fitted traces
+    cross near the chip edge.  For sorted traces it equals
+    ``searchsorted(centers, rows)`` clipped to ``ntrace-1``.
+    """
+    ntrace = len(centers)
+    if not np.any(np.diff(centers) < 0):
+        return np.minimum(np.searchsorted(centers, rows, side="left"), ntrace - 1)
+    k2 = np.zeros(len(rows), int)
+    k = 0
+    for n, row in enumerate(rows):
+        while centers[k] < row and k < ntrace - 1:
+            k += 1
+        k2[n] = k
+    return k2
+
+
 def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
                             average=50, scat=1, bad_pixel_bits=None):
     """Make the empirical PSF (apEPSF profiles) of one chip, deblending fibers.
@@ -439,10 +460,10 @@ def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
         ``"hi"`` (first and last detector row) and ``"img"`` (float32,
         shape (hi-lo+1, nx)).
 
-    Raises
-    ------
-    ValueError
-        If the traces are not sorted by row in some column.
+    Notes
+    -----
+    Traces whose fits cross near the chip edge are handled as IDL does
+    (see :func:`_next_trace_index`).
     """
     red = np.asarray(frame["flux"], dtype=float).copy()
     mask = np.asarray(frame.get("mask", np.zeros(red.shape, int)))
@@ -487,9 +508,7 @@ def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
         if not np.isfinite(column).any():
             continue
         centers = trace[:, i]
-        if np.any(np.diff(centers) < 0):
-            raise ValueError(f"traces are not sorted by row in column {i}")
-        k2 = np.minimum(np.searchsorted(centers, rows, side="left"), ntrace - 1)
+        k2 = _next_trace_index(centers, rows)
         k1 = np.maximum(k2 - 1, 0)
         d2 = rows - centers[k2]
         d1 = np.where(k1 != k2, rows - centers[k1], dmax + 1.0)
