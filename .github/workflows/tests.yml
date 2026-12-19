@@ -54,7 +54,7 @@ jobs:
           # One resolve, so the other packages cannot upgrade the pinned ones
           # (a separate install moved numpy past 1.19 and broke astropy 5.0).
           python -m pip install ${{ matrix.pins }} \
-            esutil astroplan psycopg2-binary luigi dill emcee sdss-access sdssdb
+            esutil astroplan psycopg2-binary luigi dill emcee corner sdss-access sdssdb
           # SDSS packages at the versions Utah loads. Their setup.py files do
           # not all build (holtztools 1.0.1), so put their python/ folders on
           # PYTHONPATH as the Utah modules do.
@@ -75,5 +75,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/python:${{ env.DEPS_PATH }}
           MPLBACKEND: Agg
-        # setup.cfg's addopts are for the doc tests; clear them for the unit tests
-        run: python -m pytest -o addopts= -p no:cacheprovider -ra tests
+        # setup.cfg's addopts are for the doc tests; clear them for the unit tests.
+        # Keep going past a module that fails to import, so one broken import
+        # does not hide every other result.
+        run: python -m pytest -o addopts= -p no:cacheprovider -ra --continue-on-collection-errors tests
