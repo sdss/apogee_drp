@@ -4,3 +4,4 @@ astropy
 scipy
 dlnpyutils
 doppler
+threadpoolctl

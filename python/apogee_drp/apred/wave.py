@@ -39,12 +39,36 @@ from astropy.table import Table
 from dlnpyutils import utils as dln,robust,ladfit
 import time
 import traceback
+import contextlib
+try:
+    from threadpoolctl import threadpool_limits
+except ImportError:  # pragma: no cover
+    threadpool_limits = None
 
 chips = ['a','b','c']
 colors = ['r','g','b','c','m','y']
 xlim = [[16400,17000],[15900,16500],[15100,15800]]
 
 DEBUG = False
+
+
+def _single_thread_blas(func):
+    """ Run func with BLAS/LAPACK limited to one thread.
+
+    The wavecal row fits are many small least-squares problems.  On a
+    many-core node a multithreaded BLAS makes their SVDs slower, not faster
+    (58770 apo25m dailywave: 17.8 min with the node's MKL threads, 7.6 min
+    with one).  Forked row-fit workers inherit the limit.
+    """
+    @wraps(func)
+    def wrapper(*args,**kwargs):
+        if threadpool_limits is None:
+            limit = contextlib.nullcontext()
+        else:
+            limit = threadpool_limits(limits=1,user_api='blas')
+        with limit:
+            return func(*args,**kwargs)
+    return wrapper
 
 def getarcpairs(frameinfo,linestr):
     """
@@ -235,9 +259,10 @@ def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=Fal
         print(wfile+' wavelength calibration file already exists')
 
 
+@_single_thread_blas
 def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npoly=4,reject=3,
             plot=False,hard=True,verbose=False,clobber=False,init=False,nofit=False,test=False,
-            nosave=False,dependencies=False,nproc=1):
+            nosave=False,dependencies=False,nproc=1,rowplots=False):
     """ 
     APOGEE wavelength calibration
 
@@ -281,6 +306,11 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
     nproc : int, optional
        Number of processes for fitting the rows with more than one group
        (these do not depend on each other).  Default is 1 (serial).
+       BLAS is limited to one thread during wavecal.
+    rowplots : boolean, optional
+       Save a residual plot (wave_resid_<num>_fiber<row>.png, in the current
+       directory) for each row with more than one group.  Default is False;
+       they are also saved when plot and hard are both set.
 
     Returns
     -------
@@ -683,7 +713,7 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
         xglobal = rowfit['xglobal']
         linestr['used'][thisrow] = 0    # initialize to not used
 
-        if ngroup>1 and hard:
+        if ngroup>1 and hard and (rowplots or plot):
             figfile = 'wave_resid_'+str(nums[0])+'_fiber'+str(row)+'.png'
             matplotlib.use('Agg')
             fig,ax = plt.subplots()
