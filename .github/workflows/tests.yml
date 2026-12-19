@@ -1,0 +1,65 @@
+# Run the unit tests on every pull request and on pushes to daily and main.
+#
+# "production" mirrors the Utah mwm/daily stack (Python 3.8, numpy 1.19,
+# astropy 5.0) and is the check to rely on. "latest" uses current releases
+# to show early what newer numpy/astropy/scipy will break; it is
+# informational and does not fail the run.
+#
+# Tests that need Utah data or services skip themselves when those are
+# missing, so a pass here does not replace a pipeline run at Utah.
+
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [daily, main]
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.stack }})
+    runs-on: ubuntu-22.04
+    continue-on-error: ${{ matrix.stack == 'latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stack: production
+            python: "3.8"
+            pins: >-
+              numpy==1.19.5 scipy==1.5.4 astropy==5.0 matplotlib==3.3.4
+              pyyaml==5.3.1 pytest==6.2.5
+          - stack: latest
+            python: "3.12"
+            pins: numpy scipy astropy matplotlib pyyaml pytest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip wheel
+          python -m pip install ${{ matrix.pins }}
+          # Other packages the pipeline imports (versions as at Utah where it matters)
+          python -m pip install esutil healpy astroplan psycopg2-binary luigi \
+            numba dill emcee sdss-access sdssdb
+          python -m pip install "git+https://github.com/sdss/dlnpyutils@1.0.11"
+          python -m pip install "git+https://github.com/sdss/holtztools@1.0.1"
+          python -m pip install --no-deps "git+https://github.com/sdss/doppler@1.0.10"
+          python -m pip list
+
+      - name: Run unit tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python
+          MPLBACKEND: Agg
+        # setup.cfg's addopts are for the doc tests; clear them for the unit tests
+        run: python -m pytest -o addopts= -p no:cacheprovider -ra tests
