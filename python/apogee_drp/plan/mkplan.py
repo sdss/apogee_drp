@@ -15,6 +15,7 @@ except ImportError:
 from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,utils,info
 from ..apred import mkcal
+from .. import dailylsf_enabled
 from . import mkslurm,check
 from sdss_access.path import path
 from astropy.io import fits
@@ -738,7 +739,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
         # Use the night's DailyLSF (apLSF-<chip>-<MJD>) if it exists, as for
         # the daily wavelength solution; otherwise the reference LSF.
         try:
-            if load.product_exists('dailylsf', int(mjd)):
+            if dailylsf_enabled() and load.product_exists('dailylsf', int(mjd)):
                 out['lsfid'] = int(mjd)
                 logger.info('Using DailyLSF '+str(mjd))
         except Exception as exc:

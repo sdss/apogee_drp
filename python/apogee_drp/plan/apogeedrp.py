@@ -11,6 +11,7 @@ from ..utils import spectra,yanny,apload,platedata,plan,email,info,slurm as slrm
 from ..apred import mkcal,calplots,qa,monitor
 from ..apred.cal.dependencies import calibration_dependency_tree
 from ..database import apogeedb
+from .. import dailylsf_enabled
 from . import mkplan,check
 from sdss_access.path import path
 from astropy.time import Time
@@ -3156,6 +3157,9 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
 
     if caltypes is None:
         caltypes = ['psf','flux','arcs','dailywave','fpi','dailylsf','telluric']
+        if not dailylsf_enabled():
+            # Only on request until DailyLSF is switched on (etc/apogee_drp.yml)
+            caltypes.remove('dailylsf')
     else:
         caltypes = [c.lower() for c in caltypes]
         if 'wave' in caltypes:
@@ -3522,7 +3526,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
                         logger.info(str(m)+' No object exposures')
                         continue
                     # The night's DailyLSF replaces the reference LSF if it exists
-                    if load.product_exists('dailylsf',int(m)):
+                    if dailylsf_enabled() and load.product_exists('dailylsf',int(m)):
                         lsfid = int(m)
                     calinfo['num'][j] = str(m)+'-'+str(lsfid)
                     logger.info(str(m)+' '+str(m)+'-'+str(lsfid))

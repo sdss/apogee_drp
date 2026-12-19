@@ -39,3 +39,20 @@ if os.path.exists(custom_config_fn):
 
 
 __version__ = '0.1.0'
+
+
+def dailylsf_enabled():
+    """Whether the daily pipeline builds and uses DailyLSF files.
+
+    The ``dailylsf`` setting of the configuration (default False), unless
+    the environment variable ``APOGEE_DRP_DAILYLSF`` is set (1/true/yes
+    turns it on, anything else off).
+
+    Returns
+    -------
+    bool
+    """
+    value = os.environ.get('APOGEE_DRP_DAILYLSF')
+    if value is not None:
+        return value.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(config.get('dailylsf', False))
