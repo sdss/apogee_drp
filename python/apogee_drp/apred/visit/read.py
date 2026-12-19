@@ -15,21 +15,25 @@ Function                  Reads
 :func:`sanitize_frame`    Zeros NaN pixels in freshly read spectra
 ========================  ====================================================
 
-All frames are returned as :class:`~apogee_drp.apred.visit.models.VisitFrame`
-with arrays in (fiber, pixel) order.
+Files are read with :func:`apogee_drp.datamodel.read_files` from their
+layouts in :mod:`apogee_drp.datamodel.layouts`.  Frames are returned as
+:class:`~apogee_drp.datamodel.frame.Frame` with arrays in (fiber, pixel)
+order and coefficients in (fiber, coefficient) order.
 """
 
 from __future__ import annotations
 
+import functools
+import os
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 from astropy.io import fits
 
-from .io import read_cframes
-from .models import ChipFrame, VisitFrame
-from .visit import CHIPS, Visit
+from ... import datamodel as dm
+from ...datamodel.frame import Frame
+from .visit import Visit
 
 
 def _exposure_field(exposure: Any, name: str) -> Any:
@@ -38,20 +42,6 @@ def _exposure_field(exposure: Any, name: str) -> Any:
         return exposure[name]
     except (KeyError, IndexError, TypeError, ValueError):
         return getattr(exposure, name, None)
-
-
-def _hdu_by_name(hdul: fits.HDUList, name: str, fallback: int | None = None) -> Any:
-    """Return the data of the HDU whose EXTNAME matches ``name`` (spaces and
-    case ignored), else of HDU ``fallback``, else None.
-    """
-    wanted = name.replace(" ", "").upper()
-    for hdu in hdul[1:]:
-        extname = str(hdu.header.get("EXTNAME", "")).replace(" ", "").upper()
-        if extname == wanted:
-            return hdu.data
-    if fallback is not None and fallback < len(hdul):
-        return hdul[fallback].data
-    return None
 
 
 def _fiber_major(data: Any, nfiber: int, name: str) -> np.ndarray:
@@ -76,16 +66,24 @@ def _pixel_image(data: Any, shape: tuple, name: str) -> np.ndarray:
     raise ValueError(f"{name} shape {array.shape} does not match frame {shape}")
 
 
-def _coefficients_by_fiber(frame: VisitFrame, nfiber: int = 300) -> None:
-    """Files store wavelength/LSF coefficients [coef, fiber]; use [fiber, coef]."""
-    for chip in frame:
-        for name in ("wcoef", "lsfcoef"):
-            value = getattr(chip, name, None)
-            if value is None:
-                continue
-            value = np.asarray(value)
-            if value.ndim == 2 and value.shape[1] == nfiber and value.shape[0] != nfiber:
-                setattr(chip, name, value.T.copy())
+def _file_key(path: Any) -> tuple:
+    """Cache key of a file: its name, size and modification time, so a
+    file rewritten in the same process is read again."""
+    stat = os.stat(path)
+    return (str(path), stat.st_size, stat.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=12)
+def _lsf_coefficients(key: tuple) -> np.ndarray:
+    """LSF coefficients (nfiber, ncoef) of an apLSF file (see :func:`_file_key`)."""
+    return dm.read_files("LSF", key[0]).lsfcoef
+
+
+@functools.lru_cache(maxsize=12)
+def _wave_solution(key: tuple) -> tuple[np.ndarray, np.ndarray]:
+    """Coefficients (nfiber, ncoef) and wavelength image of an apWave file."""
+    wave = dm.read_files("Wave", key[0])
+    return wave.wcoef, wave.wavelength
 
 
 # ----------------------------------------------------------------------
@@ -152,9 +150,8 @@ def read_relflux(visit: Visit, plugmap: Any) -> np.ndarray:
     filename = visit.flux_file
     if plugmap is None or filename is None:
         return np.ones(300, dtype=np.float32)
-    with fits.open(filename, memmap=False) as hdul:
-        index = 2 if len(hdul) > 2 else 1
-        return np.asarray(hdul[index].data, dtype=np.float32).squeeze()
+    return np.asarray(dm.read_files("Flux", filename).throughput,
+                      dtype=np.float32).squeeze()
 
 
 def check_files(files: Sequence[str], *, mjd: int, kind: str) -> None:
@@ -191,12 +188,8 @@ def check_files(files: Sequence[str], *, mjd: int, kind: str) -> None:
 # ----------------------------------------------------------------------
 # Spectra
 # ----------------------------------------------------------------------
-def read_1d(visit: Visit, framenum: str) -> VisitFrame:
+def read_1d(visit: Visit, framenum: str) -> Frame:
     """Read the ap1D spectra of one exposure.
-
-    The spectra are read with :meth:`ApLoad.spectrum`.  If a chip has no
-    wavelength coefficients, they are taken from the file's ``WAVEPARS``
-    extension when present.
 
     Parameters
     ----------
@@ -206,21 +199,14 @@ def read_1d(visit: Visit, framenum: str) -> VisitFrame:
 
     Returns
     -------
-    frame : VisitFrame
+    frame : Frame
+        Flux, error and mask, and the wavelengths and wavelength
+        coefficients (``WAVEPARS``) when the files have them.
     """
-    files = visit.oned_files(framenum)
-    frame = VisitFrame.from_mapping(visit.load.spectrum(int(framenum)))
-    for chip, filename in zip(frame, files):
-        chip.filename = str(filename)
-        if chip.wcoef is None and Path(filename).exists():
-            with fits.open(filename, memmap=False) as hdul:
-                wavepars = _hdu_by_name(hdul, "WAVEPARS")
-            if wavepars is not None:
-                chip.wcoef = _fiber_major(wavepars, chip.flux.shape[0], "ap1D WAVEPARS")
-    return frame
+    return dm.read_files("1D", visit.oned_files(framenum))
 
 
-def sanitize_frame(frame: VisitFrame, *, bad_error: float = 1e30) -> int:
+def sanitize_frame(frame: Frame, *, bad_error: float = 1e30) -> int:
     """Zero non-finite pixels of freshly read spectra and flag them.
 
     A pixel with non-finite flux or error, or error <= 0, gets flux 0, error
@@ -228,7 +214,7 @@ def sanitize_frame(frame: VisitFrame, *, bad_error: float = 1e30) -> int:
 
     Parameters
     ----------
-    frame : VisitFrame
+    frame : Frame
         Modified in place.
     bad_error : float, optional
         Error given to bad pixels.
@@ -250,7 +236,7 @@ def sanitize_frame(frame: VisitFrame, *, bad_error: float = 1e30) -> int:
     return nbad
 
 
-def attach_calibration(frame: VisitFrame, visit: Visit, *, newwave: bool = False) -> VisitFrame:
+def attach_calibration(frame: Frame, visit: Visit, *, newwave: bool = False) -> Frame:
     """Add the wavelength and LSF calibrations to an ap1D frame.
 
     For each chip this sets ``lsfcoef`` from the apLSF file, and
@@ -261,7 +247,7 @@ def attach_calibration(frame: VisitFrame, visit: Visit, *, newwave: bool = False
 
     Parameters
     ----------
-    frame : VisitFrame
+    frame : Frame
         Modified in place.
     visit : Visit
         Supplies :attr:`~Visit.wave_files`, :attr:`~Visit.lsf_files` and
@@ -271,38 +257,28 @@ def attach_calibration(frame: VisitFrame, visit: Visit, *, newwave: bool = False
 
     Returns
     -------
-    frame : VisitFrame
+    frame : Frame
         The same frame.
 
     Raises
     ------
     ValueError
-        If an apLSF file has no 2-D coefficient array for the frame's
-        fibers, or a calibration array does not match the frame shape.
+        If an apLSF or apWave file lacks its coefficients, or a
+        calibration array does not match the frame shape.
     """
     wavefiles = visit.wave_files
     lsffiles = visit.lsf_files
     for index, chip in enumerate(frame):
         shape = chip.flux.shape
         nfiber = shape[0]
-        with fits.open(lsffiles[index], memmap=False) as hdul:
-            lsf_data = next(
-                (hdu.data for hdu in hdul
-                 if hdu.data is not None and np.asarray(hdu.data).ndim == 2
-                 and nfiber in np.asarray(hdu.data).shape),
-                None,
-            )
-            if lsf_data is None:
-                raise ValueError(
-                    f"no two-dimensional LSF coefficient array with {nfiber} fibers "
-                    f"in {lsffiles[index]}")
-            chip.lsfcoef = _fiber_major(lsf_data, nfiber, "LSF coefficients")
+        chip.lsfcoef = _fiber_major(_lsf_coefficients(_file_key(lsffiles[index])),
+                                    nfiber, "LSF coefficients")
         if newwave or chip.wcoef is None or chip.wavelength is None:
-            with fits.open(wavefiles[index], memmap=False) as hdul:
-                if newwave or chip.wcoef is None:
-                    chip.wcoef = _fiber_major(hdul[1].data, nfiber, "wave coefficients")
-                if newwave or chip.wavelength is None:
-                    chip.wavelength = _pixel_image(hdul[2].data, shape, "wavelength image")
+            wcoef, wavelength = _wave_solution(_file_key(wavefiles[index]))
+            if newwave or chip.wcoef is None:
+                chip.wcoef = _fiber_major(wcoef, nfiber, "wave coefficients")
+            if newwave or chip.wavelength is None:
+                chip.wavelength = _pixel_image(wavelength, shape, "wavelength image")
         chip.lsffile = str(lsffiles[index])
         chip.wavefile = str(wavefiles[index])
         chip.wave_dir = str(visit.plate_dir)
@@ -317,7 +293,7 @@ def attach_calibration(frame: VisitFrame, visit: Visit, *, newwave: bool = False
     return frame
 
 
-def check_wavelengths(frame: VisitFrame) -> None:
+def check_wavelengths(frame: Frame) -> None:
     """Check each chip has a wavelength image and per-fiber coefficients.
 
     Raises
@@ -359,7 +335,7 @@ def shift_from_table(table: Any) -> dict:
     return out
 
 
-def read_cframe(visit: Visit, framenum: str) -> VisitFrame:
+def read_cframe(visit: Visit, framenum: str) -> Frame:
     """Read the apCframe files of one exposure.
 
     Parameters
@@ -370,17 +346,24 @@ def read_cframe(visit: Visit, framenum: str) -> VisitFrame:
 
     Returns
     -------
-    frame : VisitFrame
-        With ``shift`` converted to a dict (see :func:`shift_from_table`).
+    frame : Frame
+        With ``shift`` converted to a dict (see :func:`shift_from_table`),
+        ``tellstar`` the telluric-star table, and ``metadata["plugmap"]``
+        = {"fiberdata": PLUGMAP table, "metadata": PLUGMAP HEADER table}
+        (lower-case columns).  Each chip keeps the file's tables in
+        ``extra``.
     """
     files = visit.cframe_files(framenum)
     check_files(files, mjd=visit.mjd, kind="Cframe")
-    frame = read_cframes(files)
-    frame.shift = shift_from_table(frame.shift)
+    frame = dm.read_files("Cframe", files)
+    frame.shift = shift_from_table(frame.table("shift"))
+    frame.tellstar = frame.table("tellstar")
+    frame.metadata["plugmap"] = {"fiberdata": frame.table("plugmap"),
+                                 "metadata": frame.table("plugmap_header")}
     return frame
 
 
-def read_plate(visit: Visit) -> VisitFrame:
+def read_plate(visit: Visit) -> Frame:
     """Read the apPlate files (a, b, c) of the visit.
 
     Parameters
@@ -389,46 +372,15 @@ def read_plate(visit: Visit) -> VisitFrame:
 
     Returns
     -------
-    frame : VisitFrame
-        Flux, error and mask, plus wavelength, sky, telluric and the
-        coefficient arrays when the files have them.
+    frame : Frame
+        All the apPlate HDUs (see the ``"Plate"`` layout); the tables
+        are in each chip's ``extra``.
 
     Raises
     ------
     ValueError
-        If a chip lacks flux, error or mask.
+        If a file lacks a required HDU.
     """
-    files = visit.plate_files
-    optional = {
-        "wavelength": ("WAVELENGTH", 4, np.float64),
-        "sky": ("SKYFLUX", 5, np.float32),
-        "skyerr": ("SKYERROR", 6, np.float32),
-        "telluric": ("TELLURIC", 7, np.float32),
-        "telluricerr": ("TELLURICERROR", 8, np.float32),
-        "wcoef": ("WAVECOEFFICIENTS", 9, np.float64),
-        "lsfcoef": ("LSFCOEFFICIENTS", 10, np.float64),
-    }
-    chips = []
-    for chip_name, filename in zip(CHIPS, files):
-        with fits.open(filename, memmap=False) as hdul:
-            flux = _hdu_by_name(hdul, "FLUX", 1)
-            error = _hdu_by_name(hdul, "ERROR", 2)
-            mask = _hdu_by_name(hdul, "MASK", 3)
-            if flux is None or error is None or mask is None:
-                raise ValueError(f"plate chip {chip_name} lacks flux/error/mask")
-            values: dict[str, Any] = {
-                "filename": str(filename),
-                "header": hdul[0].header.copy(),
-                "flux": np.asarray(flux, dtype=np.float32).copy(),
-                "err": np.asarray(error, dtype=np.float32).copy(),
-                "mask": np.asarray(mask, dtype=np.int16).copy(),
-            }
-            for name, (extname, fallback, dtype) in optional.items():
-                value = _hdu_by_name(hdul, extname, fallback)
-                if value is not None:
-                    values[name] = np.asarray(value, dtype=dtype).copy()
-        chips.append(ChipFrame(**values))
-    frame = VisitFrame(*chips)
-    _coefficients_by_fiber(frame)
+    frame = dm.read_files("Plate", visit.plate_files)
     frame.validate()
     return frame

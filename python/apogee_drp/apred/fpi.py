@@ -357,7 +357,7 @@ def getfpiwave(fpilines,wcoef,fpipeaks,verbose=True):
         fpilines['wave'][ind] = wave.func_multi_poly(x,*wpars,npoly=4)
 
     # Final FPI line table, one row per unique FPI line
-    fpilinestr = np.zeros(len(fpipeaks),dtype=np.dtype([('id',int),('chip',np.str,10),('x',float),('height',float),
+    fpilinestr = np.zeros(len(fpipeaks),dtype=np.dtype([('id',int),('chip',str,10),('x',float),('height',float),
                                                         ('flux',float),('wave',float),('wsig',float),('nfiber',int)]))
     fpilinestr['id'] = np.arange(len(fpipeaks))+1
     # chip loop
@@ -658,15 +658,30 @@ def fpiwavesol(fpilinestr,fpilines,wcoef,verbose=True,doplot=False):
     return newwcoef,newwaves,fpilines
     
 def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred='daily'):
-    """
-    Save the FPI wavelength information
-    outfile: output file name (with no chip tag in name)
-    mjd5: day MJD value
-    fpinum: FPI full-frame exposure number
-    fpiwcoef: new wavelength coefficients [3,5,300]
-    fpiwaves: new wavelength array [3,300,2048]
-    fpilinestr: table of unique FPI lines and wavelengths
-    fpilines: table of all FPI full-frame line measurements (all fibers)
+    """Write the apWaveFPI files, one per chip, through the datamodel.
+
+    Parameters
+    ----------
+    outfile : str
+        Output name without the chip; the chip is put after "WaveFPI".
+    mjd5 : int
+        Day MJD.
+    fpinum : int
+        FPI full-frame exposure number (FRAME card).
+    fpiwcoef : numpy.ndarray
+        Wavelength coefficients, (3, 5, 300).
+    fpiwaves : numpy.ndarray
+        Wavelengths, (3, 300, 2048).
+    fpilinestr : table
+        Unique FPI lines and their wavelengths (with a ``chip`` column).
+    fpilines : table
+        Every FPI line measured in the full frame (with a ``chip`` column).
+    apred : str, optional
+        Reduction version (APRED card).  Default "daily".
+
+    Returns
+    -------
+    None
     """
 
     nchips,npoly,nfibers = fpiwcoef.shape
@@ -699,7 +714,12 @@ def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred
         hdu.append(fits.table_to_hdu(Table(fpilines[ind])))
         hdu[4].header['COMMENT'] = 'Table of full-frame FPI line measurements'
         hdu[4].header['EXTNAME'] = 'FPILINES'
-        hdu.writeto(outfile.replace('WaveFPI','WaveFPI-'+chip),overwrite=True)
+        from .. import datamodel as dm
+        values = dict(wcoef=fpiwcoef[ichip,:,:], wavelength=fpiwaves[ichip,:,:],
+                      fpiwave=Table(fpilinestr[np.where(fpilinestr['chip']==chip)[0]]),
+                      fpilines=Table(fpilines[ind]))
+        dm.write_files(dm.from_hdus("WaveFPI", hdu, values), "WaveFPI",
+                       outfile.replace('WaveFPI','WaveFPI-'+chip))
 
         
 def fpi1dwavecal(planfile=None,frameid=None,out=None,instrument=None,fpiid=None,

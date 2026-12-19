@@ -55,7 +55,7 @@ PathLike = Union[str, Path]
 _PRODUCT_NAMES = {"DailyWave": "dailywave", "Telluric": "telluric"}
 
 
-def read_files(kind: str, files: PathLike | Sequence[PathLike]):
+def read_files(kind: str, files: PathLike | Sequence[PathLike], *, fields=None):
     """Read files of a type.
 
     Parameters
@@ -64,6 +64,10 @@ def read_files(kind: str, files: PathLike | Sequence[PathLike]):
         File type, e.g. ``"Cframe"`` or ``"apCframe"`` (see ``LAYOUTS``).
     files : str, Path or sequence of them
         One file, or the chip files in order a, b, c.
+    fields : str or sequence of str, optional, keyword-only
+        Read only these fields (``"name[k]"`` for one item of a repeated
+        HDU; empty for the primary header only).  See
+        :func:`~apogee_drp.datamodel.fitsio.read_layout`.  Default: all.
 
     Returns
     -------
@@ -81,8 +85,8 @@ def read_files(kind: str, files: PathLike | Sequence[PathLike]):
     """
     lay = layout(kind)
     if isinstance(files, (str, Path)):
-        return read_layout(files, lay)
-    items = [read_layout(f, lay) for f in files]
+        return read_layout(files, lay, fields=fields)
+    items = [read_layout(f, lay, fields=fields) for f in files]
     if len(items) == 3 and lay.chips == CHIPS:
         if lay.container is ChipFrame:
             return Frame(*items)
@@ -166,12 +170,40 @@ def filenames(kind: str, load=None, *, apred: str | None = None,
 
 
 def read(kind: str, load=None, *, apred: str | None = None,
-         telescope: str | None = None, **kwargs):
-    """Read a file type by its identifiers (see :func:`filenames` and
-    :func:`read_files`).
+         telescope: str | None = None, fields=None, **kwargs):
+    """Read a file type by its identifiers.
+
+    Parameters
+    ----------
+    kind : str
+        File type.
+    load : ApLoad, optional
+        Gives the file names.  Default ``ApLoad(apred=apred,
+        telescope=telescope)``.
+    apred, telescope : str, optional, keyword-only
+        Used when ``load`` isn't given.
+    fields : sequence of str, optional, keyword-only
+        Read only these fields (see :func:`read_files`).  Default: all.
+    **kwargs
+        ``ApLoad.filename`` arguments (``num``, ``plate``, ``mjd``,
+        ``field``, ...), as for :func:`filenames`.
+
+    Returns
+    -------
+    container, Frame or ChipSet
+        As :func:`read_files`: one container for a file type without chips,
+        all chips otherwise.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a file doesn't exist.
+    ValueError
+        If ``kind`` is unknown or a file lacks a required HDU.
     """
     return read_files(kind, _one_or_all(filenames(kind, load, apred=apred,
-                                                  telescope=telescope, **kwargs)))
+                                                  telescope=telescope, **kwargs)),
+                      fields=fields)
 
 
 def write(data: Any, kind: str, load=None, *, apred: str | None = None,
@@ -192,12 +224,81 @@ def exists(kind: str, load=None, *, apred: str | None = None,
                                                    telescope=telescope, **kwargs))
 
 
+def from_hdus(kind: str, hdus, values: dict):
+    """Container of a file type, for a writer that builds its HDUs itself.
+
+    The data are taken from ``values`` and the headers from ``hdus``, the
+    HDUs the writer made, in layout order, so :func:`write_files` writes
+    them unchanged.  A field whose value is None and whose HDU is present
+    is written back as that HDU's empty image.
+
+    Parameters
+    ----------
+    kind : str
+        File type.
+    hdus : astropy.io.fits.HDUList or sequence of HDUs
+    values : dict
+        Data of each field, as given to the HDUs (a list for a repeated
+        HDU); fields not given are None.
+
+    Returns
+    -------
+    container
+
+    Raises
+    ------
+    ValueError
+        If ``hdus`` has fewer HDUs than ``values`` needs.
+    """
+    import numpy as np
+
+    lay = layout(kind)
+    hdus = list(hdus)
+    container = lay.container(header=hdus[0].header.copy())
+    info = container.io
+    index = 0
+    for spec in lay.hdus:
+        if spec.field is None:          # header-only primary
+            index += 1
+            continue
+        value = values.get(spec.field)
+        if spec.repeat:
+            value = list(value or [])
+            exts = hdus[index:index + len(value)]
+            index += len(value)
+        else:
+            exts = hdus[index:index + 1]
+            index += 1
+            if value is None:
+                if exts and index > 1:
+                    info.placeholders[spec.field] = exts[0].header.copy()
+                continue
+        if len(exts) < (len(value) if spec.repeat else 1):
+            raise ValueError(f"{kind}: no HDU for {spec.field}")
+        items = value if spec.repeat else [value]
+        out = []
+        for k, item in enumerate(items):
+            if spec.kind == "image":
+                item = np.asarray(item)
+                # The writer looks up an item of a repeated HDU as "field[k]".
+                key = f"{spec.field}[{k}]" if spec.repeat else spec.field
+                info.dtypes[key] = item.dtype
+                if spec.transpose and item.ndim == 2:
+                    item = item.T
+            out.append(item)
+        setattr(container, spec.field, out if spec.repeat else out[0])
+        if index - len(exts) > 0:       # extension headers (the primary
+            headers = [ext.header.copy() for ext in exts]   # one is ``header``)
+            info.headers[spec.field] = headers if spec.repeat else headers[0]
+    return container
+
+
 def _one_or_all(names: List[str]):
     return names[0] if len(names) == 1 else names
 
 
 __all__ = [
-    "read", "write", "read_files", "write_files", "filenames", "exists",
+    "read", "write", "read_files", "write_files", "from_hdus", "filenames", "exists",
     "layout", "LAYOUTS", "Layout", "HDU", "IOInfo", "read_layout", "write_layout",
     "ChipFrame", "Frame", "ChipSet", "StarSpectrum", "CHIPS", "calibration",
     "BPM", "DarkCal", "DarkRate", "Detector", "FlatCal", "Littrow", "Persist",

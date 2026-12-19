@@ -75,7 +75,8 @@ def test_non_dithered_spectral_flat_is_quadratic_model():
     )
 
     np.testing.assert_allclose(output, flat)
-    np.testing.assert_allclose(spectral[0, :], profile, rtol=1e-10)
+    # The flat is float32, as in IDL (fltarr).
+    np.testing.assert_allclose(spectral[0, :], profile, rtol=1e-6)
     assert not np.any(mask)
 
 
@@ -154,7 +155,9 @@ def test_dithered_spectral_smoothing_runs_along_x(monkeypatch):
     flat_module.make_flat_chip(
         np.ones((40, 60)), np.zeros((40, 60), np.uint32),
         dithered=True, bad_pixel_bits=0)
-    assert calls == [(100, 10), 100, (1, 50)]
+    # The (100, 10) local-flat smoothing is idl.zap; the spectral flat is
+    # smoothed 100 pixels, then 50 along x.
+    assert calls == [100, (1, 50)]
 
 
 def test_dithered_kludge_repairs_top_and_bottom_rows_not_columns():
@@ -175,7 +178,7 @@ def test_non_dithered_spectral_profile_varies_with_x():
     image = np.broadcast_to((1 + x / 100)[None, :], (40, 60)).copy()
     _, spectral, _ = flat_module.make_flat_chip(
         image, np.zeros_like(image, np.uint32), bad_pixel_bits=0)
-    np.testing.assert_allclose(spectral[0], 1 + x / 100, rtol=1e-10)
+    np.testing.assert_allclose(spectral[0], 1 + x / 100, rtol=1e-6)
     np.testing.assert_allclose(spectral[:, 10], spectral[0, 10])
 
 
@@ -275,7 +278,9 @@ def test_combine_flat_frames_medians_groups(monkeypatch, tmp_path):
             write_2d(load, number, chip, value, mask=number)
     summed, masks, header = flat_module.combine_flat_frames(
         load, [10, 11, 12], nrep=2)
-    np.testing.assert_allclose(summed, 53.5)
+    # IDL median of an even number of values takes the upper middle one:
+    # median(1, 100) = 100, plus the single-frame group 3.
+    np.testing.assert_allclose(summed, 103)
     np.testing.assert_array_equal(masks, 12)
     assert isinstance(header, fits.Header)
 

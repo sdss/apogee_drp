@@ -444,7 +444,7 @@ def test_allfile_downloads_missing_file(load, monkeypatch):
     assert load.http_access.get.call_args.kwargs["chip"] == "b"
 
 
-def test_allfile_verbose_reports_local_and_download_paths(
+def test_allfile_verbose_reports_download_path(
     load, monkeypatch, capsys
 ):
     load.verbose = True
@@ -453,8 +453,6 @@ def test_allfile_verbose_reports_local_and_download_paths(
     load.allfile("Dark", num=123, chip="a", download=True)
 
     output = capsys.readouterr().out
-    assert "allfile: root= Dark chip= a" in output
-    assert "filePath:" in output
     assert "downloadPath:" in output
     load.sdss_path.url.assert_called_once()
 
@@ -640,3 +638,62 @@ class TestWave:
 
         with pytest.raises(ValueError, match="extension 2"):
             wave_load.wave(457, chip="a")
+
+
+# --- ApLoad.read (datamodel step 5) -------------------------------------------
+
+def test_read_returns_a_frame_of_containers(frame_load):
+    from apogee_drp import datamodel as dm
+    frame = frame_load.read("2D", 123)
+    assert isinstance(frame, dm.Frame)
+    assert frame.chipb.flux.shape == (2, 3)
+    assert np.all(frame.chipc.flux == 3.0)
+    assert frame.chipa.header["CHIP"] == "a"
+
+
+def test_read_one_chip_and_some_fields(frame_load):
+    chip = frame_load.read("ap2D", 123, chip="b", fields=["flux"])
+    assert np.all(chip.flux == 2.0)
+    assert chip.err is None
+    assert chip.io.partial
+
+
+def test_read_rejects_a_chip_the_type_does_not_have(frame_load):
+    with pytest.raises(ValueError, match="no chip"):
+        frame_load.read("2D", 123, chip="d")
+
+
+def test_read_calibration_chipset(load, tmp_path, monkeypatch):
+    from apogee_drp import datamodel as dm
+
+    def filename(kind, num=None, chip=None, **kwargs):
+        assert kind == "Flux"
+        return str(tmp_path / f"apFlux-{chip}-{int(num):08d}.fits")
+
+    monkeypatch.setattr(load, "filename", filename)
+    for index, chip in enumerate("abc"):
+        dm.write_files(dm.FluxCal(relflux=np.ones((3, 5)), throughput=np.full(3, index),
+                                  refspec=np.zeros(5), medrefspec=np.zeros(5)),
+                       "Flux", filename("Flux", num=7, chip=chip))
+    flux = load.read("Flux", 7)
+    assert isinstance(flux, dm.ChipSet)
+    assert np.all(flux.chipc.throughput == 2)
+
+
+def test_read_download_uses_allfile(load, tmp_path, monkeypatch):
+    calls = []
+
+    def allfile(root, chip=None, download=False, **kwargs):
+        calls.append((root, chip, download, kwargs.get("num")))
+        path = tmp_path / f"ap2D-{chip}.fits"
+        if not path.exists():
+            fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.ones((2, 3))),
+                          fits.ImageHDU(np.ones((2, 3))),
+                          fits.ImageHDU(np.zeros((2, 3), np.uint16))]).writeto(path)
+        return str(path)
+
+    monkeypatch.setattr(load, "allfile", allfile)
+    load.read("2D", 5, chip="a", download=True)
+    assert calls == [("2D", "a", True, 5)]
+    with pytest.raises(ValueError, match="download"):
+        load.read("DailyWave", 61381, download=True)

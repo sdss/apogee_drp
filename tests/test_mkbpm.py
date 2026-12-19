@@ -25,7 +25,7 @@ def environment(monkeypatch, tmp_path):
     class FakeLoad:
         prefix = "ap"
 
-        def filename(self, kind, num=None, chip=None, chips=False, **kwargs):
+        def filename(self, kind, num=None, chip=None, **kwargs):
             directory = tmp_path / kind.lower()
             directory.mkdir(parents=True, exist_ok=True)
             if chip is not None:
@@ -55,12 +55,11 @@ def environment(monkeypatch, tmp_path):
 
 
 def output_files(env, bpmid=BPMID):
-    representative = env.load.filename("BPM", num=bpmid, chips=True)
-    return [Path(representative.replace("BPM-", f"BPM-{chip}-")) for chip in "abc"]
+    return [Path(env.load.filename("BPM", num=bpmid, chip=chip)) for chip in "abc"]
 
 
 def lockfile(env, bpmid=BPMID):
-    return Path(env.load.filename("BPM", num=bpmid, chips=True) + ".lock")
+    return Path(env.load.filename("BPM", num=bpmid) + ".lock")
 
 
 def assert_lock_cleared(env):

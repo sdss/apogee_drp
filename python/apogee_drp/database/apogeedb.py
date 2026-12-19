@@ -64,7 +64,7 @@ register_adapter(np.int16, addapt_np_int16)
 register_adapter(np.int32, addapt_np_int32)
 register_adapter(np.int64, addapt_np_int64)
 register_adapter(np.uint64, addapt_np_uint64)
-register_adapter(np.bool, addapt_np_bool)
+register_adapter(bool, addapt_np_bool)
 register_adapter(np.bool_, addapt_np_bool)
 
 def cast_date(value, cursor):
@@ -77,7 +77,7 @@ oids_bool = (16,)
 #def cast_bool_none(value, cursor):
 #    if value is None:
 #        return False
-#    return np.bool(value)
+#    return bool(value)
 #new_type = pg.extensions.new_type(oids_bool, "BOOL", cast_bool_none)
 #register_type(new_type)
 def cast_bool_none(value, cursor):
@@ -108,7 +108,7 @@ oids_int = (20,21,23)
 def cast_int_none(value, cursor):
     if value is None:
         return -9999
-    return np.int(value)
+    return int(value)
 new_type = pg.extensions.new_type(oids_int, "INT", cast_int_none)
 register_type(new_type)
 # Cast None's for floats
@@ -116,7 +116,7 @@ oids_float = (700,701)
 def cast_float_none(value, cursor):
     if value is None:
         return -999999.
-    return np.float(value)
+    return float(value)
 new_type = pg.extensions.new_type(oids_float, "FLOAT", cast_float_none)
 register_type(new_type)
 
@@ -319,10 +319,10 @@ class DBSession(object):
                 return data
 
             # Get numpy data types
-            d2d = {'smallint':np.int, 'integer':np.int, 'bigint':np.int, 'real':np.float32,
-                   'double precision':np.float64,'text':(np.str,200),'char':(np.str,5),
-                   'timestamp':(np.str,50), 'timestamp with time zone':(np.str,50),
-                   'timestamp without time zone':(np.str,50),'boolean':np.bool}
+            d2d = {'smallint':int, 'integer':int, 'bigint':int, 'real':np.float32,
+                   'double precision':np.float64,'text':(str,200),'char':(str,5),
+                   'timestamp':(str,50), 'timestamp with time zone':(str,50),
+                   'timestamp without time zone':(str,50),'boolean':bool}
             dt = []
             for i,name in enumerate(selcolnames):
                 if name in headdict.keys():

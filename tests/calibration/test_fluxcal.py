@@ -103,11 +103,21 @@ def simple_frames(npix=64, nfiber=8):
 
 
 def test_reference_spectrum_follows_smooth_lamp():
-    fluxes, masks = simple_frames()
+    # The reference is one polynomial fit to the three chips placed side by
+    # side with 150-pixel gaps (as IDL apmkfluxcal), so the lamp must be
+    # smooth across the chips.  The 41-pixel median filter flattens the
+    # ends of each chip, so only the interior is compared.
+    npix, nfiber = 2048, 2
+    pixel = np.arange(npix, dtype=float)
+    fluxes = [np.repeat((100 + 0.002 * (pixel + chip * (npix + 150)))[:, None],
+                        nfiber, axis=1) for chip in range(3)]
+    masks = [np.zeros((npix, nfiber), dtype=np.int16) for _ in range(3)]
     fitted, original = fluxcal.make_reference_spectra(
         fluxes, masks, median_width=5)
-    assert fitted.shape == original.shape == (64, 3)
-    np.testing.assert_allclose(fitted[10:-10, 0], fluxes[0][10:-10, 0], rtol=2e-4)
+    assert fitted.shape == original.shape == (npix, 3)
+    for chip in range(3):
+        np.testing.assert_allclose(fitted[40:-40, chip],
+                                   fluxes[chip][40:-40, 0], rtol=2e-4)
 
 
 def test_reference_ignores_masked_outlier():
@@ -171,7 +181,9 @@ def test_flux_calibration_preserves_relative_fiber_throughput():
     _, throughput = fluxcal.make_flux_calibrations(
         fluxes, masks, reference, mjd=59000, median_width=3,
         fill_width=5, smooth_width=3)
-    np.testing.assert_allclose(throughput[0], scale / np.median(scale))
+    # Normalized by the IDL median, which for an even number of fibers is
+    # the upper middle value (1.5 here).
+    np.testing.assert_allclose(throughput[0], scale / 1.5, rtol=1e-6)
 
 
 def test_littrow_region_is_interpolated():
@@ -346,7 +358,8 @@ def test_build_response_writes_three_vectors(monkeypatch, tmp_path):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         fits.HDUList([
             fits.PrimaryHDU(), fits.ImageHDU(), fits.ImageHDU(),
-            fits.ImageHDU(np.ones(20)),
+            fits.ImageHDU(np.ones(20), name="REFERENCE SPECTRUM"),
+            fits.ImageHDU(np.ones(20), name="MEDIAN REFERENCE SPECTRUM"),
         ]).writeto(filename)
     for filename in load.product_files("wave", 99):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)

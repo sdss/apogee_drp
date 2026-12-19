@@ -476,6 +476,15 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     return
 
 
+def set_observatory(spec,telescope):
+    """ Set the Doppler spectrum's observatory ('apo' or 'lco') from the telescope name
+        and drop any cached barycentric correction."""
+    spec.observatory = 'lco' if str(telescope).strip().lower().startswith('lco') else 'apo'
+    if hasattr(spec,'bc'):
+        del spec.bc
+    return spec
+
+
 def dorv(allvisit,starver,obj=None,telescope=None,apred=None,clobber=False,verbose=False,tweak=False,
          plot=False,windows=None,apstar_vers='stars',logger=None):
     """ Do the Doppler rv jointfit from list of files
@@ -534,6 +543,11 @@ def dorv(allvisit,starver,obj=None,telescope=None,apred=None,clobber=False,verbo
             visitfile = load.allfile('Visit',plate=int(allvisit['plate'][i]),mjd=allvisit['mjd'][i],
                                      fiber=allvisit['fiberid'][i],field=allvisit['field'][i])
         spec = doppler.read(visitfile,badval=badval)
+        # doppler.read() picks the site from the file name ('apVisit' -> APO),
+        # but SDSS-V names LCO visits apVisit-*-lco25m-*: set it from the telescope
+        # so barycorr() uses the right location.
+        telescope = allvisit['telescope'][i] if 'telescope' in allvisit.colnames else load.telescope
+        set_observatory(spec,telescope)
 
         # Check that we have good pixels to work with
         if np.sum(~spec.mask)==0:

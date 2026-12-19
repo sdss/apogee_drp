@@ -502,6 +502,114 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
     return graph if context.return_graph else None
 
 
+# Calibration types that makecal.pro builds for every entry of the master
+# calibration file when called with ID=1 (e.g. ``makecal,/dark``), and the
+# ones whose loop honours NSKIP.
+BATCH_TYPES = ("dark", "flat", "bpm", "wave", "multiwave", "lsf")
+NSKIP_TYPES = ("wave", "multiwave", "lsf")
+
+
+def batch_names(caltype, allcaldict, mjd=None, nskip=1):
+    """Return the entries makecal.pro's ID=1 ("all") mode builds.
+
+    Parameters
+    ----------
+    caltype : str
+        One of :data:`BATCH_TYPES`.
+    allcaldict : mapping
+        Master calibration tables from :func:`readcal`.
+    mjd : int, optional
+        Only entries whose first frame was taken on this MJD
+        (``frames/10000 eq getnum(mjd)`` in makecal.pro).
+    nskip : int, optional
+        Build every ``nskip``-th selected entry (wave, multiwave and lsf
+        only, as in makecal.pro). Default 1.
+
+    Returns
+    -------
+    list of str
+        Calibration names, in master-file order.
+
+    Notes
+    -----
+    makecal.pro's flat and bpm loops index the full table with the loop
+    counter instead of the selected rows (and the bpm entries have no
+    frames, so its /mjd selection fails there).  Here every type builds the
+    selected rows, and bpm entries are selected by their name (an exposure
+    number).
+    """
+    kind = caltype.lower()
+    if kind not in BATCH_TYPES:
+        raise ValueError(f"makecal has no all-entries mode for {caltype!r}")
+    table = allcaldict.get(kind)
+    if table is None or len(table) == 0:
+        return []
+    names = []
+    for row in table:
+        if mjd is not None:
+            field_name = "frames" if "frames" in table.dtype.names else "name"
+            frames = getnums(str(row[field_name]))
+            if not frames or int(frames[0]) // 10000 != int(mjd) - 55562:
+                continue
+        names.append(str(row["name"]).strip())
+    step = max(int(nskip or 1), 1) if kind in NSKIP_TYPES else 1
+    return names[::step]
+
+
+def makecal_batch(caltype, apred=None, telescope=None, mjd=None, nskip=1,
+                  **options):
+    """Build every master-file entry of one calibration type (ID=1 mode).
+
+    Python version of makecal.pro called with an ID of 1, as in
+    ``makecal --wave 1 --mjd 59000 --nskip 2`` or apred's ``cal.yaml``
+    modes.  Each entry is built with :func:`makecal`; an entry that fails
+    is reported and the others still run.
+
+    Parameters
+    ----------
+    caltype : str
+        One of :data:`BATCH_TYPES`.
+    apred, telescope : str, optional
+        Reduction version and telescope (or pass ``load``).
+    mjd : int, optional
+        Only build entries whose first frame is from this MJD.
+    nskip : int, optional
+        Build every ``nskip``-th entry (wave, multiwave, lsf).
+    **options
+        Passed to :func:`makecal`; ``calfile`` selects another master
+        calibration file (makecal.pro ``file=``).
+
+    Returns
+    -------
+    list of str
+        Names that were processed.
+
+    Raises
+    ------
+    RuntimeError
+        If any entry failed, after all have been tried.
+    """
+    import traceback
+
+    context = _context_from_arguments(apred, telescope, options)
+    names = batch_names(caltype, context.allcaldict, mjd=mjd, nskip=nskip)
+    print(f"makecal {caltype}: {len(names)} entries"
+          + (f" for MJD {mjd}" if mjd is not None else ""))
+    options = dict(options)
+    options.update(load=context.load, calfile=context.calfile,
+                   allcaldict=context.allcaldict)
+    failed = []
+    for name in names:
+        try:
+            makecal(caltype, name, **options)
+        except Exception:
+            traceback.print_exc()
+            failed.append(name)
+    if failed:
+        raise RuntimeError(f"makecal {caltype} failed for: " + ", ".join(failed))
+    return names
+
+
 @calibration_builder("detector")
 def detector(name: str, context: CalibrationContext) -> None:
     """Build detector calibration ``name`` (apDetector) from its calibration-
@@ -704,11 +812,27 @@ def persist(name: str, context: CalibrationContext) -> None:
 
 @calibration_builder("persistmodel")
 def persistmodel(name: str, context: CalibrationContext) -> None:
-    """Build persistence model ``name`` with the IDL routine (no Python port
-    yet).
+    """Check persistence model ``name`` (apPersistModel-[bc]-<name>).
+
+    The persistence model files are fitted outside the pipeline: IDL
+    makecal.pro calls MKPERSISTMODEL, but no such routine exists in the IDL
+    code either, and ap3d.pro notes that "the apPersistModel calibration
+    files are created separately".  So, as for IDL, makecal can only report
+    whether the files are there.
     """
     context.row("persistmodel", name)
-    _routine("mkpersistmodel")(name)
+    # Named by MJD, chips b and c only (ap3d.pro:
+    # apogee_filename('PersistModel',mjd=persistmodelid,chip=['b','c']))
+    files = [context.load.filename("PersistModel", mjd=int(name), chip=chip)
+             for chip in ("b", "c")]
+    if all(os.path.exists(f) for f in files):
+        if context.verbose:
+            print(f" persistmodel {name}: files present (made outside the "
+                  "pipeline)")
+        return
+    raise RuntimeError(
+        f"apPersistModel {name} does not exist and cannot be built by makecal: "
+        "the persistence model files are made outside the pipeline")
 
 
 @calibration_builder("flux")

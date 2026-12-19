@@ -1,6 +1,6 @@
 # Design: a common data model for APOGEE pipeline files
 
-Status: step 1 implemented (uncommitted), 2026-12-11; steps 2-5 to do.
+Status: steps 1-5 and Phase 3 done (2026-12-12 to 12-17), except the LSF writers (step 4), which wait for `joint-fpi-lsf` to be rebased onto this work.
 
 ## 1. Goal
 
@@ -81,7 +81,7 @@ datamodel/
     calibration.py   one container per calibration file type
 ```
 
-The unused first attempt (`ap1d.py`, `bpm.py`, `detector.py`, `base.py`, the old `frame.py` and `star.py`) is removed. `apred/visit/models.py` now only re-exports `ChipFrame` and `Frame` (as `VisitFrame`), so the visit code is unchanged until step 2. The planned `tables.py` and `headers.py` weren't needed for step 1: the engine reuses each table's column definitions and each HDU's header, which covers the IDL conventions exactly. They come with step 2, for building new tables and provenance headers.
+The unused first attempt (`ap1d.py`, `bpm.py`, `detector.py`, `base.py`, the old `frame.py` and `star.py`) is removed. `apred/visit/models.py` only re-exported `ChipFrame` and `Frame` (as `VisitFrame`) during step 1; step 2 removed it. The planned `tables.py` and `headers.py` weren't needed for step 1: the engine reuses each table's column definitions and each HDU's header, which covers the IDL conventions exactly. They come with step 2, for building new tables and provenance headers.
 
 ### 4.2 Layouts
 
@@ -156,10 +156,10 @@ File names come from `ApLoad.filename`; DailyWave and Telluric use the resolvers
 Each step is merged on its own after a check against real data. All runs write to scratch only.
 
 1. **Engine, layouts, containers and round-trip tests: done.** Layouts cover every file type in section 4.2, calibrations included.
-2. **Visit code.** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
-3. **ap2d and ap3d.** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
-4. **Calibration code**, one product at a time when its code is next touched, reads and writes through `dm`.
-5. **`ApLoad.read()`.**
+2. **Visit code: done (section 8).** `visit/read.py`'s readers and `visit/io.py`'s apCframe reader/writer become `dm.read`/`dm.write` calls. `visit/output.py` keeps only what isn't layout: the apVisit header contents and the plugmap/visit-row building. `apred/visit/models.py` goes away. Check: rerun the three-plan comparison from Phase 2; old and new products must be identical.
+3. **ap2d and ap3d: done (section 9).** The ap1D and ap2D writers use the layouts. Check: rerun one exposure through ap3d and ap2d in scratch and compare with the current output.
+4. **Calibration code**, one product at a time, reads and writes through `dm`. Detector calibrations (BPM, Dark, DarkRate, Detector, Flat, Littrow, Persist) and the apTelluric grid read: done (section 10). PSF/EPSF/ETrace/Fiber/Sparse/PSFModel, Flux, Wave/DailyWave, WaveFPI and the Telluric writer: done (section 11). Still to do: LSF, which waits for `joint-fpi-lsf` (DailyLSF) to be merged, since that branch rewrites `cal/lsf.py` and `utils/native_lsf.py`.
+5. **`ApLoad.read()`: done (section 12).**
 
 This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py` (step 2 does it). The other Phase 3 items, splitting the sinc math out of `combine.py` and merging the two dither modules, are independent.
 
@@ -170,7 +170,7 @@ This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py`
 3. **Names IDL didn't write:** new data gets the layout's EXTNAMEs. Data read from a file keeps exactly what the file had, including no EXTNAME, `SHFITERR`, and the mask dtype.
 4. **Calibration containers:** one small typed class per product.
 5. **ApLoad:** add `read()` only.
-6. **Names:** `Frame` and `ChipFrame` in `datamodel`; `VisitFrame` stays as an alias until step 2.
+6. **Names:** `Frame` and `ChipFrame` in `datamodel`; `VisitFrame` was an alias until step 2, which removed it.
 7. **Scope:** every calibration file type, including apPSF, apEPSF and apTelluric.
 
 ## 7. Step 1 results
@@ -181,3 +181,98 @@ This replaces Phase 3's planned merge of `io.py` and `output.py` into `write.py`
   - The stray `SIMPLE = T` that IDL MWRFITS leaves inside some extension headers (apDark, apLSF) is not written back. It is invalid there, and astropy won't write it without disabling verification.
   - Strings in IDL tables are padded with spaces, in astropy with NULs. Both are stripped on reading.
 - **Unit tests.** `tests/datamodel/test_datamodel.py` covers each reading rule above on small synthetic files.
+
+## 8. Step 2 results (2026-12-14)
+
+**What changed.** `visit/read.py` reads ap1D, apCframe, apPlate, apFlux, apLSF and apWave with `dm.read_files` (apLSF and apWave cached per file, keyed by name, size and mtime, so each is read once per visit). `visit/io.py` is merged into `visit/output.py`; the apCframe, apPlate and apVisit writers build `ChipFrame`/`StarSpectrum` containers and call `dm.write_files`, and `summary.py` adds the visit row to each apVisit file through `dm`. `apred/visit/models.py` and `VisitFrame` are gone; the visit code uses `datamodel.Frame`. `build_visit_hdul` became `build_visit_spectrum`. The Cframe, Plate and Visit layouts now carry exactly the header cards the Python writers wrote (the three differ in units, CTYPE2 and history lines).
+
+**Still read directly:** the apTelluric model grids in `visit/telluric.py` (only the two airmass HDUs bracketing the exposure are read; `dm` read whole files, ~840 MB per chip, so this waited for the partial read added in step 4, section 10), and two header-only peeks (`check_files`, the apVisit VISITFLG lookup in `summary.py`).
+
+**Check.** Old (4ee658f5) and new code run on four daily plans in scratch: the three Phase 2 plans (28708/61376 normal, 28724/61376, 28529/61370 sky) and 28742/61381 (the harness plan). 28724/61376 fails identically in both (not enough good telluric fits) and the sky plan writes no frame products, so 28708 and 28742 are the ones that exercise the writers. 304 product files (18 apCframe, 6 apPlate, 276 apVisit, 2 apTellstar, 2 apVisitSum) are identical HDU by HDU (header cards, HISTORY apart from time stamps, dtypes, data, table columns), except the URI column of the visit rows, which holds the scratch tree path (`redux_old` vs `redux_new`) and agrees once that is swapped. Memory and run time are unchanged. Unit tests: the same 67 failures (and 2 collection errors) before and after.
+
+**Correction (2026-12-15).** That comparison checked header card values but not comments or card order, and missed two header changes in the step 2 commit (d93d239e): new HDUs lost the EXTNAME comment ("extension name"), and in new table HDUs EXTNAME moved from right after TFIELDS to the end. No values or data changed. Both are fixed in the engine (`new_header`, `_table_hdu`), and the check is now comment- and order-aware (section 9).
+
+## 9. Step 3 results (2026-12-15)
+
+**What changed.** `ap3d.write_ap2d` and the ap1D output of `ap2d.ap2dproc` build a `ChipFrame` and call `dm.write_files`. The 2D and 1D layouts carry exactly the cards these writers wrote (2D: BUNIT comments and the mask HISTORY; 1D: EXTNAME after the other cards, and the wavelength coefficients as `WAVECOEF` with `WAVEPARS` accepted as an alias). An HDU spec can now place EXTNAME among its cards. The writers set the variants the layout can't hold themselves: integer output (dtypes), a flux unit other than ADU, and the extract_type != 1 mask header. ap2Dmodel files are still written directly (no layout yet).
+
+**Engine fixes** (step 2 regressions above): new HDUs get EXTNAME with the comment astropy gives it, and a table's EXTNAME stays where its header had it (right after TFIELDS for new tables).
+
+**Check.** All comparisons are HDU by HDU and include card comments and order:
+
+- *ap3d/ap2d:* the harness cases `visit-ap3d-28742` and `visit-ap2d-28742` (plate 28742, MJD 61381, 2 exposures), run with the step 2 code and the new code. The 6 ap2D, 6 ap1D and 6 ap2Dmodel files have identical data; headers differ only by run paths and timings. Running two ap3d jobs at once fails on `Stale file handle` (both decompress raw files to the same scratch path), so the ap3d runs were made one after the other.
+- *Visit products:* the pre-step-2 code (4ee658f5), twice, and the new code, in one Slurm job on the four plans of section 8. The 304 products of the new code are identical to the old ones apart from the URI path (and so the URI column width); the two old runs differ from each other only in the same way. A run of the same code on a different node differs at ~1e-9 relative in the telluric fits, so old and new must be run in the same job.
+- *Unit tests:* the same 67 failures and 2 collection errors as before step 2; the production round-trip tests (`APOGEE_DATAMODEL_ROUNDTRIP=1`) pass.
+
+## 10. Step 4 results, part 1 (2026-12-16)
+
+**Partial reads.** `dm.read`, `dm.read_files` and `read_layout` take `fields=`: only those fields' data is read (the primary header always is). `"models[3]"` reads one item of a repeated HDU (the list has None for the others), and `fields=()` reads the primary header only. HDUs are still matched as in a full read, so a missing required HDU is still an error. A container read in part has `io.partial` set and `write_files` refuses it.
+
+**What changed.**
+- `build_bpm`, `build_dark` (apDark and apDarkRate), `build_flat`, `build_detector`, `build_littrow` and `build_persist` build their containers and call `dm.write_files`. Each container is given the header the old writer produced. That includes `EXTEND`, which astropy writes for a bare `PrimaryHDU`. It also includes the primary EXTNAME without a comment in apBPM, apLittrow and apPersist. apDarkRate stays without an EXTNAME.
+- The layouts now name new HDUs as the Python writers do: `LINEARITY CORRECTION` (apDetector), `LITTROW MASK` (apLittrow) and `PERSIST_RATE` (apPersist). The old names are kept as aliases. IDL files have no EXTNAMEs in these products, so they are still read by position.
+- `build_bpm` reads only the MASK of the dark and the flat (`fields=["mask"]`) instead of `fits.getdata(ext=3)`. The full read would load the ~1 GB dark cube.
+- `visit/telluric.load_preconvolved_telluric` reads the apTelluric header first and then only the wavelength and the two airmass models that bracket the exposure. It no longer opens the file directly.
+
+The DARKLOG and FLATLOG summary tables are not file types in the layouts and are still written directly. So is the read of the ap2Dmodel in `build_littrow`, since ap2Dmodel has no layout.
+
+**Check.**
+- The harness cases `cal-detector-13390003`, `cal-bpm-53540002`, `cal-dark-53540002`, `cal-flat-53550017`, `cal-littrow-13400052` and `cal-persist-13400061` were run in one Slurm job, first with the step 3 code (749d4baa) and then with the new code.
+- The comparison covers every FITS file of each run, the intermediates (ap2D, apPSF, ...) included, and includes card comments and order. The products are identical. The only differences are the AP3D timing cards and paths that contain the run directory (DARKFILE, BPMFILE, and HISTORY lines).
+- The `visit-ap1dvisit-28742` case (plate 28742, 256 products) was run the same way, to check the telluric read. The products are identical. The only differences are the run-directory paths in the visit-row tables (apVisit HDU 11 and apVisitSum), as in step 3.
+- The first run of the new code had a bug: the end of the telluric loop was indented into the `else:` of the single-model branch, so no models were loaded. The new loader tests now cover this case.
+- Unit tests: 1070 passed and 29 skipped, including new tests for partial reads and for the telluric grid loader (one model, interpolation between two models, and an airmass past the last model).
+
+## 11. Step 4 results, part 2 (2026-12-16)
+
+**What changed.**
+- `build_fiber`, `build_sparse`, `build_psf` and `build_modelpsf` (`apred/cal/psfcal.py`) write apFiber, apETrace, apPSF, apSparse and apPSFModel through `dm.write_files`, and `apred/psf.saveepsf` writes apEPSF. The Fiber calibration read in `_reference_positions` goes through `dm`.
+- `build_flux` writes apFlux through `dm`, and `build_response` reads only the reference spectrum (`fields=["refspec"]`). apResponse has no layout and is still written directly.
+- `wave.save_apWave` (apWave, which also writes the daily wave solution), `fpi.save_fpiwave` (apWaveFPI) and `cal/telluric._write_telluric` (apTelluric) write through `dm`. `cal/telluric._load_wave_grid` reads the apWave wavelengths through `dm`.
+- New `dm.from_hdus(kind, hdus, values)`: a container from the HDUs a writer built, with the data from `values` and the headers from the HDUs. `save_apWave` and `save_fpiwave` set EXTNAME after the data, without a comment, and write empty images for missing data. `skycal` reuses the apWave HDUs. With `from_hdus` these writers keep their HDU-building code and only the file write moves to the layout.
+- Layout changes, so new files are written as the Python writers write them, with the old names kept as aliases:
+  - the apPSF image is `PSF` (alias `PSF IMAGE`);
+  - the apFlux median spectrum is `MEDIAN REFERENCE SPECTRUM` (alias `MEDIUM REFERENCE SPECTRUM`);
+  - the apFlux RELATIVE FLUX and THROUGHPUT HDUs get their BUNIT cards;
+  - the apPSFModel LABELS and X are float32;
+  - the apEPSF and apPSF trace tables keep lowercase column names.
+- Single-HDU files: astropy's `fits.writeto` drops EXTEND even when the header has it (apETrace, apFiber), but a bare `PrimaryHDU` adds it (apSparse). Each writer gives `dm` a header that matches what it wrote before.
+
+**Not done.**
+- **LSF.** The default (native, joint) LSF writer is in `utils/native_lsf.py`, which the `joint-fpi-lsf` branch rewrites. That branch also adds DailyLSF. Converting the LSF writers now would conflict with it, so they go through `dm` after that branch is rebased onto the merged refactor. The LSF reads in `cal/telluric.py` wait with them.
+- **Lines.** The `_lines.fits` table from `save_apWave` is still written with `Table.write`.
+
+**Check.**
+- Two Slurm jobs ran the step 4 part 1 code (b00d2ced) and then the new code in each job:
+  - `cal-fiber-53920003`, `cal-sparse-53550048`, `cal-psf-58190003` and `cal-modelpsf-53550048-53570003`;
+  - `cal-flux-58190013`, `cal-wave-58190004`, `cal-dailywave-61381`, `cal-fpi-58190009` and `cal-telluric-61381-53780015`.
+- Every FITS file of each run was compared HDU by HDU, including card comments and order. apSparse, apPSFModel, apWave, the daily apWave files (245 files, 0 differences) and apWaveFPI are identical. apPSF, apEPSF, apETrace, apFiber and apFlux differ only in the cards copied from the ap2D header: the AP3D timing cards and the run-directory paths (DARKFILE, BPMFILE, HISTORY).
+- The first run found one real difference: apTelluric models were written as float64 instead of float32. For a repeated HDU, `from_hdus` recorded the on-disk dtype under the field name, but the writer looks it up per item (`models[k]`). This is fixed, and the `from_hdus` test now uses float32 models. The rerun of the telluric case (old and new code in one job) gives 47 files with 0 differences.
+- Unit tests on Utah: 1076 passed, 29 skipped. Four response and flux tests had built a four-HDU apFlux fixture, which the layout correctly rejects; the fixtures now write a complete apFlux. New tests cover `from_hdus` (apWave with empty images and a table; apTelluric with data in the primary and repeated HDUs) and reading the IDL flux name.
+
+## 12. Step 5 results (2026-12-16)
+
+`ApLoad.read(kind, num=None, chip=None, *, fields=None, download=False, **kwargs)` reads any file type of the layouts into its container:
+- With no `chip`, it reads every chip: a `Frame` for frame types, a `ChipSet` for calibrations.
+- With `chip`, it reads one container. A file type without chips also gives one container.
+- `fields=` reads only some fields, as `dm.read_files` does.
+- `download=True` gets the files through `allfile` (sdss_access). DailyWave and Telluric get their names from `products.py` and don't support download.
+
+It is a thin wrapper over `dm.filenames` and `dm.read_files`. As decided (section 6, item 5), ApLoad's existing methods (`frame`, `spectrum`, `cframe`, `wave`, `ap1D`, ...) are unchanged and keep their return types. Moving their callers to `read()` is left for when each caller is next touched. That also fixes the `spectrum()` ap1D fallbacks noted in section 3.
+
+**Check.**
+- Unit tests on Utah: 1081 passed, 29 skipped. Five new tests cover a Frame of three chips, one chip with `fields`, a chip the type lacks, a calibration ChipSet, and `download` through `allfile`.
+- Read-only check on production files (apo25m, daily). `read("2D", 58190013)` matches `ApLoad.frame` (flux and mask, all chips), `read("1D", ..., chip="b")` matches `ApLoad.spectrum`, and `read("Wave", 58190004, fields=["wavelength"])` matches `ApLoad.wave`. Flux, Wave, DailyWave (61381), PSF and EPSF also read.
+- No writer changed, so there are no products to compare.
+
+
+## 13. Phase 3 results (2026-12-17)
+
+- **Sinc math.** `_safe_sinc`, `sinc_interlaced` and `interlace_pair` moved unchanged from `visit/combine.py` to the new `visit/sinc.py`. `combine.py` imports them from there, and `apogee_drp.apred.visit` still exports them.
+- **Dither modules.** The apPlate dither-history script (`apred/dither_history.py`) is now `visit.dither.dither_history(pattern, output, *, plot, verbose)`. It reads RELSHIFT from the PAIR table through `dm` and returns the JD and shift arrays. `apred/dither_history.py` is kept as an alias, so `python -m apogee_drp.apred.dither_history` still works.
+- New and changed functions in steps 4 and 5 now have NumPy-style docstrings (numpydoc validation: no problems).
+
+**Check.**
+- Unit tests on Utah: 1082 passed, 29 skipped. A new test reads a synthetic apPlate with a PAIR table and an unreadable file.
+- ap1dvisit on plan apPlan-28742-61381, with old and new code in the same job: 353 files. The only differences are the run-directory paths in the URI column of the apVisit and apVisitSum files.
+- `dither.dat` from the old `main()`, the new `dither_history` and the alias are byte-identical on the run's real apPlate file. The unreadable file is skipped by all three.

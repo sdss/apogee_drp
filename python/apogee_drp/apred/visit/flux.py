@@ -12,8 +12,8 @@ from typing import Any
 
 import numpy as np
 
-from .io import BADERR
-from .models import ChipFrame, VisitFrame
+from .output import BADERR
+from ...datamodel.frame import ChipFrame, Frame
 from ...utils import idl
 from ...utils.numerics import idl_robust_poly_fit
 
@@ -197,12 +197,12 @@ def _set_fluxnorm(chips: list[ChipFrame], value: float) -> None:
 
 
 def flux_calibrate(
-    frame: VisitFrame,
+    frame: Frame,
     plugmap: Any,
     *,
     badmask: int = BADMASK,
     copy_frame: bool = True,
-) -> VisitFrame:
+) -> Frame:
     """Put the visit spectra on an approximate flux scale (IDL ``ap1dfluxing``).
 
     1. Relative response (shape with wavelength): the hot telluric
@@ -225,7 +225,7 @@ def flux_calibrate(
 
     Parameters
     ----------
-    frame : VisitFrame
+    frame : Frame
         Combined visit spectra with wavelengths.
     plugmap : dict or object
         Plugmap with ``fiberdata`` (spectrographid, holetype, objtype,
@@ -238,7 +238,7 @@ def flux_calibrate(
 
     Returns
     -------
-    calibrated : VisitFrame
+    calibrated : Frame
         Spectra in approximately erg/s/cm^2/A.  ``metadata["fluxcorr"]``
         has each row's norm (0 for unused rows); the headers get FLUXNORM
         (median norm) and the response coefficients and standards used.

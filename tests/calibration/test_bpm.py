@@ -56,11 +56,12 @@ def environment(monkeypatch, tmp_path):
     darkmasks = {chip: np.zeros((8, 10), dtype=np.uint8) for chip in "abc"}
     flatmasks = {chip: np.zeros((8, 10), dtype=np.uint8) for chip in "abc"}
 
-    def getdata(filename, ext=None):
+    def read_files(kind, filename, fields=None):
         path = Path(filename)
-        read_calls.append((path, ext))
+        read_calls.append((path, kind, fields))
         chip = path.name.split("-")[1]
-        return (darkmasks if "Dark" in path.name else flatmasks)[chip].copy()
+        masks = darkmasks if kind == "Dark" else flatmasks
+        return SimpleNamespace(mask=masks[chip].copy())
 
     monkeypatch.setattr(
         bpm.apload, "ApLoad",
@@ -72,7 +73,7 @@ def environment(monkeypatch, tmp_path):
         lock_calls.append((Path(filename), kwargs)),
     )
     monkeypatch.setattr(bpm, "PixelBitMask", FakePixelBitMask)
-    monkeypatch.setattr(bpm.fits, "getdata", getdata)
+    monkeypatch.setattr(bpm.dm, "read_files", read_files)
     monkeypatch.setattr(bpm.utils, "software_version", lambda: "git-test")
     monkeypatch.setattr(bpm.utils, "reduction_version", lambda: "drp-test")
     return SimpleNamespace(root=tmp_path, load=load, apload_calls=apload_calls,
@@ -247,11 +248,12 @@ class TestMkbpmWorkflow:
         assert all(filename.exists() for filename in output_files(environment))
         assert_lock_cleared(environment)
 
-    def test_reads_dark_and_flat_mask_extension_three_for_each_chip(self, environment):
+    def test_reads_only_the_dark_and_flat_masks_for_each_chip(self, environment):
         bpm.build_bpm(BPMID, darkid=DARKID, flatid=FLATID)
         assert len(environment.read_calls) == 6
-        assert all(ext == 3 for _, ext in environment.read_calls)
-        assert [path.name for path, _ in environment.read_calls] == [
+        assert all(fields == ["mask"] for _, _, fields in environment.read_calls)
+        assert [kind for _, kind, _ in environment.read_calls] == ["Dark", "Flat"] * 3
+        assert [path.name for path, _, _ in environment.read_calls] == [
             f"apDark-a-{DARKID:08d}.fits", f"apFlat-a-{FLATID:08d}.fits",
             f"apDark-b-{DARKID:08d}.fits", f"apFlat-b-{FLATID:08d}.fits",
             f"apDark-c-{DARKID:08d}.fits", f"apFlat-c-{FLATID:08d}.fits",
@@ -300,7 +302,7 @@ class TestMkbpmWorkflow:
     def test_zero_flat_id_is_treated_as_no_flat(self, environment):
         bpm.build_bpm(BPMID, darkid=DARKID, flatid=0)
         assert len(environment.read_calls) == 3
-        assert all("Dark" in path.name for path, _ in environment.read_calls)
+        assert all("Dark" in path.name for path, _, _ in environment.read_calls)
 
     def test_output_directories_are_created(self, environment):
         directory = environment.root / "bpm"
@@ -309,13 +311,13 @@ class TestMkbpmWorkflow:
         assert all(filename.parent == directory and filename.exists() for filename in output_files(environment))
 
     def test_lock_is_cleared_after_read_failure(self, environment, monkeypatch):
-        monkeypatch.setattr(bpm.fits, "getdata", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("boom")))
+        monkeypatch.setattr(bpm.dm, "read_files", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("boom")))
         with pytest.raises(OSError, match="boom"):
             bpm.build_bpm(BPMID, darkid=DARKID, flatid=FLATID)
         assert_lock_cleared(environment)
 
     def test_lock_is_cleared_after_write_failure(self, environment, monkeypatch):
-        monkeypatch.setattr(bpm.fits.HDUList, "writeto", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("write failed")))
+        monkeypatch.setattr(bpm.dm, "write_files", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("write failed")))
         with pytest.raises(OSError, match="write failed"):
             bpm.build_bpm(BPMID, darkid=DARKID, flatid=FLATID)
         assert_lock_cleared(environment)

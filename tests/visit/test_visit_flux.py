@@ -5,7 +5,7 @@ from apogee_drp.apred.visit.flux import (
     H_ZEROPOINT_FLAMBDA,
     flux_calibrate,
 )
-from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 
 
 def _frame(npix=240):
@@ -19,7 +19,7 @@ def _frame(npix=240):
         chips.append(ChipFrame(flux, np.full_like(flux, 10.0),
                      np.zeros_like(flux, dtype=np.int16), wavelength=wavelength,
                      sky=np.full_like(flux, 100.0), skyerr=np.full_like(flux, 2.0)))
-    return VisitFrame(*chips)
+    return Frame(*chips)
 
 
 def _plugmap(fiberid, objtype, hmag):

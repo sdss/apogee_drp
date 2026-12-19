@@ -5,6 +5,8 @@ import os
 import numpy as np
 from astropy.io import fits
 
+from ... import datamodel as dm
+from ...datamodel.calibration import BPM
 from ...utils import apload, utils
 from ...utils import provenance
 from ...utils.bitmask import PixelBitMask
@@ -212,11 +214,11 @@ def build_bpm(bpmid, apred="daily", telescope="apo25m", darkid=None,
         pixmask = PixelBitMask()
         for ichip, chip in enumerate(CHIPS):
             darkfile = load.filename("Dark", num=darkid, chip=chip)
-            darkmask = fits.getdata(darkfile,ext=3)
+            darkmask = dm.read_files("Dark", darkfile, fields=["mask"]).mask
 
             if flatid is not None and int(flatid) > 0:
                 flatfile = load.filename("Flat", num=flatid, chip=chip)
-                flatmask = fits.getdata(flatfile,ext=3)
+                flatmask = dm.read_files("Flat", flatfile, fields=["mask"]).mask
             else:
                 flatfile = None
                 flatmask = None
@@ -227,12 +229,12 @@ def build_bpm(bpmid, apred="daily", telescope="apo25m", darkid=None,
                 darkmask, flatmask=flatmask, badrows=rows, pixmask=pixmask
             )
             mask = mask.astype(np.int16)
-            
-            primary = fits.PrimaryHDU(mask)
-            primary.header["EXTNAME"] = "BPM"
 
-            _add_provenance(primary.header, darkfile, flatfile)
-            
-            fits.HDUList([primary]).writeto(
-                output_files[ichip], overwrite=True
-            )
+            # The mask is the primary HDU (EXTNAME BPM, no comment, as
+            # this writer always wrote it).
+            header = fits.Header()
+            header["EXTEND"] = True
+            header["EXTNAME"] = "BPM"
+            _add_provenance(header, darkfile, flatfile)
+            dm.write_files(BPM(mask=mask, header=header), "BPM",
+                           output_files[ichip])

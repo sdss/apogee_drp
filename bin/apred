@@ -38,13 +38,49 @@ if __name__ == '__main__' :
     bits = int(args.flag,2)
     base = os.path.basename(planfile)
 
-    # IDL for --idl and for the cal.yaml/dailycal.yaml/.cal modes (as bin/makecal)
-    if args.idl or not any(base.startswith(p) for p in PLANPREFIXES):
+    # IDL only with --idl
+    if args.idl:
         try:
             run_idl(planfile,args.flag,clobber)
         except:
             traceback.print_exc()
         sys.exit()
+
+    # Calibration modes of apred.pro: cal.yaml, dailycal.yaml and <mjd>.cal
+    #  build every dark/flat/bpm/wave/lsf entry of a master calibration file
+    #  (flag bits 1,2,4,8,16), the last two from dailycal.yaml, and <mjd>.cal
+    #  only the entries of that MJD.  Same as makecal --<type> 1 [--mjd].
+    calmode = (base in ['cal.yaml','dailycal.yaml'] or '.cal' in base)
+    if calmode:
+        from apogee_drp.utils import plan as plan_utils
+        from apogee_drp.apred.cal import makecal as pymakecal
+        try:
+            planstr = plan_utils.load(planfile,np=True)
+        except Exception:
+            planstr = {}
+        def planval(key,default):
+            try: return planstr[key]
+            except Exception: return default
+        apred = planval('apred_vers','daily')
+        telescope = planval('telescope','apo25m')
+        opts = dict(apred=apred,telescope=telescope,clobber=args.clobber,verbose=True)
+        mjd = None
+        if base!='cal.yaml':
+            opts['calfile'] = os.path.join(os.environ['APOGEE_DRP_DIR'],'data','cal','dailycal.yaml')
+        if base not in ['cal.yaml','dailycal.yaml']:
+            mjd = int(base.split('.')[0])
+        status = 0
+        for bit,caltype in [(1,'dark'),(2,'flat'),(4,'bpm'),(8,'wave'),(16,'lsf')]:
+            if (bits & bit) != 0:
+                try:
+                    pymakecal.makecal_batch(caltype,mjd=mjd,**opts)
+                except Exception:
+                    traceback.print_exc()
+                    status = 1
+        sys.exit(status)
+
+    if not any(base.startswith(p) for p in PLANPREFIXES):
+        raise ValueError('Unrecognized plan file: '+planfile)
 
     print('planfile: ',planfile)
     print('flag: ',args.flag)

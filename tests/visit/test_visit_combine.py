@@ -7,11 +7,10 @@ from apogee_drp.apred.visit.combine import (
     convert_wcoef_to_half_pixel,
     dither_combine,
     interlace_frame_pair,
-    interlace_pair,
-    sinc_interlaced,
 )
+from apogee_drp.apred.visit.sinc import interlace_pair, sinc_interlaced
 from apogee_drp.apred.visit.dither import ShiftRecord
-from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 
 
 def test_sinc_shortcuts_return_original_samples_and_variance():
@@ -90,7 +89,7 @@ def _synthetic_frame(offset, value):
                      telluric=np.full(shape, 0.9, dtype=np.float32),
                      telluricerr=np.full(shape, 0.01, dtype=np.float32), wcoef=wcoef,
                      lsfcoef=np.array([[2, 0, 0, 0, 1]], dtype=float)))
-    return VisitFrame(*chips, shift={"chipfit": np.array([0, offset, offset, offset])})
+    return Frame(*chips, shift={"chipfit": np.array([0, offset, offset, offset])})
 
 
 def test_interlace_frame_pair_complete_fields():

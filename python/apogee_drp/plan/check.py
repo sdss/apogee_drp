@@ -703,7 +703,7 @@ def check(nums,apred,telescope,verbose=True,logger=None):
     if logger is None:
         logger = dln.basiclogger()
 
-    dt = np.dtype([('num',int),('exptype',(np.str,50)),('mask',int),('okay',bool)])
+    dt = np.dtype([('num',int),('exptype',(str,50)),('mask',int),('okay',bool)])
     out = np.zeros(nexp,dtype=dt)
     out['mask'] = -1
     out['okay'] = False

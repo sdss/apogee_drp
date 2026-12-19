@@ -10,6 +10,8 @@ import warnings
 import numpy as np
 from astropy.io import fits
 
+from ... import datamodel as dm
+from ...datamodel.calibration import DarkCal, DarkRate
 from ...utils import apload, utils
 from ...utils import provenance
 from .. import ap3d
@@ -613,15 +615,15 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
 
                 _add_provenance(header, darkid, load)
 
-                fits.HDUList([
-                    fits.PrimaryHDU(header=header),
-                    fits.ImageHDU(dark, name="DARK"),
-                    fits.ImageHDU(chi2, name="CHI-SQUARED"),
-                    fits.ImageHDU(mask, name="MASK"),
-                ]).writeto(output_files[ichip], overwrite=True)
-
-                fits.writeto(rate_files[ichip],
-                             rate.astype(np.float32), overwrite=True)
+                dm.write_files(DarkCal(dark=dark, chisq=chi2, mask=mask,
+                                       header=header),
+                               "Dark", output_files[ichip])
+                # The rate image is the primary HDU, with no EXTNAME.
+                rate_header = fits.Header()
+                rate_header["EXTEND"] = True
+                dm.write_files(DarkRate(rate=rate.astype(np.float32),
+                                        header=rate_header),
+                               "DarkRate", rate_files[ichip])
 
                 plotbase = os.path.join(plotdir, os.path.splitext(
                     os.path.basename(output_files[ichip]))[0])

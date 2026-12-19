@@ -129,10 +129,10 @@ def expinfo(observatory=None,mjd5=None,files=None,expnum=None,
         files = files[np.argsort(files)]  # sort        
         
     nfiles = len(files)
-    dtype = np.dtype([('num',int),('nread',int),('exptype',np.str,20),('arctype',np.str,20),('plateid',np.str,20),
-                      ('configid',np.str,50),('designid',np.str,50),('fieldid',np.str,50),('exptime',float),
-                      ('dateobs',np.str,50),('gangstate',np.str,20),('shutter',np.str,20),('calshutter',np.str,20),
-                      ('mjd',int),('observatory',(np.str,10)),('dithpix',float)])
+    dtype = np.dtype([('num',int),('nread',int),('exptype',str,20),('arctype',str,20),('plateid',str,20),
+                      ('configid',str,50),('designid',str,50),('fieldid',str,50),('exptime',float),
+                      ('dateobs',str,50),('gangstate',str,20),('shutter',str,20),('calshutter',str,20),
+                      ('mjd',int),('observatory',(str,10)),('dithpix',float)])
     tab = np.zeros(nfiles,dtype=dtype)
     plate2field = {}
     plate2plugmap = {}

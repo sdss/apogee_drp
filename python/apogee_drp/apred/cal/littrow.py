@@ -17,6 +17,8 @@ import numpy as np
 from astropy.io import fits
 from scipy.ndimage import distance_transform_edt, median_filter
 
+from ... import datamodel as dm
+from ...datamodel.calibration import Littrow
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from .psfcal import build_psf
@@ -198,7 +200,23 @@ def _run_empirical_extraction(load, frameid, *, unlock=False, verbose=False):
 
 
 def _write_littrow(filename, mask, *, apred, frameid, scatter_level):
-    """Write the apLittrow mask file with its provenance cards."""
+    """Write an apLittrow file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+    mask : array_like
+        Littrow ghost mask, written as int16.
+    apred : str, keyword-only
+    frameid : int, keyword-only
+        The Littrow exposure (LITID card).
+    scatter_level : float, keyword-only
+        Scattered light subtracted (SCATLEV card).
+
+    Returns
+    -------
+    None
+    """
     header = fits.Header()
     header["EXTNAME"] = "LITTROW MASK"
     header["APRED"] = str(apred)
@@ -206,9 +224,8 @@ def _write_littrow(filename, mask, *, apred, frameid, scatter_level):
     header["SCATLEV"] = (float(scatter_level), "Subtracted scattered light")
     header.add_history("MKLITTROW: Python calibration builder")
     header.add_history(f"MKLITTROW: {getpass.getuser()} on {platform.node()}")
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.writeto(filename, np.asarray(mask, dtype=np.int16), header,
-                 overwrite=True)
+    dm.write_files(Littrow(mask=np.asarray(mask, dtype=np.int16), header=header),
+                   "Littrow", filename)
 
 
 def _move_auxiliary_files(load, frameid, destination,

@@ -1,11 +1,12 @@
 import numpy as np
 from astropy.io import fits
 
-from apogee_drp.apred.visit.io import BADERR
+from apogee_drp.apred.visit.output import BADERR
 from apogee_drp.apred.visit.output import PIXEL_BITS, STAR_BITS
 from apogee_drp.apred.visit.output import write_plate_products
-from apogee_drp.apred.visit.output import build_visit_hdul, write_visit_products
-from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
+from apogee_drp import datamodel as dm
+from apogee_drp.apred.visit.output import build_visit_spectrum, write_visit_products
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 
 
 def _frame(nfiber=4, npix=40):
@@ -33,7 +34,7 @@ def _frame(nfiber=4, npix=40):
             telluricerr=np.full((nfiber, npix), 0.01, np.float32),
             wcoef=np.zeros((nfiber, 14), np.float64),
             lsfcoef=np.zeros((nfiber, 8), np.float64)))
-    frame = VisitFrame(*chips)
+    frame = Frame(*chips)
     frame.metadata["fluxcorr"] = np.full(nfiber, 2.5e-17, dtype=np.float32)
     return frame
 
@@ -122,18 +123,20 @@ def test_plate_hdu_contract_and_sentinels(tmp_path):
         assert "AP3D: remove me" not in str(hdul[0].header["HISTORY"])
 
 
-def test_visit_hdu_contract_metadata_and_quality_flags():
+def test_visit_hdu_contract_metadata_and_quality_flags(tmp_path):
     frame = _frame()
     persistence = int(PIXEL_BITS.getval("PERSIST_HIGH"))
     frame.chipa.mask[0, :30] = persistence
     frame.chipc.flux[0] = 40e-17
-    hdul = build_visit_hdul(
+    spectrum = build_visit_spectrum(
         frame,
         _plugmap(),
         0,
         survey="mwm",
         relflux=np.array([1.0, 0.8, 0.6, 0.4]),
     )
+    filename = dm.write_files(spectrum, "Visit", tmp_path / "apVisit.fits")[0]
+    hdul = fits.open(filename)
     assert len(hdul) == 11
     assert [hdu.name for hdu in hdul[1:]] == [
         "FLUX",
@@ -147,7 +150,7 @@ def test_visit_hdu_contract_metadata_and_quality_flags():
         "WAVE COEFFICIENTS",
         "LSF COEFFICIENTS",
     ]
-    header = hdul[0].header
+    header = spectrum.header
     assert header["FIBERID"] == 300
     assert header["OBJID"] == "2M000"
     assert header["NCOMBINE"] == 2

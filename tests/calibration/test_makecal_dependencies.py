@@ -37,14 +37,14 @@ def test_run_calibration_graph_builds_prerequisites_first(monkeypatch):
                         FakeResolver)
     calls = []
     builders = {
-        'det': makecal_module.BuilderSpec(
-            'det', 'Detector', lambda name, ctx: calls.append(('det', name))
+        'detector': makecal_module.BuilderSpec(
+            'detector', lambda name, ctx: calls.append(('det', name))
         ),
         'dark': makecal_module.BuilderSpec(
-            'dark', 'Dark', lambda name, ctx: calls.append(('dark', name))
+            'dark', lambda name, ctx: calls.append(('dark', name))
         ),
         'flat': makecal_module.BuilderSpec(
-            'flat', 'Flat', lambda name, ctx: calls.append(('flat', name))
+            'flat', lambda name, ctx: calls.append(('flat', name))
         ),
     }
     monkeypatch.setattr(makecal_module, 'BUILDERS', builders)
@@ -75,10 +75,10 @@ def test_run_calibration_graph_skips_existing_nodes(monkeypatch):
     calls = []
     builders = {
         'dark': makecal_module.BuilderSpec(
-            'dark', 'Dark', lambda name, ctx: calls.append(('dark', name))
+            'dark', lambda name, ctx: calls.append(('dark', name))
         ),
         'flat': makecal_module.BuilderSpec(
-            'flat', 'Flat', lambda name, ctx: calls.append(('flat', name))
+            'flat', lambda name, ctx: calls.append(('flat', name))
         ),
     }
     monkeypatch.setattr(makecal_module, 'BUILDERS', builders)
@@ -90,7 +90,7 @@ def test_run_calibration_graph_skips_existing_nodes(monkeypatch):
 
 def test_every_dependency_type_has_a_registered_builder():
     expected = {
-        'det', 'dark', 'flat', 'bpm', 'fiber', 'sparse', 'littrow',
+        'detector', 'dark', 'flat', 'bpm', 'fiber', 'sparse', 'littrow',
         'psf', 'modelpsf', 'fpi', 'persist', 'persistmodel', 'flux',
         'response', 'wave', 'multiwave', 'dailywave', 'telluric', 'lsf',
     }

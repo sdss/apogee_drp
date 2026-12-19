@@ -2,11 +2,9 @@
 
 import numpy as np
 
-from apogee_drp.apred.cal.aplincorr import aplincorr
-from apogee_drp.apred.cal.flatsmooth import flatsmooth
-from apogee_drp.apred.cal.getrn import fowler_sample
-from apogee_drp.apred.cal.readcalstr import readcalstr
-from apogee_drp.apred.cal.robust_slope import robust_slope
+from apogee_drp.apred.cal.detector import aplincorr, fowler_sample
+from apogee_drp.apred.cal.index import readcalstr
+from apogee_drp.apred.cal.utils import flatsmooth, robust_slope
 
 
 def test_aplincorr_constant_polynomial():

@@ -17,6 +17,8 @@ from astropy.io import fits
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import find_peaks
 
+from ... import datamodel as dm
+from ...datamodel.calibration import PSFCal, PSFModel, Sparse, Trace
 from .. import ap3d
 from ..psf import loadepsf, makeprofilegrid, saveepsf
 from ...utils import apload
@@ -545,13 +547,35 @@ def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
     return output
 
 def _reference_positions(load, chip_index, *, fiberid=None, yshift=0.0):
-    """Reference trace positions of one chip: from the Fiber calibration when
-    given (it must list all 300 fibers), else the default positions, shifted
-    by ``yshift``.
+    """Reference trace positions of one chip.
+
+    Parameters
+    ----------
+    load : ApLoad
+    chip_index : int
+        0, 1 or 2 for chips a, b, c.
+    fiberid : int, optional, keyword-only
+        Fiber calibration (apFiber) to take the positions from, at column
+        1000.  Default (None or <= 0): the default positions in
+        ``$APOGEE_DRP_DIR/data/cal/<instrument>_fiber_positions.fits``.
+    yshift : float, optional, keyword-only
+        Shift added to the default positions.  Default 0.
+
+    Returns
+    -------
+    numpy.ndarray
+        Row of each of the 300 fiber rows, shape (300,).
+
+    Raises
+    ------
+    ValueError
+        If the Fiber calibration doesn't have 300 traces.
+    RuntimeError
+        If ``APOGEE_DRP_DIR`` is not set (default positions).
     """
     if fiberid is not None and int(fiberid) > 0:
-        trace = fits.getdata(load.filename(
-            "Fiber", num=fiberid, chip=CHIPS[chip_index]))
+        trace = dm.read_files("Fiber", load.filename(
+            "Fiber", num=fiberid, chip=CHIPS[chip_index])).trace
         trace = np.asarray(trace)
         # The index of the reference is used as the fiber row, so a Fiber
         # calibration missing dead fibers would shift every later label.
@@ -596,15 +620,33 @@ def _fill_missing_fibers(solution, nfibers=300):
                          mean_distance=solution.mean_distance)
 
 
-def _write_trace(filename, solution, header):
-    """Write the apETrace file: trace image plus NTRACE/AVGDIST cards."""
+def _write_trace(filename, solution, header, kind="ETrace"):
+    """Write an apETrace or apFiber file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+    solution : TraceSolution
+        ``trace`` (ntrace, 2048) is written as float32; ``fibers`` and
+        ``mean_distance`` give the NTRACE and AVGDIST cards.
+    header : astropy.io.fits.Header
+        Header of the frame; copied, with EXTNAME = ETRACE added and EXTEND
+        removed (astropy never wrote EXTEND in these single-HDU files).
+    kind : {"ETrace", "Fiber"}, optional
+        File type.  Default "ETrace".
+
+    Returns
+    -------
+    None
+    """
     hdr = header.copy()
     hdr["NTRACE"] = len(solution.fibers)
     hdr["AVGDIST"] = solution.mean_distance
     hdr["EXTNAME"] = "ETRACE"
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.writeto(filename, solution.trace.astype(np.float32), hdr,
-                 overwrite=True)
+    # A single-HDU file: astropy has always written it without EXTEND.
+    hdr.remove("EXTEND", ignore_missing=True)
+    dm.write_files(Trace(trace=solution.trace.astype(np.float32), header=hdr),
+                   kind, filename)
 
 
 def _combine_profiles(dense_profiles, sparse_profiles):
@@ -638,8 +680,25 @@ def _combine_profiles(dense_profiles, sparse_profiles):
 
 
 def _write_psf(filename, frame, solution, profiles):
-    """Write the apEPSF file: the trace table (fiber, centre and width
-    coefficients) and one profile image per fiber.
+    """Write an apPSF file through the datamodel.
+
+    The file has the TRACE table (fiber, centre coefficients, FWHM, flux
+    coefficients and centre row), the PSF image (all profiles summed), and
+    the TRACESET and WIDTHSET coefficient images.
+
+    Parameters
+    ----------
+    filename : str or Path
+    frame : dict
+        The 2D frame: ``flux`` (2048, 2048) and ``header``.
+    solution : TraceSolution
+        Traces found in the frame.
+    profiles : list of dict
+        Empirical profile of each trace (``lo``, ``hi``, ``img``).
+
+    Returns
+    -------
+    None
     """
     nx = frame["flux"].shape[1]
     trace_dtype = np.dtype([
@@ -665,13 +724,12 @@ def _write_psf(filename, frame, solution, profiles):
         psf_image[lo:hi + 1] += profile["img"]
     header = frame["header"].copy()
     header["NTRACES"] = len(solution.fibers)
-    fits.HDUList([
-        fits.PrimaryHDU(header=header),
-        fits.BinTableHDU(table, name="TRACE"),
-        fits.ImageHDU(psf_image, name="PSF"),
-        fits.ImageHDU(solution.coefficients.T, name="TRACESET"),
-        fits.ImageHDU(np.ones_like(solution.coefficients.T), name="WIDTHSET"),
-    ]).writeto(filename, overwrite=True)
+    psf = PSFCal(traces=table, image=psf_image,
+                 traceset=solution.coefficients.T,
+                 widthset=np.ones_like(solution.coefficients.T), header=header)
+    # The trace table is written from the record array, as it always was.
+    psf.io.headers["traces"] = fits.BinTableHDU(table, name="TRACE").header
+    dm.write_files(psf, "PSF", filename)
 
 
 def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
@@ -769,7 +827,7 @@ def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
                              load, index, yshift=shifts[index]))
             solution = find_traces(frame, reference, average=average)
             solution = _fill_missing_fibers(solution, reference.size)
-            _write_trace(outputs[index], solution, frame["header"])
+            _write_trace(outputs[index], solution, frame["header"], "Fiber")
 
 
 def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
@@ -926,7 +984,9 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
                 average=average, scat=scat)
             saveepsf(outputs[index + 1], profiles, header=frame["header"],
                      compress=False)
-        fits.writeto(outputs[0], np.stack(chip_images), overwrite=True)
+        dm.write_files(Sparse(images=np.stack(chip_images),
+                              header=fits.Header({"EXTEND": True})),
+                       "Sparse", outputs[0])
 
 
 def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
@@ -1075,25 +1135,46 @@ def _validate_model_grid(profiles, labels, offsets):
 
 def _write_model_grid(filename, profiles, labels, offsets, *, apred,
                       sparseid, psfid, nfbin, ncbin):
-    """Write a model-PSF grid file (profiles, labels and offsets) with its
-    provenance cards.
+    """Write an apPSFModel file through the datamodel.
+
+    Parameters
+    ----------
+    filename : str or Path
+    profiles : array_like
+        Profile grid, (nybin, nxbin, noffset), written as float64.
+    labels : array_like
+        Mean x and y of each grid cell, (2, nybin, nxbin), written as
+        float32.
+    offsets : array_like
+        Row offsets of the profile samples, (noffset,), float32.
+    apred : str, keyword-only
+    sparseid, psfid : int or str, keyword-only
+        The calibrations the grid was made from.
+    nfbin, ncbin : int, keyword-only
+        Number of fiber and column bins.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If the profiles, labels and offsets don't agree in shape.
     """
     profiles, labels, offsets = _validate_model_grid(
         profiles, labels, offsets)
-    primary = fits.PrimaryHDU(profiles)
-    primary.header["TYPE"] = "grid"
-    primary.header["LOG"] = False
-    primary.header["EXTNAME"] = "DATA"
-    primary.header["APRED"] = str(apred)
-    primary.header["SPARSEID"] = str(sparseid)
-    primary.header["PSFID"] = str(psfid)
-    primary.header["NFBIN"] = int(nfbin)
-    primary.header["NCBIN"] = int(ncbin)
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList([
-        primary, fits.ImageHDU(labels, name="LABELS"),
-        fits.ImageHDU(offsets, name="X"),
-    ]).writeto(filename, overwrite=True)
+    header = fits.Header({"EXTEND": True})
+    header["TYPE"] = "grid"
+    header["LOG"] = False
+    header["EXTNAME"] = "DATA"
+    header["APRED"] = str(apred)
+    header["SPARSEID"] = str(sparseid)
+    header["PSFID"] = str(psfid)
+    header["NFBIN"] = int(nfbin)
+    header["NCBIN"] = int(ncbin)
+    dm.write_files(PSFModel(profiles=profiles, labels=labels, offsets=offsets,
+                            header=header), "PSFModel", filename)
 
 
 def build_modelpsf(name, *, sparseid, psfid, apred="daily",

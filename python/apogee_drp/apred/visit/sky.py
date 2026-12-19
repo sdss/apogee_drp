@@ -21,8 +21,8 @@ from scipy.ndimage import median_filter, uniform_filter1d
 
 from ...utils import idl
 from ...utils.bitmask import PixelBitMask
-from .io import BADERR
-from .models import VisitFrame
+from .output import BADERR
+from ...datamodel.frame import Frame
 from .airglow import (
     AirglowModel,
     build_airglow_model,
@@ -65,7 +65,7 @@ class SkyMetrics:
     full_rms: float
 
 
-def _validate(frame: VisitFrame) -> tuple[list[Any], int, int]:
+def _validate(frame: Frame) -> tuple[list[Any], int, int]:
     """Check the three chips have flux, err, mask and wavelength arrays of
     one 2-D shape; return (chips, nfiber, npix).
     """
@@ -253,7 +253,7 @@ def _metrics(chips: list[Any], sky_rows: np.ndarray) -> SkyMetrics:
 
 
 def sky_subtract(
-    frame: VisitFrame,
+    frame: Frame,
     plugmap: Any,
     *,
     suboption: int = 1,
@@ -298,7 +298,7 @@ def sky_subtract(
 
     Parameters
     ----------
-    frame : VisitFrame
+    frame : Frame
         Exposure with, per chip, flux, err, mask, wavelength, lsfcoef,
         wcoef and header, plus ``shift``.
     plugmap : dict
@@ -327,7 +327,7 @@ def sky_subtract(
 
     Returns
     -------
-    frame : VisitFrame
+    frame : Frame
         Sky-subtracted exposure; each chip also gets ``sky``, ``skyerr``
         and ``skyscale`` (sky-line scale of the last fiber).
     metrics : SkyMetrics

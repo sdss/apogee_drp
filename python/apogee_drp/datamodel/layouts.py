@@ -42,27 +42,39 @@ _WCOEF_HISTORY = ("Wavelength Coefficients to be used with PIX2WAVE.PRO:",
 _LSF_HISTORY = ("LSF Coefficients to be used with LSF_GH.PRO",)
 
 
-def _spectra(*, coefficients_transposed: bool = True, units: str = "ADU"):
-    """HDUs 1-10 of apCframe, apPlate and apVisit."""
+def _spectra(*, coefficients_transposed: bool = True, units: str = "ADU",
+             axis2: str = "Fiber", coef_axes=(("CTYPE1", "Fiber"), ("CTYPE2", "Parameters")),
+             history: bool = False):
+    """HDUs 1-10 of apCframe, apPlate and apVisit.
+
+    The cards are those the pipeline writes for new data: ``units`` in the
+    flux BUNITs, ``axis2`` as CTYPE2 of the spectra (Fiber, or Chip for
+    apVisit), ``coef_axes`` as the CTYPEs of the coefficient arrays, and
+    with ``history`` the explanatory HISTORY lines (apCframe only).
+    """
     t = coefficients_transposed
+    axes = (("CTYPE1", "Pixel"), ("CTYPE2", axis2))
     return (
-        HDU("flux", "FLUX", dtype="f4", cards=_PIXEL_FIBER + (("BUNIT", f"Flux ({units})"),)),
+        HDU("flux", "FLUX", dtype="f4", cards=axes + (("BUNIT", f"Flux ({units})"),)),
         HDU("err", "ERROR", dtype="f4",
-            cards=_PIXEL_FIBER + (("BUNIT", f"Flux Error ({units})"),)),
+            cards=axes + (("BUNIT", f"Flux Error ({units})"),)),
         HDU("mask", "MASK", dtype="i2",
-            cards=_PIXEL_FIBER + (("BUNIT", "Flag Mask (bitwise)"),), history=_MASK_HISTORY),
+            cards=axes + (("BUNIT", "Flag Mask (bitwise)"),),
+            history=_MASK_HISTORY if history else ()),
         HDU("wavelength", "WAVELENGTH", dtype="f8",
-            cards=_PIXEL_FIBER + (("BUNIT", "Wavelength (Ang)"),)),
-        HDU("sky", "SKY FLUX", dtype="f4", cards=_PIXEL_FIBER + (("BUNIT", f"Sky ({units})"),)),
+            cards=axes + (("BUNIT", "Wavelength (Ang)"),)),
+        HDU("sky", "SKY FLUX", dtype="f4", cards=axes + (("BUNIT", f"Sky ({units})"),)),
         HDU("skyerr", "SKY ERROR", dtype="f4",
-            cards=_PIXEL_FIBER + (("BUNIT", f"Sky Error ({units})"),)),
-        HDU("telluric", "TELLURIC", dtype="f4", cards=_PIXEL_FIBER + (("BUNIT", "Telluric"),)),
+            cards=axes + (("BUNIT", f"Sky Error ({units})"),)),
+        HDU("telluric", "TELLURIC", dtype="f4", cards=axes + (("BUNIT", "Telluric"),)),
         HDU("telluricerr", "TELLURIC ERROR", dtype="f4",
-            cards=_PIXEL_FIBER + (("BUNIT", "Telluric Error"),)),
+            cards=axes + (("BUNIT", "Telluric Error"),)),
         HDU("wcoef", "WAVE COEFFICIENTS", dtype="f8", transpose=t,
-            cards=(("BUNIT", "Wavelength Coefficients"),), history=_WCOEF_HISTORY),
+            cards=tuple(coef_axes) + (("BUNIT", "Wavelength Coefficients"),),
+            history=_WCOEF_HISTORY if history else ()),
         HDU("lsfcoef", "LSF COEFFICIENTS", dtype="f8", transpose=t,
-            cards=(("BUNIT", "LSF Coefficients"),), history=_LSF_HISTORY),
+            cards=tuple(coef_axes) + (("BUNIT", "LSF Coefficients"),),
+            history=_LSF_HISTORY if history else ()),
     )
 
 
@@ -78,33 +90,46 @@ def _add(layout: Layout) -> Layout:
 
 _add(Layout("2D", ChipFrame, (
     EMPTY,
-    HDU("flux", "FLUX", dtype="f4", fill=0.0, cards=(("BUNIT", "ADU"),)),
-    HDU("err", "ERROR", dtype="f4", fill=1.0e10, cards=(("BUNIT", "ADU"),)),
-    HDU("mask", "MASK", cards=(("BUNIT", "bitwise"),)),
+    HDU("flux", "FLUX", dtype="f4", fill=0.0, cards=(("BUNIT", ("ADU", "Flux unit")),)),
+    HDU("err", "ERROR", dtype="f4", fill=1.0e10,
+        cards=(("BUNIT", ("ADU", "Uncertainty unit")),)),
+    HDU("mask", "MASK", cards=(("BUNIT", ("bitwise", "Pixel flag mask")),),
+        history=("Explanation of BITWISE flag mask", " 1 - bad pixels", " 2 - cosmic ray",
+                 " 4 - saturated", " 8 - unfixable")),
     HDU("persist", "PERSIST CORRECTION", dtype="f4", optional=True,
-        cards=(("BUNIT", "ADU"),)),
+        cards=(("BUNIT", ("ADU", "Persistence correction")),)),
 ), description="2D detector image of one exposure (ap3d)"))
 
 _add(Layout("1D", ChipFrame, (
     EMPTY,
-    HDU("flux", "FLUX", dtype="f4", cards=_PIXEL_FIBER + (("BUNIT", "Flux (ADU)"),)),
-    HDU("err", "ERROR", dtype="f4", cards=_PIXEL_FIBER + (("BUNIT", "Error (ADU)"),)),
-    HDU("mask", "MASK", dtype="i2", cards=_PIXEL_FIBER),
+    HDU("flux", "FLUX", dtype="f4",
+        cards=_PIXEL_FIBER + (("BUNIT", "Flux (ADU)"), ("EXTNAME", "FLUX"))),
+    HDU("err", "ERROR", dtype="f4",
+        cards=_PIXEL_FIBER + (("BUNIT", "Error (ADU)"), ("EXTNAME", "ERROR"))),
+    HDU("mask", "MASK", dtype="i2",
+        cards=_PIXEL_FIBER + (("EXTNAME", "MASK"), ("BUNIT", "Flag Mask (bitwise)")),
+        history=_MASK_HISTORY),
     HDU("wavelength", "WAVELENGTH", dtype="f8", optional=True,
-        cards=_PIXEL_FIBER + (("BUNIT", "Wavelength (Angstroms)"),)),
-    HDU("wcoef", "WAVEPARS", aliases=("WAVECOEF", "WAVE COEFFICIENTS"), dtype="f8",
-        transpose=True, optional=True, history=_WCOEF_HISTORY),
+        cards=_PIXEL_FIBER + (("BUNIT", "Wavelength (Angstroms)"), ("EXTNAME", "WAVELENGTH"))),
+    HDU("wcoef", "WAVECOEF", aliases=("WAVEPARS", "WAVE COEFFICIENTS"), dtype="f8",
+        transpose=True, optional=True,
+        cards=(("CTYPE1", "Pixel"), ("CTYPE2", "Parameters"),
+               ("BUNIT", "Wavelength Coefficients"), ("EXTNAME", "WAVECOEF")),
+        history=("Wavelength Coefficients to be used with PIX2WAVE.PRO:",
+                 " 1 Global additive pixel offset", " 4 Sine Parameters",
+                 " 7 Polynomial parameters (first is a zero-point offset",
+                 "                     in addition to the pixel offset)")),
     HDU("fpitable", "FPITABLE", kind="table", optional=True, case="lower"),
 ), description="extracted spectra of one exposure (ap2d)"))
 
-_add(Layout("Cframe", ChipFrame, (EMPTY,) + _spectra() + (
+_add(Layout("Cframe", ChipFrame, (EMPTY,) + _spectra(coef_axes=_PIXEL_FIBER, history=True) + (
     HDU("plugmap", "PLUGMAP", kind="table"),
     HDU("plugmap_header", "PLUGMAP HEADER", kind="table"),
     HDU("tellstar", "TELLURIC", kind="table"),
     HDU("shift", "SHIFT", kind="table"),
 ), description="calibrated spectra of one exposure (ap1dvisit)"))
 
-_add(Layout("Plate", ChipFrame, (EMPTY,) + _spectra() + (
+_add(Layout("Plate", ChipFrame, (EMPTY,) + _spectra(units="10^-17 ergs/s/cm^2/Ang") + (
     HDU("plugmap", "PLUGMAP", kind="table"),
     HDU("plugmap_header", "PLUGMAP HEADER", kind="table"),
     HDU("shift", "SHIFT", kind="table"),
@@ -113,8 +138,10 @@ _add(Layout("Plate", ChipFrame, (EMPTY,) + _spectra() + (
 ), description="combined spectra of all fibers of a visit (ap1dvisit)"))
 
 _add(Layout("Visit", StarSpectrum, (EMPTY,) + _spectra(
-    coefficients_transposed=False, units="10^-17 erg/s/cm^2/Ang") + (
-    HDU("fluxcorr", "FLUX CONVERSION", dtype="f4", optional=True),
+    coefficients_transposed=False, units="10^-17 erg/s/cm^2/Ang", axis2="Chip") + (
+    HDU("fluxcorr", "FLUX CONVERSION", dtype="f4", optional=True,
+        cards=(("CTYPE1", "Pixel"), ("CTYPE2", "Chip"),
+               ("BUNIT", "ADU to flux units conv factor (ergs/s/cm^2/A)"))),
     HDU("visit", "", kind="table", optional=True),
 ), chips=None, description="one star's visit spectrum (ap1dvisit)"))
 
@@ -134,7 +161,7 @@ _add(Layout("Detector", Detector, (
     EMPTY,
     HDU("readnoise", "READNOISE", dtype="f4"),
     HDU("gain", "GAIN", dtype="f4"),
-    HDU("linearity", "LINEARITY", dtype="f4"),
+    HDU("linearity", "LINEARITY CORRECTION", aliases=("LINEARITY",), dtype="f4"),
 ), description="read noise, gain and linearity of each output"))
 _add(Layout("Flat", FlatCal, (
     EMPTY,
@@ -142,25 +169,26 @@ _add(Layout("Flat", FlatCal, (
     HDU("specflat", "SPECTRAL FLAT", dtype="f4"),
     HDU("mask", "MASK", dtype="u1"),
 ), description="detector flat"))
-_add(Layout("Littrow", Littrow, (HDU("mask", "LITTROW", dtype="i2"),),
+_add(Layout("Littrow", Littrow, (HDU("mask", "LITTROW MASK", aliases=("LITTROW",),
+                                    dtype="i2"),),
             chips=("b",), description="Littrow-ghost mask (chip b)"))
 _add(Layout("Persist", Persist, (
     HDU("mask", "PERSIST", dtype="i2"),
-    HDU("ratio", "RATIO", dtype="f4"),
+    HDU("ratio", "PERSIST_RATE", aliases=("RATIO",), dtype="f4"),
 ), description="persistence mask"))
 
 # --- Traces and PSFs --------------------------------------------------------
 
 _add(Layout("PSF", PSFCal, (
     EMPTY,
-    HDU("traces", "TRACE", kind="table"),
-    HDU("image", "PSF IMAGE", dtype="f4"),
+    HDU("traces", "TRACE", kind="table", case="lower"),
+    HDU("image", "PSF", aliases=("PSF IMAGE",), dtype="f4"),
     HDU("traceset", "TRACESET", dtype="f8"),
     HDU("widthset", "WIDTHSET", dtype="f8"),
 ), description="traces and PSF of a dome flat"))
 _add(Layout("EPSF", EPSF, (
     EMPTY,
-    HDU("fibers", kind="table", repeat=True),
+    HDU("fibers", kind="table", repeat=True, case="lower"),
 ), description="empirical PSF, one table per fiber"))
 _add(Layout("ETrace", Trace, (HDU("trace", "TRACE", dtype="f4"),),
             description="trace positions of a dome flat"))
@@ -168,8 +196,8 @@ _add(Layout("Fiber", Trace, (HDU("trace", "TRACE", dtype="f4"),),
             description="trace positions with a row for every fiber"))
 _add(Layout("PSFModel", PSFModel, (
     HDU("profiles", "DATA", dtype="f8"),
-    HDU("labels", "LABELS", dtype="f8"),
-    HDU("offsets", "X", dtype="f8"),
+    HDU("labels", "LABELS", dtype="f4"),
+    HDU("offsets", "X", dtype="f4"),
 ), description="model PSF profiles"))
 _add(Layout("Sparse", Sparse, (HDU("images", "SPARSE", dtype="f4"),),
             chips=None, description="sparse-pack images, chips a, b, c"))
@@ -178,10 +206,11 @@ _add(Layout("Sparse", Sparse, (HDU("images", "SPARSE", dtype="f4"),),
 
 _add(Layout("Flux", FluxCal, (
     EMPTY,
-    HDU("relflux", "RELATIVE FLUX", dtype="f4"),
-    HDU("throughput", "THROUGHPUT", dtype="f4"),
+    HDU("relflux", "RELATIVE FLUX", dtype="f4", cards=(("BUNIT", "Relative Flux"),)),
+    HDU("throughput", "THROUGHPUT", dtype="f4", cards=(("BUNIT", "Throughput"),)),
     HDU("refspec", "REFERENCE SPECTRUM", dtype="f4"),
-    HDU("medrefspec", "MEDIUM REFERENCE SPECTRUM", dtype="f4"),
+    HDU("medrefspec", "MEDIAN REFERENCE SPECTRUM",
+        aliases=("MEDIUM REFERENCE SPECTRUM",), dtype="f4"),
 ), description="relative flux calibration"))
 _add(Layout("LSF", LSFCal, (
     EMPTY,

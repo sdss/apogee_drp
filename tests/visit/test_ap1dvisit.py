@@ -3,7 +3,7 @@
 import numpy as np
 
 from apogee_drp.apred.ap1dvisit import _fiber_types, _frame_score, _science_indices
-from apogee_drp.apred.visit.models import ChipFrame, VisitFrame
+from apogee_drp.datamodel.frame import ChipFrame, Frame
 from apogee_drp.apred.visit.read import sanitize_frame
 from apogee_drp.apred.visit.summary import select_visit_objects
 
@@ -14,7 +14,7 @@ def _chip(flux, err):
 
 
 def test_sanitize_frame_marks_bad_pixels_once():
-    frame = VisitFrame(*[_chip([[1.0, np.nan, 3.0]], [[1.0, 2.0, 0.0]]) for _ in range(3)])
+    frame = Frame(*[_chip([[1.0, np.nan, 3.0]], [[1.0, 2.0, 0.0]]) for _ in range(3)])
 
     assert sanitize_frame(frame, bad_error=999.0) == 6
     for chip in frame:
@@ -65,7 +65,7 @@ def test_frame_score_is_median_zero_point():
     flux = np.ones((300, 4))
     flux[0] = 100.0          # fiber 300, H = 10
     flux[1] = 10.0           # fiber 299, H = 8
-    frame = VisitFrame(*[_chip(flux, np.ones((300, 4))) for _ in range(3)])
+    frame = Frame(*[_chip(flux, np.ones((300, 4))) for _ in range(3)])
     score = _frame_score(frame, rows, np.array([0, 1]), single=False)
     assert np.isclose(score, np.median([10.0 + 5.0, 8.0 + 2.5]))
 
