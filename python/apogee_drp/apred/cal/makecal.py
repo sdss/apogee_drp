@@ -1009,7 +1009,8 @@ def lsf(name: str, context: CalibrationContext) -> None:
     if row["psfid"] and not context.load.product_exists("psf", int(row["psfid"])):
         psf(int(row["psfid"]), deps)
     # Optional fpiid column: FPI exposure for the joint airglow+FPI fit.
-    fpiid = int(row["fpiid"]) if "fpiid" in row.dtype.names else 0
+    names = row.dtype.names if hasattr(row, "dtype") else tuple(row.keys())
+    fpiid = int(row["fpiid"]) if "fpiid" in names else 0
     build_lsf(
         frames, context.calid(calibrations, "multiwaveid", "waveid"),
         fpiid=fpiid if fpiid > 0 else None,
