@@ -52,14 +52,19 @@ jobs:
           # Other packages the pipeline imports (versions as at Utah where it matters)
           python -m pip install esutil healpy astroplan psycopg2-binary luigi \
             numba dill emcee sdss-access sdssdb
-          python -m pip install "git+https://github.com/sdss/dlnpyutils@1.0.11"
-          python -m pip install "git+https://github.com/sdss/holtztools@1.0.1"
-          python -m pip install --no-deps "git+https://github.com/sdss/doppler@1.0.10"
+          # SDSS packages at the versions Utah loads. Their setup.py files do
+          # not all build (holtztools 1.0.1), so put their python/ folders on
+          # PYTHONPATH as the Utah modules do.
+          deps="$RUNNER_TEMP/deps"
+          git clone -q --depth 1 --branch 1.0.11 https://github.com/sdss/dlnpyutils "$deps/dlnpyutils"
+          git clone -q --depth 1 --branch 1.0.1 https://github.com/sdss/holtztools "$deps/holtztools"
+          git clone -q --depth 1 --branch 1.0.10 https://github.com/sdss/doppler "$deps/doppler"
+          echo "DEPS_PATH=$deps/dlnpyutils/python:$deps/holtztools/python:$deps/doppler/python" >> "$GITHUB_ENV"
           python -m pip list
 
       - name: Run unit tests
         env:
-          PYTHONPATH: ${{ github.workspace }}/python
+          PYTHONPATH: ${{ github.workspace }}/python:${{ env.DEPS_PATH }}
           MPLBACKEND: Agg
         # setup.cfg's addopts are for the doc tests; clear them for the unit tests
         run: python -m pytest -o addopts= -p no:cacheprovider -ra tests
