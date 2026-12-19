@@ -24,7 +24,6 @@ jobs:
   pytest:
     name: pytest (${{ matrix.stack }})
     runs-on: ubuntu-22.04
-    continue-on-error: ${{ matrix.stack == 'latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -72,6 +71,8 @@ jobs:
           python -m pip list
 
       - name: Run unit tests
+        # In the latest job a failure is reported but does not fail the check
+        continue-on-error: ${{ matrix.stack == 'latest' }}
         env:
           PYTHONPATH: ${{ github.workspace }}/python:${{ env.DEPS_PATH }}
           MPLBACKEND: Agg
