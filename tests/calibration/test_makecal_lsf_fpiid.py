@@ -1,0 +1,62 @@
+"""The lsf builder uses the fpiid column only when DailyLSF is switched on."""
+
+import numpy as np
+import pytest
+
+import apogee_drp
+from apogee_drp.apred.cal import makecal as makecal_module
+
+
+class FakeLoad:
+    apred = 'test'
+    telescope = 'apo25m'
+
+    def product_exists(self, product, name):
+        return True          # no multiwave/psf dependencies to build
+
+    def cmjd(self, exposure):
+        return 60916
+
+
+LSF_TABLE = np.array(
+    [(60916, 99999, '53780015', '53780015', 53780002, 53780008)],
+    dtype=[('mjd1', int), ('mjd2', int), ('name', 'U50'), ('frames', 'U100'),
+           ('psfid', int), ('fpiid', int)],
+)
+
+
+def run_lsf_builder(monkeypatch, table, dailylsf):
+    monkeypatch.delenv('APOGEE_DRP_DAILYLSF', raising=False)
+    monkeypatch.setitem(apogee_drp.config, 'dailylsf', dailylsf)
+    calls = []
+    monkeypatch.setattr(makecal_module, 'build_lsf',
+                        lambda frames, waveid, **kw: calls.append(kw))
+    monkeypatch.setattr(makecal_module.CalibrationContext, 'calibrations',
+                        lambda self, mjd: {'multiwaveid': 53780001})
+    context = makecal_module.CalibrationContext(
+        load=FakeLoad(), calfile='unused.par', allcaldict={'lsf': table})
+    makecal_module.BUILDERS['lsf'].function('53780015', context)
+    assert len(calls) == 1
+    return calls[0]['fpiid']
+
+
+def test_lsf_ignores_fpiid_when_dailylsf_is_off(monkeypatch):
+    assert run_lsf_builder(monkeypatch, LSF_TABLE, dailylsf=False) is None
+
+
+def test_lsf_uses_fpiid_when_dailylsf_is_on(monkeypatch):
+    assert run_lsf_builder(monkeypatch, LSF_TABLE, dailylsf=True) == 53780008
+
+
+@pytest.mark.parametrize('dailylsf', [False, True])
+def test_lsf_without_fpiid_column_is_airglow_only(monkeypatch, dailylsf):
+    table = LSF_TABLE[['mjd1', 'mjd2', 'name', 'frames', 'psfid']]
+    assert run_lsf_builder(monkeypatch, table, dailylsf=dailylsf) is None
+
+
+@pytest.mark.parametrize('dailylsf,expected', [(False, 0), (True, 53780008)])
+def test_lsf_fpiid_accepts_dict_rows(monkeypatch, dailylsf, expected):
+    monkeypatch.delenv('APOGEE_DRP_DAILYLSF', raising=False)
+    monkeypatch.setitem(apogee_drp.config, 'dailylsf', dailylsf)
+    row = {'name': '53780015', 'psfid': 53780002, 'fpiid': 53780008}
+    assert makecal_module._lsf_fpiid(row) == expected

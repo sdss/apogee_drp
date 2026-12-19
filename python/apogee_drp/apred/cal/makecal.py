@@ -991,6 +991,31 @@ def telluric(name: str, context: CalibrationContext) -> None:
     )
 
     
+def _lsf_fpiid(row) -> int:
+    """FPI exposure for the joint airglow+FPI LSF fit of an lsf row.
+
+    The optional ``fpiid`` column is used only when DailyLSF is switched on
+    (:func:`apogee_drp.dailylsf_enabled`). When it is off (the default) this
+    returns 0, so LSF references are built from airglow lines only, as
+    before the joint fit existed.
+
+    Parameters
+    ----------
+    row : numpy.void or mapping
+        The lsf row from the calibration list.
+
+    Returns
+    -------
+    int
+        The FPI exposure number, or 0 for an airglow-only fit.
+    """
+    from ... import dailylsf_enabled
+    if not dailylsf_enabled():
+        return 0
+    names = row.dtype.names if hasattr(row, "dtype") else tuple(row.keys())
+    return int(row["fpiid"]) if "fpiid" in names else 0
+
+
 @calibration_builder("lsf")
 def lsf(name: str, context: CalibrationContext) -> None:
     """Build LSF calibration ``name`` (apLSF), first making the multiwave and
@@ -1008,9 +1033,7 @@ def lsf(name: str, context: CalibrationContext) -> None:
         multiwave(waveid, deps)
     if row["psfid"] and not context.load.product_exists("psf", int(row["psfid"])):
         psf(int(row["psfid"]), deps)
-    # Optional fpiid column: FPI exposure for the joint airglow+FPI fit.
-    names = row.dtype.names if hasattr(row, "dtype") else tuple(row.keys())
-    fpiid = int(row["fpiid"]) if "fpiid" in names else 0
+    fpiid = _lsf_fpiid(row)
     build_lsf(
         frames, context.calid(calibrations, "multiwaveid", "waveid"),
         fpiid=fpiid if fpiid > 0 else None,
