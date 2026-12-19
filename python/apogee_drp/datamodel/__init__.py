@@ -230,7 +230,11 @@ def from_hdus(kind: str, hdus, values: dict):
     The data are taken from ``values`` and the headers from ``hdus``, the
     HDUs the writer made, in layout order, so :func:`write_files` writes
     them unchanged.  A field whose value is None and whose HDU is present
-    is written back as that HDU's empty image.
+    is written back as that HDU's empty image.  If the layout has an empty
+    primary HDU but the writer put the first data array in it (as the
+    Python apLSF writers do), the file keeps it there
+    (``io.primary_offset = -1``).  HDUs after those of the layout are kept
+    as they are and written after them (``io.extra_hdus``).
 
     Parameters
     ----------
@@ -252,14 +256,24 @@ def from_hdus(kind: str, hdus, values: dict):
     """
     import numpy as np
 
+    import copy
+    from astropy.io import fits as _fits
+
     lay = layout(kind)
     hdus = list(hdus)
     container = lay.container(header=hdus[0].header.copy())
     info = container.io
+    # The first data array in the primary HDU, where the layout has none.
+    in_primary = (lay.hdus[0].field is None and len(lay.hdus) > 1
+                  and isinstance(hdus[0], _fits.PrimaryHDU)
+                  and hdus[0].data is not None)
+    if in_primary:
+        info.primary_offset = -1
     index = 0
     for spec in lay.hdus:
         if spec.field is None:          # header-only primary
-            index += 1
+            if not in_primary:
+                index += 1
             continue
         value = values.get(spec.field)
         if spec.repeat:
@@ -290,6 +304,7 @@ def from_hdus(kind: str, hdus, values: dict):
         if index - len(exts) > 0:       # extension headers (the primary
             headers = [ext.header.copy() for ext in exts]   # one is ``header``)
             info.headers[spec.field] = headers if spec.repeat else headers[0]
+    info.extra_hdus = [copy.deepcopy(hdu) for hdu in hdus[index:]]
     return container
 
 

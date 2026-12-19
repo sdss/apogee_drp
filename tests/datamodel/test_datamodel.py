@@ -325,3 +325,36 @@ def test_from_hdus_repeated_hdus_and_primary_data(tmp_path):
     dm.write_files(grid, "Telluric", new)
     assert old.read_bytes() == new.read_bytes()
     assert [h["AIRMASS"] for h in grid.io.headers["models"]] == [1.0, 2.0, 3.0]
+
+
+def test_from_hdus_lsf_parameters_in_primary_and_extra_tables(tmp_path):
+    # apLSF as the native LSF writer builds it: LSFPARS (f8) in the primary
+    # though the layout's primary is empty, then LSF ARRAY, then tables the
+    # layout doesn't declare (GLOBAL_LSF, DAILY_LSF), with checksums.
+    rng = np.random.default_rng(2)
+    pars = rng.random((5, 4))                                  # (npar, nfiber) on disk
+    cube = rng.random((3, 4, 6)).astype(np.float32)
+    status = Table(dict(FIBER=np.arange(1, 5), OFFSET=rng.random((4, 3))))
+
+    def build():
+        primary = fits.PrimaryHDU(pars)
+        primary.header["EXTNAME"] = "LSFPARS"
+        primary.header["LSFMETHD"] = (3, "Global fit")
+        image = fits.ImageHDU(cube, name="LSF ARRAY")
+        image.header["CRVAL3"] = -1
+        daily = fits.BinTableHDU(status, name="DAILY_LSF")
+        daily.header["REFLSF"] = 40030031
+        return [primary, image, fits.BinTableHDU(status, name="GLOBAL_LSF"), daily]
+
+    old, new = tmp_path / "old.fits", tmp_path / "new.fits"
+    fits.HDUList(build()).writeto(old, checksum=True)
+    lsf = dm.from_hdus("LSF", build(), dict(lsfcoef=pars, lsfarray=cube))
+    assert lsf.io.primary_offset == -1
+    assert lsf.lsfcoef.shape == (4, 5)        # (nfiber, npar) in memory
+    assert [h.name for h in lsf.io.extra_hdus] == ["GLOBAL_LSF", "DAILY_LSF"]
+    dm.write_files(lsf, "LSF", new, checksum=True)
+    assert old.read_bytes() == new.read_bytes()
+    back = dm.read_files("LSF", new)
+    assert back.io.primary_offset == -1
+    assert np.array_equal(back.lsfcoef, pars.T) and back.lsfcoef.dtype.itemsize == 8
+    assert np.array_equal(back.lsfarray, cube)

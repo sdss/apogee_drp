@@ -1004,17 +1004,43 @@ def fit_gauss_hermite_chip(
 
 def _write_chip(filename, parameters, array, header, *, apred, frameid,
                 method):
-    """Write one apLSF chip file: the parameter table (LSFPARS) and the sampled
-    LSF array.
+    """Write one apLSF chip file through the datamodel.
+
+    The LSF parameters (LSFPARS) are in the primary HDU, then the sampled
+    LSF array (LSF ARRAY).
+
+    Parameters
+    ----------
+    filename : str or Path
+    parameters : numpy.ndarray
+        LSF parameters, (nfiber, npar); written as float32, (npar, nfiber).
+    array : numpy.ndarray
+        LSF sampled at each pixel, (nwidth, nfiber, npix).
+    header : astropy.io.fits.Header
+        Primary header to start from (it isn't changed).
+    apred : str, keyword-only
+        Reduction version (APRED card).
+    frameid : int, keyword-only
+        LSF exposure number (LSFID card).
+    method : str, keyword-only
+        LSF profile type (LSFMETH card).
+
+    Returns
+    -------
+    None
     """
-    primary = fits.PrimaryHDU(parameters.T.astype(np.float32), header=header.copy())
+    from ... import datamodel as dm
+
+    coef = parameters.T.astype(np.float32)
+    primary = fits.PrimaryHDU(coef, header=header.copy())
     primary.header["EXTNAME"] = "LSFPARS"
     primary.header["LSFMETH"] = str(method)
     primary.header["APRED"] = str(apred)
     primary.header["LSFID"] = int(frameid)
     image = fits.ImageHDU(array, name="LSF ARRAY")
-    Path(filename).parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList([primary, image]).writeto(filename, overwrite=True)
+    dm.write_files(dm.from_hdus("LSF", [primary, image],
+                                {"lsfcoef": coef, "lsfarray": array}),
+                   "LSF", str(filename))
 
 
 def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",

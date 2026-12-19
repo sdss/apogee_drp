@@ -1507,7 +1507,10 @@ class NativeLSFCalibration:
                 )
                 os.close(fd)
                 prepared.append((temp, target))
-                product.writeto(temp, overwrite=True, checksum=True)
+                from .. import datamodel as dm
+                dm.write_files(
+                    dm.from_hdus("LSF", product, {"lsfcoef": pars, "lsfarray": cube}),
+                    "LSF", temp, overwrite=True, checksum=True)
                 del cube, product
             if global_output is not None:
                 head = fits.Header()
