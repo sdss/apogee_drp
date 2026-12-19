@@ -773,7 +773,8 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
         for jgroup in range(ngroup) :
             igroup=groups[jgroup]
             for ichip in range(3): allpars[npoly+igroup*3+ichip,row] = popt[npoly+jgroup*3+ichip]
-            j = np.where(x[2,gd] == igroup)[0]
+            # x[2] holds the consecutive group id (jgroup) of this row, not igroup
+            j = np.where(x[2,gd] == jgroup)[0]
             rms[row,igroup] = res[gd[j]].std()
             sig[row,igroup] = np.median(np.abs(res[gd[j]]))
 
