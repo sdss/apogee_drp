@@ -443,6 +443,10 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
         doplot : bool
             Make extra diagnostic plots for ``"wave"`` and ``"lsf"``.
             Default False.
+        nproc : int
+            For ``"dailywave"`` and ``"multiwave"``: processes for the
+            row fits of :func:`~apogee_drp.apred.wave.wavecal`.  Default 1.
+            (``"dailylsf"`` and ``"lsf"`` default to ``SLURM_CPUS_ON_NODE``.)
         return_graph : bool
             Return the dependency graph (see Returns).  Default False.
 
@@ -935,6 +939,7 @@ def multiwave(name: str, context: CalibrationContext) -> None:
         apred=context.apred, telescope=context.telescope,
         clobber=context.clobber, unlock=context.unlock,
         dependencies=False, verbose=context.verbose,
+        nproc=int(context.option("nproc", 1)),
     )
 
 
@@ -954,6 +959,7 @@ def dailywave(name: str, context: CalibrationContext) -> None:
         unlock=context.unlock, librarypsf=context.librarypsf,
         dependencies=context.dependencies, apred=context.apred,
         telescope=context.telescope, verbose=context.verbose,
+        nproc=int(context.option("nproc", 1)),
     )
 
     

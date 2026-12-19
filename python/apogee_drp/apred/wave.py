@@ -39,12 +39,36 @@ from astropy.table import Table
 from dlnpyutils import utils as dln,robust,ladfit
 import time
 import traceback
+import contextlib
+try:
+    from threadpoolctl import threadpool_limits
+except ImportError:  # pragma: no cover
+    threadpool_limits = None
 
 chips = ['a','b','c']
 colors = ['r','g','b','c','m','y']
 xlim = [[16400,17000],[15900,16500],[15100,15800]]
 
 DEBUG = False
+
+
+def _single_thread_blas(func):
+    """ Run func with BLAS/LAPACK limited to one thread.
+
+    The wavecal row fits are many small least-squares problems.  On a
+    many-core node a multithreaded BLAS makes their SVDs slower, not faster
+    (58770 apo25m dailywave: 17.8 min with the node's MKL threads, 7.6 min
+    with one).  Forked row-fit workers inherit the limit.
+    """
+    @wraps(func)
+    def wrapper(*args,**kwargs):
+        if threadpool_limits is None:
+            limit = contextlib.nullcontext()
+        else:
+            limit = threadpool_limits(limits=1,user_api='blas')
+        with limit:
+            return func(*args,**kwargs)
+    return wrapper
 
 def getarcpairs(frameinfo,linestr):
     """
@@ -122,7 +146,7 @@ def getarcpairs(frameinfo,linestr):
 
 
 def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=False,
-              verbose=False,dependencies=False):
+              verbose=False,dependencies=False,nproc=1):
     """
     Function to run daily that generates a wavelength solution using a week's worth of
     arclamp data simultaneously fit with "apmultiwavecal".
@@ -147,6 +171,8 @@ def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=Fal
        Find and save missing single-exposure line measurements.  The default
        is False, which requires them to exist before fitting the daily
        solution.
+    nproc : int, optional
+       Number of processes for the row fits.  Default is 1 (serial).
 
     Returns
     -------
@@ -224,7 +250,7 @@ def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=Fal
         # The previously measured lines in the apLines files will be reused if they exist
         pars,arclinestr,frameinfo = wavecal(arcframes,rows=np.arange(300),name=str(mjd),init=init,
                                             npoly=npoly,inst=instrument,verbose=verbose,vers=apred,
-                                            dependencies=dependencies)
+                                            dependencies=dependencies,nproc=nproc)
         # npoly=4 gives lower RMS values
         # Check that it's there
         if os.path.exists(wfile.replace(load.prefix+'Wave-',load.prefix+'Wave-b-')) is False:
@@ -233,9 +259,10 @@ def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=Fal
         print(wfile+' wavelength calibration file already exists')
 
 
+@_single_thread_blas
 def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npoly=4,reject=3,
             plot=False,hard=True,verbose=False,clobber=False,init=False,nofit=False,test=False,
-            nosave=False,dependencies=False):
+            nosave=False,dependencies=False,nproc=1,rowplots=False):
     """ 
     APOGEE wavelength calibration
 
@@ -276,6 +303,14 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
        For a combined solution, find and save missing single-exposure line
        measurements.  Default is False.  This does not affect a normal
        single solution, which always measures its own lines when necessary.
+    nproc : int, optional
+       Number of processes for fitting the rows with more than one group
+       (these do not depend on each other).  Default is 1 (serial).
+       BLAS is limited to one thread during wavecal.
+    rowplots : boolean, optional
+       Save a residual plot (wave_resid_<num>_fiber<row>.png, in the current
+       directory) for each row with more than one group.  Default is False;
+       they are also saved when plot and hard are both set.
 
     Returns
     -------
@@ -623,7 +658,8 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
     bounds = ( np.zeros(len(pars0))-np.inf, np.zeros(len(pars0))+np.inf)
     bounds[0][-2] = -1e-7
     bounds[1][-2] = 1e-7
-    popt,pcov = curve_fit(func_multi_poly,x,y,p0=pars0,bounds=bounds)
+    model = _MultiPolyModel(x,len(pars0))
+    popt,pcov = curve_fit(model.func,x,y,p0=pars0,bounds=bounds,jac=model.jac)
     #pars0 = popt
     yfit = func_multi_poly(x,*popt)
     offset = np.array([popt[-3], 0.0, popt[-1]])
@@ -636,194 +672,85 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
     linestr['xglobal'] = 999999.
     linestr = np.array(linestr)
 
+    # Initial guess for a single group.  Rows with several groups start from
+    # a fit to the first group alone, which starts from this guess (the same
+    # guess a separate wavecal() call on the first group's exposures uses).
+    initpars1 = np.zeros(npoly+3)
+    if init : initpars1[npoly-3:npoly] = coef0['b']
+    else :
+        initpars1[npoly-4:npoly] = pars0[0:4]
+        initpars1[npoly:npoly+3] = pars0[4:7]
+
+    # Rows with more than one group do not depend on the other rows, so they
+    # can be fit in parallel.  Rows with one group start from the previous
+    # row's solution and are always fit below, in order.
+    rowfits = {}
+    if nproc > 1 and len(rows) > 1:
+        rowfits = _fit_rows_parallel(linestr,rows,frameinfo,npoly,reject,test,
+                                     verbose,initpars1,nproc)
+
     # Loop over requested rows
     print(' ')
     print('Looping over '+str(len(rows))+' rows')
     for irow,row in enumerate(rows) :
         print('--- Row',str(irow+1)+'/'+str(len(rows)),'row='+str(row),'---')
-        # Set up independent variable array with pixel, chip, groupid, and dependent variable (wavelength)
-        thisrow = np.where((linestr['row'] == row) & (linestr['peak'] > 100) & (linestr['pixel']>=0) &
-                           (linestr['pixel']<=2047) & (linestr['bad']==0))[0]
-        linestr['used'][thisrow] = 0    # initialize to not used
-        x = np.zeros([3,len(thisrow)])
-        x[0,:] = linestr['pixel'][thisrow]
-        x[1,:] = linestr['chip'][thisrow]
-        # we may have missing groups for this row
-        #groupid,groups = getgroup(linestr['frameid'][thisrow])
-        groupid,groups = getgroup(linestr['group'][thisrow])
-        x[2,:] = groupid
-        #x[2,:] = linestr['frameid'][thisrow]
-        ngroup = len(groups)
-        y = np.float64(linestr['wave'][thisrow])
+        if row in rowfits:
+            rowfit = rowfits.pop(row)
+        else:
+            rowfit = _fit_row(linestr,row,frameinfo,npoly,reject,test,verbose,
+                              initpars,initpars1)
         # if we don't have any groups, skip this row
-        if ngroup<= 0: continue
-        
-        npars = npoly+3*ngroup
-        pars = np.zeros(npars)
-        # if we have more than one group, get starting polynomial guess from first group, to help
-        #   to avoid local minima
-        if ngroup > 1 :
-            if abs(frameinfo['num'][1]-frameinfo['num'][0]) > 1 :
-                #import pdb; pdb.set_trace()
-                raise Exception('for multiple groups, first two frames must be from same group!')
-            # Run all exposures of first group
-            group0, = np.where(np.array(frameinfo['group'])==np.min(groups))
-            num0 = frameinfo['num'][group0]
-            print('Running wavecal for first group only: ', num0,maxgroup,ngroup,' row: ',row)
-            pars0,linestr1,frameinfo1 = wavecal(nums=num0,name=None,vers=vers,inst=inst,rows=[row],
-                                                npoly=npoly,reject=reject,init=init,verbose=verbose,
-                                                nosave=True)
-            pars[:npoly] = pars0[:npoly]
-            for igroup in range(ngroup): pars[npoly+igroup*3:npoly+(igroup+1)*3] = pars0[npoly:npoly+3]
-        else :
-            pars = copy.copy(initpars)
-        # Initial residuals
-        res = y-func_multi_poly(x,*pars)
+        if rowfit is None: continue
+        thisrow = rowfit['thisrow']
+        x = rowfit['x']
+        y = rowfit['y']
+        groups = rowfit['groups']
+        ngroup = rowfit['ngroup']
+        pars = rowfit['pars']
+        popt = rowfit['popt']
+        res = rowfit['res']
+        gd = rowfit['gd']
+        xglobal = rowfit['xglobal']
+        linestr['used'][thisrow] = 0    # initialize to not used
 
-        # Iterate to allow outlier rejection
-        if irow == 0 : maxiter=7
-        else : maxiter=7
-        for niter in range(maxiter) :
-            # Initialize bounds (to no bounds)
-            bounds = ( np.zeros(len(pars))-np.inf, np.zeros(len(pars))+np.inf)
-            # Lock the middle chip position if we have one group, else the central wavelength
-            if ngroup==1 :
-                bounds[0][npoly+1] = -1.e-7
-                bounds[1][npoly+1] = 1.e-7
-                ## Constrain chip gaps to reasonable values
-                #bounds[0][npoly:] = -1000
-                #bounds[1][npoly:] = 1000                
+        if ngroup>1 and hard and (rowplots or plot):
+            figfile = 'wave_resid_'+str(nums[0])+'_fiber'+str(row)+'.png'
+            matplotlib.use('Agg')
+            fig,ax = plt.subplots()
+            figsize = 10.0
+            fig.set_figheight(figsize*0.8)
+            fig.set_figwidth(figsize)
+            if ngroup==1:
+                plt.scatter(xglobal[gd],res[gd],s=1)
             else:
-                # Lock the wavelength for mulitple groups
-                bounds[0][npoly-1] = pars[npoly-1]-1.e-7*abs(pars[npoly-1])
-                bounds[1][npoly-1] = pars[npoly-1]+1.e-7*abs(pars[npoly-1])
-                ## Constrain chip gaps to reasonable values
-                #bounds[0][npoly:] = -1000
-                #bounds[1][npoly:] = 1000
-                # If we have multiple groups, only fit for chip locations during first iterations and every 3rd thereafter
-                if test or niter<3 or niter%3 == 1 : 
-                    for i in range(npoly) : 
-                        if pars[i]!=0.0:
-                            bounds[0][i] = pars[i]-1.e-7*abs(pars[i])
-                            bounds[1][i] = pars[i]+1.e-7*abs(pars[i])
-                        else:
-                            bounds[0][i] = -1.e-7
-                            bounds[1][i] = +1.e-7
+                plt.scatter(xglobal[gd],res[gd],c=x[2,gd],s=1)
+                plt.colorbar(label='Group ID')
+            yr = dln.minmax(res[gd])
+            yr = [yr[0]-0.1*dln.valrange(yr),yr[1]+0.1*dln.valrange(yr)]
+            xr = dln.minmax(xglobal[gd])
+            xr = [xr[0]-0.1*dln.valrange(xr),xr[1]+0.1*dln.valrange(xr)]
+            plt.ylim(yr)
+            plt.xlim(xr)
+            plt.xlabel('Xglobal (pix)')
+            plt.ylabel('Residuals (A)')
+            plt.title('Wavelength residuals - Fiber='+str(row))
+            ax.annotate('RMS = %.4f' % res[gd].std(), xy=(xr[0]+dln.valrange(xr)*0.05, yr[1]-dln.valrange(yr)*0.05),ha='left')
+            plt.savefig(figfile,bbox_inches='tight')
+            plt.close(fig)
+            print('Saving figure to ',figfile)
 
-            ## Reject lines with bad residuals
-            # sometimes the initial guess from the first group is quite off for other groups
-            #  allow one fitting before pruning
-            if niter>0:
-                medres = np.median(res)
-                gd = np.where(abs(res-medres) < reject*dln.mad(res))[0]
-            else:
-                gd = np.arange(len(res))
+        # Plot individual line residuals if requested (final iteration)
+        if plot :
+            for ichip in range(3) :
+                gdplt = np.where(x[1,gd] == ichip+1)[0]
+                z=np.zeros(len(y))+row
+                zr=[0,300]
+                plots.plotc(ax[ichip],x[0,gd[gdplt]],res[gd[gdplt]],z[gd[gdplt]],zr=zr,
+                            xt='Pixel',yt='obs-fit wavelength',size=10)
+                plt.show()
+            if not hard :
+                import pdb; pdb.set_trace()
 
-            # Calculate rms in each group and make sure we have lines in all groups
-            for igroup in range(ngroup) : 
-                j=np.where(x[2,gd] == igroup)[0]
-                if len(j) <= 0 :
-                    # if any group is missing, things will fail in func_multi_poly to determine correct npoly
-                    print('missing lines from group: '+str(igroup))
-                    #import pdb; pdb.set_trace()
-                    #raise Exception('missing lines from group: '+str(igroup))
-            
-            # Use curve_fit to optimize parameters
-            try :
-                if verbose: 
-                    print('Niter: ', niter, 'row: ', row, 'ngroup: ', ngroup, 'nlines: ', len(thisrow), 'gd: ', len(gd))
-                    print(pars)
-                estimates = copy.copy(pars)
-                popt,pcov = curve_fit(func_multi_poly,x[:,gd],y[gd],p0=estimates,bounds=bounds)
-                pars = copy.copy(popt)
-                # Sometimes the chip gaps are horrible off for some groups
-                #  replace these with "average" values, so we can better remove the outlier points
-                #  Offsets normally agree to <1 pixel across groups, so flag anything >5 pixels
-                #  from the median of the plausible (|offset|<1000) values.
-                if ngroup>1:
-                    for ich,p0ind,lab in [(0,4,'a'),(2,6,'c')]:
-                        gaps = pars[npoly+ich::3]
-                        okgap = np.abs(gaps) < 1000
-                        medgap = np.median(gaps[okgap]) if np.sum(okgap)>0 else pars0[p0ind]
-                        bdchip, = np.where(np.abs(gaps-medgap) > 5)
-                        if len(bdchip)>0:
-                            print(str(len(bdchip))+' chip'+lab+' gaps are bad',bdchip)
-                            pars[npoly+ich+3*bdchip] = medgap
-                # Save the corrected values (not the raw fit) so they end up in allpars
-                popt = copy.copy(pars)
-                # Now calculate the residuals
-                res = y-func_multi_poly(x,*pars)
-                if verbose: 
-                    print('res: ',len(gd),np.median(res),np.median(np.abs(res)),res[gd].std())
-                    print(pars)
-            except KeyboardInterrupt: 
-                raise
-            except:
-                print('Solution failed for row: ', row)
-                #import pdb; pdb.set_trace()
-                popt = pars*0.
-
-            # Calculate Xglobal for all chip/group combinations
-            xglobal = np.zeros(len(thisrow))
-            for ich in range(3):
-                for igr in range(ngroup):
-                    offset = pars[npoly+igr*3+ich]
-                    jgr = np.where((x[1,:] == ich+1) & (np.round(x[2,:]).astype(int) == igr))[0]
-                    xglobal[jgr] = x[0,jgr] - 1023.5 + (ich-1)*2048 + offset
-
-            if ngroup>1 and hard and niter==maxiter-1:
-                figfile = 'wave_resid_'+str(nums[0])+'_fiber'+str(row)+'.png'
-                matplotlib.use('Agg')
-                fig,ax = plt.subplots()
-                figsize = 10.0
-                fig.set_figheight(figsize*0.8)
-                fig.set_figwidth(figsize)
-                if ngroup==1:
-                    plt.scatter(xglobal[gd],res[gd],s=1)
-                else:
-                    plt.scatter(xglobal[gd],res[gd],c=x[2,gd],s=1)
-                    plt.colorbar(label='Group ID')
-                yr = dln.minmax(res[gd])
-                yr = [yr[0]-0.1*dln.valrange(yr),yr[1]+0.1*dln.valrange(yr)]
-                xr = dln.minmax(xglobal[gd])
-                xr = [xr[0]-0.1*dln.valrange(xr),xr[1]+0.1*dln.valrange(xr)]
-                plt.ylim(yr)
-                plt.xlim(xr)
-                plt.xlabel('Xglobal (pix)')
-                plt.ylabel('Residuals (A)')
-                plt.title('Wavelength residuals - Fiber='+str(row))
-                ax.annotate('RMS = %.4f' % res[gd].std(), xy=(xr[0]+dln.valrange(xr)*0.05, yr[1]-dln.valrange(yr)*0.05),ha='left')
-                plt.savefig(figfile,bbox_inches='tight')
-                plt.close(fig)
-                print('Saving figure to ',figfile)
-
-            #if True and ngroup==1 and niter==maxiter-1:
-            #    matplotlib.use('Qt5Agg')
-            #    plt.scatter(xglobal[gd],res[gd],c=linestr['peak'][thisrow][gd],norm = mcolors.LogNorm(vmin=100,vmax=1e6))
-            #    #plt.scatter(xglobal[gd],res[gd])
-            #    plt.colorbar()
-            #    plt.show()
-            # 
-            #    import pdb; pdb.set_trace()
-
-
-            # Plot individual line residuals if requested. Get rid of maxiter-1 if you want to see plots at each iteration
-            if plot and niter == maxiter-1 :
-                for ichip in range(3) :
-                    gdplt = np.where(x[1,gd] == ichip+1)[0]
-                    if niter == maxiter-1 : 
-                        z=np.zeros(len(y))+row
-                        zr=[0,300]
-                    else : 
-                        z=x[2,:]
-                        zr=[0,ngroup]
-                    if niter < maxiter-1 : ax[ichip].cla()
-                    plots.plotc(ax[ichip],x[0,gd[gdplt]],res[gd[gdplt]],z[gd[gdplt]],zr=zr,
-                                xt='Pixel',yt='obs-fit wavelength',size=10)
-                    plt.show()
-                if not hard :
-                    import pdb; pdb.set_trace()
-                    
         # Final fit values
         print('Final values:')
         print('res: ',np.median(res),res[gd].std())
@@ -846,7 +773,8 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
         for jgroup in range(ngroup) :
             igroup=groups[jgroup]
             for ichip in range(3): allpars[npoly+igroup*3+ichip,row] = popt[npoly+jgroup*3+ichip]
-            j = np.where(x[2,gd] == igroup)[0]
+            # x[2] holds the consecutive group id (jgroup) of this row, not igroup
+            j = np.where(x[2,gd] == jgroup)[0]
             rms[row,igroup] = res[gd[j]].std()
             sig[row,igroup] = np.median(np.abs(res[gd[j]]))
 
@@ -917,6 +845,229 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
     print("elapsed: %0.1f sec." % (time.time()-start))
 
     return pars,linestr,frameinfo
+
+def _row_lines(linestr,row):
+    """ Lines of one row used in the wavecal fit: indices, (pixel,chip,group) array,
+        wavelengths, and the (original) group ids present.
+    """
+    # Set up independent variable array with pixel, chip, groupid, and dependent variable (wavelength)
+    thisrow = np.where((linestr['row'] == row) & (linestr['peak'] > 100) & (linestr['pixel']>=0) &
+                       (linestr['pixel']<=2047) & (linestr['bad']==0))[0]
+    x = np.zeros([3,len(thisrow)])
+    x[0,:] = linestr['pixel'][thisrow]
+    x[1,:] = linestr['chip'][thisrow]
+    # we may have missing groups for this row
+    groupid,groups = getgroup(linestr['group'][thisrow])
+    x[2,:] = groupid
+    y = np.float64(linestr['wave'][thisrow])
+    return thisrow,x,y,groups
+
+
+def _iterate_row_fit(x,y,pars,npoly,reject,test=False,verbose=False,row=None,pars0=None):
+    """ Fit one row's lines with func_multi_poly, iterating with outlier rejection.
+
+    Parameters
+    ----------
+    x : numpy array
+       [3,nlines] array of (pixel,chip,consecutive group id).
+    y : numpy array
+       Line wavelengths.
+    pars : numpy array
+       Initial parameters [npoly coefficients, 3 offsets per group].
+    pars0 : numpy array
+       First-group solution, used for the fallback chip gaps of multi-group fits.
+
+    Returns
+    -------
+    pars : numpy array
+       Final parameters (last successful fit, with bad chip gaps replaced).
+    popt : numpy array
+       Same as pars, or zeros if the last fit failed.
+    res : numpy array
+       Residuals of all lines for pars.
+    gd : numpy array
+       Indices of the lines used in the last fit.
+    """
+    ngroup = len(pars[npoly:])//3
+    pars = copy.copy(pars)
+    popt = pars*0.
+    # Initial residuals
+    model = _MultiPolyModel(x,len(pars))
+    res = y-model.func(x,*pars)
+
+    # Iterate to allow outlier rejection
+    maxiter = 7
+    for niter in range(maxiter) :
+        # Initialize bounds (to no bounds)
+        bounds = ( np.zeros(len(pars))-np.inf, np.zeros(len(pars))+np.inf)
+        # Lock the middle chip position if we have one group, else the central wavelength
+        if ngroup==1 :
+            bounds[0][npoly+1] = -1.e-7
+            bounds[1][npoly+1] = 1.e-7
+        else:
+            # Lock the wavelength for mulitple groups
+            bounds[0][npoly-1] = pars[npoly-1]-1.e-7*abs(pars[npoly-1])
+            bounds[1][npoly-1] = pars[npoly-1]+1.e-7*abs(pars[npoly-1])
+            # If we have multiple groups, only fit for chip locations during first iterations and every 3rd thereafter
+            if test or niter<3 or niter%3 == 1 :
+                for i in range(npoly) :
+                    if pars[i]!=0.0:
+                        bounds[0][i] = pars[i]-1.e-7*abs(pars[i])
+                        bounds[1][i] = pars[i]+1.e-7*abs(pars[i])
+                    else:
+                        bounds[0][i] = -1.e-7
+                        bounds[1][i] = +1.e-7
+
+        ## Reject lines with bad residuals
+        # sometimes the initial guess from the first group is quite off for other groups
+        #  allow one fitting before pruning
+        if niter>0:
+            medres = np.median(res)
+            gd = np.where(abs(res-medres) < reject*dln.mad(res))[0]
+        else:
+            gd = np.arange(len(res))
+
+        # Make sure we have lines in all groups
+        for igroup in range(ngroup) :
+            j=np.where(x[2,gd] == igroup)[0]
+            if len(j) <= 0 :
+                # if any group is missing, things will fail in func_multi_poly to determine correct npoly
+                print('missing lines from group: '+str(igroup))
+
+        # Use curve_fit to optimize parameters
+        try :
+            if verbose:
+                print('Niter: ', niter, 'row: ', row, 'ngroup: ', ngroup, 'nlines: ', len(y), 'gd: ', len(gd))
+                print(pars)
+            estimates = copy.copy(pars)
+            # Vectorised model with an analytic Jacobian for this set of lines
+            gmodel = _MultiPolyModel(x[:,gd],len(pars))
+            popt,pcov = curve_fit(gmodel.func,x[:,gd],y[gd],p0=estimates,bounds=bounds,
+                                  jac=gmodel.jac)
+            pars = copy.copy(popt)
+            # Sometimes the chip gaps are horrible off for some groups
+            #  replace these with "average" values, so we can better remove the outlier points
+            #  Offsets normally agree to <1 pixel across groups, so flag anything >5 pixels
+            #  from the median of the plausible (|offset|<1000) values.
+            if ngroup>1:
+                for ich,p0ind,lab in [(0,4,'a'),(2,6,'c')]:
+                    gaps = pars[npoly+ich::3]
+                    okgap = np.abs(gaps) < 1000
+                    medgap = np.median(gaps[okgap]) if np.sum(okgap)>0 else pars0[p0ind]
+                    bdchip, = np.where(np.abs(gaps-medgap) > 5)
+                    if len(bdchip)>0:
+                        print(str(len(bdchip))+' chip'+lab+' gaps are bad',bdchip)
+                        pars[npoly+ich+3*bdchip] = medgap
+            # Save the corrected values (not the raw fit) so they end up in allpars
+            popt = copy.copy(pars)
+            # Now calculate the residuals
+            res = y-model.func(x,*pars)
+            if verbose:
+                print('res: ',len(gd),np.median(res),np.median(np.abs(res)),res[gd].std())
+                print(pars)
+        except KeyboardInterrupt:
+            raise
+        except:
+            print('Solution failed for row: ', row)
+            popt = pars*0.
+
+    return pars,popt,res,gd
+
+
+def _fit_row(linestr,row,frameinfo,npoly,reject,test,verbose,initpars,initpars1):
+    """ Wavelength solution for one row of a (multi-group) wavecal.
+
+    Rows with several groups start from a fit to the lines of the first group
+    alone (to help avoid local minima), which starts from initpars1.  Rows with
+    one group start from initpars (the previous good row's solution).
+
+    Returns None if the row has no lines, else a dict with the row's lines
+    (thisrow, x, y, groups, ngroup) and fit (pars, popt, res, gd, xglobal).
+    """
+    thisrow,x,y,groups = _row_lines(linestr,row)
+    ngroup = len(groups)
+    if ngroup <= 0:
+        return None
+    pars0 = None
+    # if we have more than one group, get starting polynomial guess from first group, to help
+    #   to avoid local minima
+    if ngroup > 1 :
+        if abs(frameinfo['num'][1]-frameinfo['num'][0]) > 1 :
+            raise Exception('for multiple groups, first two frames must be from same group!')
+        # Fit the lines of the first group only.  These are the lines (after the
+        #  same per-exposure pruning) that a wavecal() of the first group's
+        #  exposures would fit for this row, so this gives the same solution
+        #  without re-reading and re-pruning those exposures for every row.
+        group0, = np.where(np.array(frameinfo['group'])==np.min(groups))
+        num0 = frameinfo['num'][group0]
+        print('Fitting first group only: ',num0,ngroup,' row: ',row)
+        ind0, = np.where(linestr['group'][thisrow]==np.min(groups))
+        x0 = x[:,ind0].copy()
+        x0[2,:] = 0
+        pars0,popt0,res0,gd0 = _iterate_row_fit(x0,y[ind0],initpars1,npoly,reject,test=False,
+                                                verbose=verbose,row=row)
+        npars = npoly+3*ngroup
+        pars = np.zeros(npars)
+        pars[:npoly] = pars0[:npoly]
+        for igroup in range(ngroup): pars[npoly+igroup*3:npoly+(igroup+1)*3] = pars0[npoly:npoly+3]
+    elif initpars is not None and len(initpars) == npoly+3 :
+        # previous good single-group solution
+        pars = copy.copy(initpars)
+    else :
+        # A row with lines from only one group in a multi-group fit: initpars
+        #  holds npoly+3*maxgroup (or another row's multi-group) parameters,
+        #  which func_multi_poly would misread as a polynomial of the wrong
+        #  order.  Start from the single-group guess instead.
+        pars = copy.copy(initpars1)
+
+    pars,popt,res,gd = _iterate_row_fit(x,y,pars,npoly,reject,test=test,verbose=verbose,
+                                        row=row,pars0=pars0)
+
+    # Calculate Xglobal for all chip/group combinations
+    xglobal = np.zeros(len(thisrow))
+    model = _MultiPolyModel(x,len(pars))
+    xglobal[model.ind] = model.xglobal(pars)
+
+    return {'thisrow':thisrow,'x':x,'y':y,'groups':groups,'ngroup':ngroup,
+            'pars':pars,'popt':popt,'res':res,'gd':gd,'xglobal':xglobal}
+
+
+# Lines table shared with forked worker processes by _fit_rows_parallel
+_PARALLEL_LINESTR = None
+
+def _fit_multigroup_row(args):
+    """ Worker for _fit_rows_parallel: fit one row if it has more than one group."""
+    row,frameinfo,npoly,reject,test,verbose,initpars1 = args
+    linestr = _PARALLEL_LINESTR
+    thisrow,x,y,groups = _row_lines(linestr,row)
+    if len(groups) <= 1:
+        return row,None
+    return row,_fit_row(linestr,row,frameinfo,npoly,reject,test,verbose,None,initpars1)
+
+
+def _fit_rows_parallel(linestr,rows,frameinfo,npoly,reject,test,verbose,initpars1,nproc):
+    """ Fit the multi-group rows in parallel (they do not depend on other rows).
+
+    Returns a dict row -> _fit_row result for the rows with more than one group.
+    Rows with one or no groups are left to the serial loop.
+    """
+    import multiprocessing
+    global _PARALLEL_LINESTR
+    try:
+        ctx = multiprocessing.get_context('fork')
+    except ValueError:
+        print('fork not available, fitting rows serially')
+        return {}
+    print('Fitting multi-group rows with '+str(nproc)+' processes')
+    _PARALLEL_LINESTR = linestr
+    try:
+        args = [(row,frameinfo,npoly,reject,test,verbose,initpars1) for row in rows]
+        with ctx.Pool(nproc) as pool:
+            out = pool.map(_fit_multigroup_row,args,chunksize=1)
+    finally:
+        _PARALLEL_LINESTR = None
+    return {row:rowfit for row,rowfit in out if rowfit is not None}
+
 
 def plot_apWave(nums,apred='current',inst='apogee-n',out=None,hard=False) :
 
@@ -1849,20 +2000,80 @@ def func_multi_poly(x,*pars, **kwargs) :
         Returns :
          wave (float) : wavelength array for input pixel(s), parameters
     """
-    wave = np.zeros(x.shape[1])
-    ngroup = int(round(x[2,:].max()))+1
+    model = _MultiPolyModel(x,len(pars),npoly=kwargs.get('npoly',None))
+    return model.func(x,*pars)
+
+def func_multi_poly_jac(x,*pars, **kwargs) :
+    """ Analytic Jacobian of func_multi_poly with respect to pars.
+
+        d wave / d coef[k]           = xglobal**(npoly-1-k)
+        d wave / d offset(group,chip) = poly'(xglobal) for the points of that
+                                        group and chip, 0 elsewhere
+
+        Args:
+            x (float) : [3,npts] array of (pixel,chip,group)
+         pars (float) : input parameter array
+
+        Returns :
+          jac (float) : [npts,npars] derivative array
+    """
+    model = _MultiPolyModel(x,len(pars),npoly=kwargs.get('npoly',None))
+    return model.jac(x,*pars)
+
+class _MultiPolyModel(object):
+    """ Vectorised func_multi_poly and its analytic Jacobian for a fixed x.
+
+    The chip/group bookkeeping (which offset parameter each point uses) is
+    computed once, so repeated evaluations inside curve_fit cost one
+    polynomial evaluation.  func() and jac() ignore their x argument and
+    use the x given to the constructor; they have the curve_fit signature.
+    """
+
     nchip = 3
-    npoly = kwargs.get('npoly',None)
-    if npoly is None : npoly = len(pars)-ngroup*nchip
-    coef = pars[0:npoly]
-    # loop over all chip/group combinations
-    for ichip in range(nchip) :
-        for igroup in range(ngroup) :
-            offset = pars[npoly+igroup*nchip+ichip]
-            j = np.where((x[1,:] == ichip+1) & (np.round(x[2,:]).astype(int) == igroup))[0]
-            xglobal = x[0,j] - 1023.5 + (ichip-1)*2048 + offset
-            wave[j] = np.polyval(coef,xglobal)
-    return wave
+
+    def __init__(self,x,npars,npoly=None):
+        x = np.asarray(x)
+        npts = x.shape[1]
+        self.npars = npars
+        if npts==0:
+            ngroup = 1
+        else:
+            ngroup = int(round(x[2,:].max()))+1
+        if npoly is None : npoly = npars-ngroup*self.nchip
+        self.npoly = npoly
+        chip = x[1,:]
+        group = np.round(x[2,:]).astype(int)
+        # Same selection as the original loop over chip/group combinations
+        #  (points with any other chip/group values are left at zero)
+        valid = (((chip==1) | (chip==2) | (chip==3)) &
+                 (group>=0) & (group<ngroup))
+        self.ind = np.where(valid)[0]
+        ichip = np.round(chip[self.ind]).astype(int)-1
+        self.offind = npoly+group[self.ind]*self.nchip+ichip
+        # x[0] - 1023.5 + (ichip-1)*2048, offset is added per evaluation
+        self.xbase = x[0,self.ind] - 1023.5 + (ichip-1)*2048
+        self.npts = npts
+
+    def xglobal(self,pars):
+        pars = np.asarray(pars,float)
+        return self.xbase + pars[self.offind]
+
+    def func(self,x,*pars):
+        wave = np.zeros(self.npts)
+        coef = np.asarray(pars[0:self.npoly],float)
+        wave[self.ind] = np.polyval(coef,self.xglobal(pars))
+        return wave
+
+    def jac(self,x,*pars):
+        jac = np.zeros((self.npts,len(pars)))
+        coef = np.asarray(pars[0:self.npoly],float)
+        xg = self.xglobal(pars)
+        # polynomial coefficients, highest power first (np.polyval order)
+        jac[self.ind,0:self.npoly] = np.vander(xg,self.npoly)
+        # chip/group offsets
+        dcoef = np.polyder(coef) if self.npoly>1 else np.zeros(1)
+        jac[self.ind,self.offind] = np.polyval(dcoef,xg)
+        return jac
 
 def getgroup(groups) :
     """ Given input list of group ids that may not be consecutive, return consecutive list
