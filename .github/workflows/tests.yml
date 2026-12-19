@@ -62,7 +62,13 @@ jobs:
           git clone -q --depth 1 --branch 1.0.11 https://github.com/sdss/dlnpyutils "$deps/dlnpyutils"
           git clone -q --depth 1 --branch 1.0.1 https://github.com/sdss/holtztools "$deps/holtztools"
           git clone -q --depth 1 --branch 1.0.10 https://github.com/sdss/doppler "$deps/doppler"
-          echo "DEPS_PATH=$deps/dlnpyutils/python:$deps/holtztools/python:$deps/doppler/python" >> "$GITHUB_ENV"
+          git clone -q --depth 1 --branch 1.0.0 https://github.com/sdss/thecannon "$deps/thecannon"
+          echo "DEPS_PATH=$deps/dlnpyutils/python:$deps/holtztools/python:$deps/doppler/python:$deps/thecannon/python" >> "$GITHUB_ENV"
+          # The pipeline's own scripts (apgitvers, ...) are on PATH at Utah
+          echo "${{ github.workspace }}/bin" >> "$GITHUB_PATH"
+          # Scratch directory for decompressed raw frames (APOGEE_LOCALDIR at Utah)
+          mkdir -p "$RUNNER_TEMP/localdir"
+          echo "APOGEE_LOCALDIR=$RUNNER_TEMP/localdir" >> "$GITHUB_ENV"
           python -m pip list
 
       - name: Run unit tests
