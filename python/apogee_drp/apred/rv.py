@@ -832,6 +832,33 @@ def dop_plot(outdir,obj,dopout,decomp=None) :
 from apogee_drp.apred import wave
 from apogee_drp.utils import sincint
 
+def global_weight_err(err,bitmask,skyline_bit,width=100,factor=10.):
+    """Uncertainties used for the "global" weighting (apStar row 1).
+
+    The per-visit errors are median filtered along wavelength (``width``
+    pixels), which smooths away the x10 SIG_SKYLINE inflation applied to the
+    visit errors, so every flagged (visit, pixel) is inflated again by
+    ``factor`` after the filter.
+
+    Parameters
+    ----------
+    err : ndarray, shape (nvisit, nwave)
+        Per-visit uncertainties (already including the SIG_SKYLINE inflation).
+    bitmask : ndarray, shape (nvisit, nwave)
+        Per-visit pixel bitmasks.
+    skyline_bit : int
+        Value of the SIG_SKYLINE bit.
+
+    Returns
+    -------
+    newerr : ndarray, shape (nvisit, nwave)
+    """
+    newerr = median_filter(err,[1,width],mode='reflect')
+    bd = (bitmask & skyline_bit) > 0
+    newerr[bd] *= factor
+    return newerr
+
+
 def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5,4.25,3.5],bconly=False,
               plot=False,write=True,dorvfit=True,apstar_vers='stars',logger=None):
     """ Combine multiple visits with individual RVs to rest frame sum
@@ -1000,9 +1027,7 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
     # global weighting and individual visits
     if nvisit > 1 :
         # "global" weighted average
-        newerr = median_filter(stack.err,[1,100],mode='reflect')
-        bd = np.where((stack.bitmask & pixelmask.getval('SIG_SKYLINE')) > 0)[0]
-        if len(bd) > 0 : newerr[bd[0],bd[1]] *= np.sqrt(100)
+        newerr = global_weight_err(stack.err,stack.bitmask,pixelmask.getval('SIG_SKYLINE'))
         apstar.flux[1,:] = np.sum(stack.flux/newerr**2,axis=0)/np.sum(1./newerr**2,axis=0) * cont
         apstar.err[1,:] =  np.sqrt(1./np.sum(1./newerr**2,axis=0)) * cont
 
