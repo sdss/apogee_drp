@@ -10,6 +10,9 @@ from apogee_drp.apred.cal import makecal
 from apogee_drp.apred.cal import psfcal
 from apogee_drp.apred.cal import utils as cal_utils
 
+# np.trapezoid is the NumPy 2 name; production's older NumPy has np.trapz only
+trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
 
 class FakeLoad:
     apred = "daily"
@@ -213,7 +216,7 @@ def test_validate_model_grid_normalizes_profiles():
     normalized, actual_labels, actual_offsets = psfcal._validate_model_grid(
         profiles, labels, offsets)
     np.testing.assert_allclose(
-        np.trapz(normalized, actual_offsets, axis=2), 1, rtol=2e-6)
+        trapezoid(normalized, actual_offsets, axis=2), 1, rtol=2e-6)
     np.testing.assert_allclose(actual_labels, labels, rtol=1e-7)
     # The grid remains float64 so every Numba gridinterp branch has the same
     # return dtype; query labels are converted to float64 by PSF.gridinterp().

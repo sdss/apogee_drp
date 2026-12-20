@@ -44,7 +44,7 @@ class APSTAR(BaseTask):
         else:
             allvisits = struct.concat(files)
         starmask = bitmask.StarBitMask()
-        gd = np.where(((allvisits['STARFLAG'] & starmask.badval()) == 0) &
+        gd = np.where(((allvisits['STARFLAG'].astype(np.int64) & starmask.badval()) == 0) &
                       (allvisits['APOGEE_ID'] != b'') &
                       (allvisits['SNR'] > snmin) )[0]
         allvisits = Table(allvisits)

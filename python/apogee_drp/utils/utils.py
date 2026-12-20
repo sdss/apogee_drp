@@ -6,6 +6,9 @@ from pathlib import Path
 import subprocess
 from typing import Optional
 
+# NumPy 2 moved AxisError to numpy.exceptions (there since NumPy 1.25)
+_AxisError = getattr(getattr(np, "exceptions", None), "AxisError", None) or np.AxisError
+
 def getmjd5(dateobs):
     """ Convert a DATE-OBS string to 5-digit MJD number."""
     t = Time(dateobs)
@@ -290,7 +293,7 @@ def idl_mean_float(
         if axis < 0:
             axis += values.ndim
         if axis < 0 or axis >= values.ndim:
-            raise np.AxisError(axis, ndim=values.ndim)
+            raise _AxisError(axis, ndim=values.ndim)
         values = np.moveaxis(values, axis, -1)
         axis = values.ndim - 1
 

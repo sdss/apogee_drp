@@ -41,8 +41,12 @@ def wave_to_pixel(wavelength, native_wave):
         raise ValueError("Native wavelengths must be finite and strictly monotonic")
     p = np.arange(len(w), dtype=float)[order]
     baseline = np.polynomial.Polynomial.fit(w, p, 1)
-    spline = InterpolatedUnivariateSpline(w, p / baseline(w), k=3)
-    result = baseline(wavelength) * spline(wavelength)
+    # Spline the residual from the linear baseline, not the ratio p/baseline:
+    # the baseline is ~0 at pixel 0, so the ratio there is 0/round-off. That
+    # gave NaN for the whole chip whenever the round-off was exactly zero
+    # (BLAS-dependent), and errors of several pixels near pixel 0 otherwise.
+    spline = InterpolatedUnivariateSpline(w, p - baseline(w), k=3)
+    result = baseline(wavelength) + spline(wavelength)
     return np.where((wavelength >= w[0]) & (wavelength <= w[-1]), result, np.nan)
 
 

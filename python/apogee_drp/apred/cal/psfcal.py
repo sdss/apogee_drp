@@ -1139,9 +1139,10 @@ def _validate_model_grid(profiles, labels, offsets):
         raise ValueError("ModelPSF grid contains nonfinite values")
     if np.any(profiles < 0):
         raise ValueError("ModelPSF profiles cannot be negative")
-    # np.trapezoid was added in NumPy 2.0; the production DRP environment
-    # still uses an older NumPy where np.trapz is the compatible spelling.
-    normalization = np.trapz(profiles, offsets, axis=2)
+    # np.trapezoid was added in NumPy 2.0, which removed np.trapz; the
+    # production DRP environment still uses an older NumPy with np.trapz only.
+    trapezoid = getattr(np, "trapezoid", None) or np.trapz
+    normalization = trapezoid(profiles, offsets, axis=2)
     if np.any(normalization <= 0):
         raise ValueError("ModelPSF contains an empty profile")
     normalized = profiles / normalization[:, :, None]

@@ -215,7 +215,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     startab['sigfib'] = sigfib
     
     # Select good visit spectra
-    gd, = np.where(((allvisits['visitflag'] & starmask.badval()) == 0) &
+    gd, = np.where(((allvisits['visitflag'].astype(np.int64) & starmask.badval()) == 0) &
                    (allvisits['snr'] > snmin) )
     # Print out information on bad/excluded visits
     if len(gd)<len(allvisits):
@@ -916,7 +916,7 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
             # Get a smoothed, filtered spectrum to use as replacement for bad values
             cont = gaussian_filter(median_filter(apvisit.flux[chip,:],[501],mode='reflect'),100)
             errcont = gaussian_filter(median_filter(apvisit.err[chip,:],[501],mode='reflect'),100)
-            bd, = np.where(apvisit.bitmask[chip,:] & pixelmask.badval())
+            bd, = np.where(apvisit.bitmask[chip,:].astype(np.int64) & pixelmask.badval())
             if len(bd) > 0: 
                 apvisit.flux[chip,bd] = cont[bd] 
                 apvisit.err[chip,bd] = errcont[bd] 
@@ -1245,7 +1245,7 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
         
 
         # Plot
-        gd, = np.where((apstar.bitmask[0,:] & (pixelmask.badval()|pixelmask.getval('SIG_SKYLINE'))) == 0)
+        gd, = np.where((apstar.bitmask[0,:].astype(np.int64) & (pixelmask.badval()|pixelmask.getval('SIG_SKYLINE'))) == 0)
         fig,ax = plots.multi(1,3,hspace=0.001,figsize=(48,6))
         med = np.nanmedian(apstar.flux[0,:])
         plots.plotl(ax[0],norm.apStarWave(),apstar.flux[0,:],color='k',yr=[0,2*med])
