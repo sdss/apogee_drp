@@ -1,0 +1,82 @@
+# Run the unit tests on every pull request and on pushes to daily and main.
+#
+# "production" mirrors the Utah mwm/daily stack (Python 3.8, numpy 1.19,
+# astropy 5.0) and is the check to rely on. "latest" uses current releases
+# to show early what newer numpy/astropy/scipy will break; it is
+# informational and does not fail the run.
+#
+# Tests that need Utah data or services skip themselves when those are
+# missing, so a pass here does not replace a pipeline run at Utah.
+
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [daily, main]
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.stack }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stack: production
+            python: "3.8"
+            pins: >-
+              numpy==1.19.5 scipy==1.5.4 astropy==5.0 matplotlib==3.3.4
+              pyyaml==5.3.1 pytest==6.2.5 numba==0.55.1 statsmodels==0.13.2
+              healpy==1.14.0 sdss-semaphore==0.2.4
+          - stack: latest
+            python: "3.12"
+            pins: >-
+              numpy scipy astropy matplotlib pyyaml pytest numba statsmodels
+              healpy sdss-semaphore
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip wheel
+          # One resolve, so the other packages cannot upgrade the pinned ones
+          # (a separate install moved numpy past 1.19 and broke astropy 5.0).
+          python -m pip install ${{ matrix.pins }} \
+            esutil astroplan psycopg2-binary luigi dill emcee corner sdss-access sdssdb
+          # SDSS packages at the versions Utah loads. Their setup.py files do
+          # not all build (holtztools 1.0.1), so put their python/ folders on
+          # PYTHONPATH as the Utah modules do.
+          deps="$RUNNER_TEMP/deps"
+          git clone -q --depth 1 --branch 1.0.11 https://github.com/sdss/dlnpyutils "$deps/dlnpyutils"
+          git clone -q --depth 1 --branch 1.0.1 https://github.com/sdss/holtztools "$deps/holtztools"
+          git clone -q --depth 1 --branch 1.0.10 https://github.com/sdss/doppler "$deps/doppler"
+          git clone -q --depth 1 --branch 1.0.0 https://github.com/sdss/thecannon "$deps/thecannon"
+          echo "DEPS_PATH=$deps/dlnpyutils/python:$deps/holtztools/python:$deps/doppler/python:$deps/thecannon/python" >> "$GITHUB_ENV"
+          # The pipeline's own scripts (apgitvers, ...) are on PATH at Utah
+          echo "${{ github.workspace }}/bin" >> "$GITHUB_PATH"
+          # Scratch directory for decompressed raw frames (APOGEE_LOCALDIR at Utah)
+          mkdir -p "$RUNNER_TEMP/localdir"
+          echo "APOGEE_LOCALDIR=$RUNNER_TEMP/localdir" >> "$GITHUB_ENV"
+          python -m pip list
+
+      - name: Run unit tests
+        # In the latest job a failure is reported but does not fail the check
+        continue-on-error: ${{ matrix.stack == 'latest' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python:${{ env.DEPS_PATH }}
+          MPLBACKEND: Agg
+        # setup.cfg's addopts are for the doc tests; clear them for the unit tests.
+        # Keep going past a module that fails to import, so one broken import
+        # does not hide every other result.
+        run: python -m pytest -o addopts= -p no:cacheprovider -ra --continue-on-collection-errors tests
