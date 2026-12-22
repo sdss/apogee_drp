@@ -53,7 +53,7 @@ jobs:
           # One resolve, so the other packages cannot upgrade the pinned ones
           # (a separate install moved numpy past 1.19 and broke astropy 5.0).
           python -m pip install ${{ matrix.pins }} \
-            esutil astroplan psycopg2-binary luigi dill emcee corner sdss-access sdssdb
+            esutil astroplan psycopg2-binary luigi dill emcee corner sdss-access sdssdb barycorrpy
           # SDSS packages at the versions Utah loads. Their setup.py files do
           # not all build (holtztools 1.0.1), so put their python/ folders on
           # PYTHONPATH as the Utah modules do.

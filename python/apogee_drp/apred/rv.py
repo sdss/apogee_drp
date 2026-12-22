@@ -659,8 +659,6 @@ def gaussian(amp, fwhm, mean):
     return lambda x: amp * np.exp(-4. * np.log(2) * (x-mean)**2 / fwhm**2)
 
 
-import gausspy.gp as gp
-
 def gauss_decomp(out,phase='one',alpha1=0.5,alpha2=1.5,thresh=[4,4],plot=None,filt=False) :
     """ Do Gaussian decomposition of CCF using gausspy
 
@@ -673,6 +671,8 @@ def gauss_decomp(out,phase='one',alpha1=0.5,alpha2=1.5,thresh=[4,4],plot=None,fi
         plot (str) : if not None, do plot and use as root file name for plot
         filt (bool) : if true, apply filtering to remove components judged to be insignificant
     """
+    # gausspy is only needed here; import it here so rv.py imports without it
+    import gausspy.gp as gp
     g = gp.GaussianDecomposer()
     g.set('phase',phase)
     g.set('SNR_thresh',thresh)
