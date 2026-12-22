@@ -68,6 +68,13 @@ jobs:
           # Scratch directory for decompressed raw frames (APOGEE_LOCALDIR at Utah)
           mkdir -p "$RUNNER_TEMP/localdir"
           echo "APOGEE_LOCALDIR=$RUNNER_TEMP/localdir" >> "$GITHUB_ENV"
+          # The esutil wheels are built against numpy >= 1.23 (C API 0x10) and
+          # fail to import under numpy 1.19, which took apred/rv.py and its
+          # tests down with it. Rebuild esutil against the installed numpy.
+          if [ "${{ matrix.stack }}" = production ]; then
+            python -m pip install --force-reinstall --no-deps --no-binary esutil \
+              --no-build-isolation esutil
+          fi
           python -m pip list
 
       - name: Run unit tests
