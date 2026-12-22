@@ -378,6 +378,102 @@ def convol(
                              np.zeros(len(kernel) - 1 - half)])
     return np.correlate(padded, kernel, mode="valid")
 
+def spline(x: Any, y: Any, t: Any, sigma: float = 1.0) -> np.ndarray:
+    """IDL ``SPLINE(X, Y, T [, SIGMA])``: interpolating spline under tension.
+
+    The Cline (1974) tension spline of IDL's ``spline.pro``.  The end
+    slopes come from the quadratic through the first (last) three points,
+    and the tension is ``sigma * (n - 1) / (x[-1] - x[0])``.  ``sigma``
+    near 0 gives a cubic spline, a large ``sigma`` linear interpolation;
+    IDL's default is 1.
+
+    Parameters
+    ----------
+    x, y : array_like
+        Knots, ``x`` strictly increasing, at least 3 points.
+    t : array_like
+        Where to evaluate.
+    sigma : float, optional
+        Tension, at least 0.001.  Default 1.0.
+
+    Returns
+    -------
+    numpy.ndarray
+        Spline values at ``t`` (float64).
+    """
+    xx = np.asarray(x, dtype=np.float64)
+    yy = np.asarray(y, dtype=np.float64)
+    tt = np.atleast_1d(np.asarray(t, dtype=np.float64))
+    n = min(xx.size, yy.size)
+    if n < 3:
+        raise ValueError("spline needs at least 3 points")
+    xx, yy = xx[:n], yy[:n]
+    sigma = max(float(sigma), 0.001)
+    nm1 = n - 1
+    # End slopes from the quadratic through three points.
+    delx1 = xx[1] - xx[0]
+    delx2 = xx[2] - xx[1]
+    delx12 = xx[2] - xx[0]
+    c1 = -(delx12 + delx1) / delx12 / delx1
+    c2 = delx12 / delx1 / delx2
+    c3 = -delx1 / delx12 / delx2
+    slpp1 = c1 * yy[0] + c2 * yy[1] + c3 * yy[2]
+    deln = xx[nm1] - xx[nm1 - 1]
+    delnm1 = xx[nm1 - 1] - xx[nm1 - 2]
+    delnn = xx[nm1] - xx[nm1 - 2]
+    c1 = (delnn + deln) / delnn / deln
+    c2 = -delnn / deln / delnm1
+    c3 = deln / delnn / delnm1
+    slppn = c3 * yy[nm1 - 2] + c2 * yy[nm1 - 1] + c1 * yy[nm1]
+    sigmap = sigma * nm1 / (xx[nm1] - xx[0])
+    # Tridiagonal solve for the second-derivative-like coefficients yp.
+    yp = np.zeros(2 * n)
+    dx1 = (yy[1] - yy[0]) / delx1
+    dels = sigmap * delx1
+    exps = np.exp(dels)
+    sinhs = 0.5 * (exps - 1.0 / exps)
+    sinhin = 1.0 / (delx1 * sinhs)
+    diag1 = sinhin * (dels * 0.5 * (exps + 1.0 / exps) - sinhs)
+    diagin = 1.0 / diag1
+    yp[0] = diagin * (dx1 - slpp1)
+    spdiag = sinhin * (sinhs - dels)
+    yp[n] = diagin * spdiag
+    dx2 = dx1
+    for i in range(1, nm1):
+        delx2 = xx[i + 1] - xx[i]
+        dx2 = (yy[i + 1] - yy[i]) / delx2
+        dels = sigmap * delx2
+        exps = np.exp(dels)
+        sinhs = 0.5 * (exps - 1.0 / exps)
+        sinhin = 1.0 / (delx2 * sinhs)
+        diag2 = sinhin * (dels * (0.5 * (exps + 1.0 / exps)) - sinhs)
+        diagin = 1.0 / (diag1 + diag2 - spdiag * yp[n + i - 1])
+        yp[i] = diagin * (dx2 - dx1 - spdiag * yp[i - 1])
+        spdiag = sinhin * (sinhs - dels)
+        yp[i + n] = diagin * spdiag
+        dx1 = dx2
+        diag1 = diag2
+    diagin = 1.0 / (diag1 - spdiag * yp[n + nm1 - 1])
+    yp[nm1] = diagin * (slppn - dx2 - spdiag * yp[nm1 - 1])
+    for i in range(n - 2, -1, -1):
+        yp[i] = yp[i] - yp[i + n] * yp[i + 1]
+    # Evaluate: interval [x[j-1], x[j]] holding each t.
+    subs = np.clip(np.searchsorted(xx, tt, side="left"), 1, nm1)
+    subs1 = subs - 1
+    del1 = tt - xx[subs1]
+    del2 = xx[subs] - tt
+    dels = xx[subs] - xx[subs1]
+    exps1 = np.exp(sigmap * del1)
+    sinhd1 = 0.5 * (exps1 - 1.0 / exps1)
+    exps = np.exp(sigmap * del2)
+    sinhd2 = 0.5 * (exps - 1.0 / exps)
+    exps = exps1 * exps
+    sinhs = 0.5 * (exps - 1.0 / exps)
+    return (yp[subs] * sinhd1 + yp[subs1] * sinhd2) / sinhs + (
+        (yy[subs] - yp[subs]) * del1 + (yy[subs1] - yp[subs1]) * del2
+    ) / dels
+
+
 def round_half_away(value: float) -> int:
     """Round a number as IDL ``ROUND``: halves away from zero.
 

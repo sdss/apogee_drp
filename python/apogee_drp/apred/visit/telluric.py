@@ -23,7 +23,7 @@ from typing import Any, Sequence
 import numpy as np
 from scipy.ndimage import median_filter
 from scipy.interpolate import CubicSpline
-from scipy.optimize import least_squares, minimize_scalar
+from scipy.optimize import least_squares
 
 from ...utils import idl
 from ...utils.bitmask import PixelBitMask
@@ -33,6 +33,8 @@ from ...datamodel.frame import Frame
 
 SPECIES = ("CH4", "CO2", "H2O")
 TELLURIC_BIT = int(PixelBitMask().getval("SIG_TELLURIC"))
+# IDL badmask(): the pixel-mask bits that mark a pixel as bad.
+BAD_BITS = int(PixelBitMask().badval())
 
 
 def _spatial_basis(x: Any, y: Any, npars: int) -> np.ndarray:
@@ -206,6 +208,156 @@ def _smooth(values: np.ndarray, width: int) -> np.ndarray:
     return median_filter(values, size=width, mode="nearest")
 
 
+def _check_telluric_correction(
+    spectrum: np.ndarray, model: np.ndarray
+) -> tuple[float, float]:
+    """IDL ``CHECK_TELLURIC_CORRECTION_FUNC`` for one species model.
+
+    The normalized spectrum is divided by 1 + s (model - 1) for 100
+    strengths s from 0.1 to 10; the standard deviation of the result is
+    interpolated by IDL's tension spline (:func:`~apogee_drp.utils.idl.spline`)
+    onto 1000 strengths and its minimum taken.
+
+    Parameters
+    ----------
+    spectrum, model : ndarray
+        Normalized spectrum and model transmission at the species' pixels.
+
+    Returns
+    -------
+    scale, std : float
+        Strength at the minimum and the minimum standard deviation.
+    """
+    scales = np.linspace(0.1, 10.0, 100)
+    transmission = 1 + scales[:, None] * (model[None, :] - 1)
+    corrected = spectrum[None, :] / np.maximum(transmission, 0.01)
+    std = np.std(corrected, axis=1, ddof=1)
+    fine = np.linspace(0.1, 10.0, 1000)
+    # IDL SPLINE (tension 1): it decides near-ties between models.
+    fine_std = idl.spline(scales, std, fine)
+    index = int(np.argmin(fine_std))
+    return float(fine[index]), float(fine_std[index])
+
+
+def select_telluric_models(
+    flux: Any,
+    models: Any,
+    *,
+    good: Any | None = None,
+    sky_lines: Any | None = None,
+    max_iterations: int = 12,
+    return_strengths: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray] | None:
+    """Choose the model (scale) of each species as IDL APTELLURIC's first pass.
+
+    IDL ``aptelluric`` fits every standard first with ``aptelluric_specfit``
+    option 2 (RMS minimization) over all models, and takes the median of
+    the chosen models.  Option 2:
+
+    1. Rough continuum: 100-pixel running median.  Usable pixels have
+       0.5 < flux / continuum < 1.5, no strong sky line and no bad mask.
+    2. The pixels of each species are where its first model is below 0.99,
+       grown by 5 pixels (IDL ``CONVOL``, so the 5 end pixels are dropped),
+       and usable.
+    3. Iterate (at most 12 times, until no strength grows by more than
+       0.1%): continuum = 200-pixel running median of flux / transmission
+       (at least 1); for each species and model, the strength minimizing
+       the scatter of the corrected spectrum over the species' pixels
+       (:func:`_check_telluric_correction`); keep the model with the
+       smallest scatter; rebuild the transmission from the chosen models.
+
+    Parameters
+    ----------
+    flux : array-like, shape (npix,)
+        Spectrum, chips a, b, c joined.
+    models : array-like, shape (npix, 3, nmodel)
+        Model transmissions of CH4, CO2, H2O.
+    good : array-like of bool, optional, keyword-only
+        Pixels free of bad-mask bits (IDL ``badmask()``, not every bit).
+        Default all finite pixels.
+    sky_lines : array-like, optional, keyword-only
+        Sky minus its 51-pixel running median.  Default zero.
+    max_iterations : int, optional, keyword-only
+        Default 12 (IDL stops after count > 10).
+    return_strengths : bool, optional, keyword-only
+        Also return the strengths of the chosen models (IDL's first-pass
+        ``Norm=`` values in the apCframe HISTORY).  Default False.
+
+    Returns
+    -------
+    best : ndarray of int, shape (3,), or None
+        Chosen model index per species; None if a species has fewer than
+        10 usable pixels (IDL "No good pixels for fitting").
+    strengths : ndarray, shape (3,)
+        Only with ``return_strengths``.
+    """
+    flux = np.asarray(flux, dtype=np.float64)
+    models = np.asarray(models, dtype=np.float64)
+    npix = flux.size
+    good = np.isfinite(flux) if good is None else np.asarray(good, bool)
+    sky_lines = (
+        np.zeros(npix) if sky_lines is None else np.asarray(sky_lines, float)
+    )
+    continuum1 = idl.medfilt1d(flux, 100, edge_copy=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        normalized1 = flux / continuum1
+    usable = (
+        good
+        & (normalized1 < 1.5)
+        & (normalized1 > 0.5)
+        & (sky_lines < 0.5 * continuum1)
+    )
+    kernel = np.ones(11)
+    pixels = []
+    for species in range(3):
+        lines = (models[:, species, 0] < 0.99).astype(float)
+        grown = np.convolve(lines, kernel, mode="same") > 0
+        grown[:5] = False
+        grown[-5:] = False
+        species_pixels = grown & usable
+        if species_pixels.sum() < 10:
+            return None
+        pixels.append(species_pixels)
+
+    transmission = np.prod(models[:, :, 0], axis=1)
+    best = np.zeros(3, dtype=int)
+    last = np.ones(3)
+    for count in range(max_iterations):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            continuum = np.maximum(
+                idl.medfilt1d(flux / transmission, 200, edge_copy=1), 1.0
+            )
+        normalized = flux / continuum
+        strengths = np.zeros(3)
+        for species in range(3):
+            fits = [
+                _check_telluric_correction(
+                    normalized[pixels[species]],
+                    models[pixels[species], species, index],
+                )
+                for index in range(models.shape[2])
+            ]
+            best[species] = int(np.argmin([fit[1] for fit in fits]))
+            strengths[species] = fits[best[species]][0]
+        transmission = telluric_transmission(
+            np.stack(
+                [models[:, species, best[species]] for species in range(3)],
+                axis=1,
+            ),
+            strengths,
+        )
+        if count > 0:
+            # IDL: max(100*(par-lastpar)/abs(par)) < 0.1 (signed, so only
+            # growing strengths keep it iterating).
+            change = np.max(np.append(100 * (strengths - last) / np.abs(strengths), 0.0))
+            if change < 0.1:
+                break
+        last = strengths
+    if return_strengths:
+        return best, strengths
+    return best
+
+
 def fit_telluric_star(
     flux: Any,
     error: Any,
@@ -221,8 +373,8 @@ def fit_telluric_star(
 
     Option 1 of IDL ``aptelluric_specfit``.  The star is assumed to have
     a smooth continuum.  If several models are given per species, the one
-    with the smallest robust residual against a rough continuum is chosen
-    for each species.  Then, iterating up to ``max_iterations`` times,
+    of each species is chosen as in IDL's first pass (option 2, see
+    :func:`select_telluric_models`).  Then, iterating up to ``max_iterations`` times,
     the continuum (running median of flux / transmission over
     ``continuum_width`` pixels) and the three strengths (least squares)
     are fit in turn.  Stars with fewer than 10 good pixels or S/N < 10
@@ -278,41 +430,32 @@ def fit_telluric_star(
             fiber, np.ones(3), snr, np.inf, 0, np.full(3, -1), blank, blank
         )
 
-    # Step 1: pick the best model of each species' grid against a rough
-    # continuum-normalized spectrum (minimum median |residual| over the
-    # absorbed pixels).
-    continuum0 = np.maximum(_smooth(flux, 101), 1.0)
-    normalized0 = flux / continuum0
-    best = np.zeros(3, dtype=int)
-    selected = np.empty((flux.size, 3))
-    for species in range(3):
-        scores = []
-        for model_index in range(models.shape[2]):
-            model = models[:, species, model_index]
-            pixels = good & (model < 0.99) & (normalized0 < 1.5)
-            if pixels.sum() < 10:
-                scores.append(np.inf)
-                continue
-            result = minimize_scalar(
-                lambda scale: np.nanmedian(
-                    np.abs(
-                        normalized0[pixels]
-                        / (1 + scale * (model[pixels] - 1))
-                        - 1
-                    )
-                ),
-                bounds=(0.0, 10.0),
-                method="bounded",
+    # Step 1: pick the model (scale) of each species' grid as IDL APTELLURIC
+    # does in its first pass (APTELLURIC_SPECFIT, specfitopt=2).
+    if models.shape[2] > 1:
+        selectable = np.isfinite(flux)
+        if mask is not None:
+            selectable &= (np.asarray(mask).astype(np.int64) & BAD_BITS) == 0
+        chosen = select_telluric_models(
+            flux, models, good=selectable, sky_lines=sky_lines
+        )
+        if chosen is None:
+            blank = np.ones_like(flux)
+            return TelluricStarFit(
+                fiber, np.ones(3), snr, np.inf, 0, np.full(3, -1), blank, blank
             )
-            scores.append(result.fun)
-        best[species] = int(np.argmin(scores))
-        selected[:, species] = models[:, species, best[species]]
+        best = chosen
+    else:
+        best = np.zeros(3, dtype=int)
+    selected = np.stack(
+        [models[:, species, best[species]] for species in range(3)], axis=1
+    )
 
     # Step 2: iterate a continuum (running median of flux/transmission) and a
     # least-squares fit of the three species scales, until the scales converge
     # to 0.1%.
     scales = np.ones(3)
-    continuum = continuum0
+    continuum = np.maximum(_smooth(flux, 101), 1.0)
     fit_pixels = good
     for _ in range(max_iterations):
         transmission = telluric_transmission(selected, scales)
@@ -975,8 +1118,9 @@ def telluric_correct_frame(
         raise ValueError("no good telluric spectrum fits")
     # Adopt the median best model of each species over the stars and refit
     # every star with only that model (IDL does the same second pass).
-    best_model = np.rint(
-        np.median(np.asarray([fit.best_model for fit in successful]), axis=0)
+    # IDL: nint(median(bestmod)) without /EVEN, i.e. the upper middle value.
+    best_model = np.asarray(
+        idl.median(np.asarray([fit.best_model for fit in successful]), axis=0)
     ).astype(int)
 
     if models.shape[-1] > 1:
