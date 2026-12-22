@@ -160,11 +160,16 @@ class TelluricFrameResult:
     spatial_fits: list[TelluricSpatialFit]
 
 
-def telluric_transmission(models: Any, scales: Any) -> np.ndarray:
-    """Telluric transmission for given species strengths (IDL ``fit_telluric``).
+def telluric_transmission(
+    models: Any, scales: Any, *, form: str = "linear"
+) -> np.ndarray:
+    """Telluric transmission for given species strengths.
 
-    T = prod_s (1 + scale_s * (model_s - 1)), so a strength of 1 gives the
-    model as is and 0 no absorption.
+    ``form="linear"`` (IDL ``fit_telluric``): T = prod_s (1 + scale_s *
+    (model_s - 1)).  ``form="power"``: T = prod_s model_s ** scale_s, i.e.
+    the strength scales the optical depth, so saturated lines keep their
+    shape.  Either way a strength of 1 gives the model as is and 0 no
+    absorption.
 
     Parameters
     ----------
@@ -172,6 +177,8 @@ def telluric_transmission(models: Any, scales: Any) -> np.ndarray:
         Transmission of CH4, CO2 and H2O (last axis).
     scales : array-like, shape (..., 3)
         Strengths, broadcast against ``models``.
+    form : {"linear", "power"}, optional, keyword-only
+        How a strength scales the model.  Default ``"linear"``.
 
     Returns
     -------
@@ -181,7 +188,7 @@ def telluric_transmission(models: Any, scales: Any) -> np.ndarray:
     Raises
     ------
     ValueError
-        If the last axis is not 3.
+        If the last axis is not 3, or ``form`` is unknown.
 
     Examples
     --------
@@ -189,13 +196,35 @@ def telluric_transmission(models: Any, scales: Any) -> np.ndarray:
     array([0.36])
     >>> telluric_transmission([[0.9, 0.8, 0.5]], [1.0, 1.0, 0.5])
     array([0.54])
+    >>> telluric_transmission([[0.9, 0.8, 0.25]], [1.0, 1.0, 0.5], form="power")
+    array([0.36])
     """
 
     models = np.asarray(models, dtype=np.float64)
     scales = np.asarray(scales, dtype=np.float64)
     if models.shape[-1] != 3 or scales.shape[-1] != 3:
         raise ValueError("models and scales must contain CH4, CO2, and H2O")
-    return np.prod(1.0 + scales * (models - 1.0), axis=-1)
+    if form == "linear":
+        return np.prod(1.0 + scales * (models - 1.0), axis=-1)
+    if form == "power":
+        return np.prod(np.clip(models, 1e-6, None) ** scales, axis=-1)
+    raise ValueError(f"unknown transmission form {form!r}")
+
+
+def _transmission_derivatives(
+    models: np.ndarray, scales: np.ndarray, form: str
+) -> np.ndarray:
+    """dT/dscale_s for each species, shape (npix, 3)."""
+    if form == "power":
+        transmission = telluric_transmission(models, scales, form="power")
+        return transmission[:, None] * np.log(np.clip(models, 1e-6, None))
+    derivatives = np.empty(models.shape)
+    for species in range(3):
+        others = [item for item in range(3) if item != species]
+        derivatives[:, species] = (models[:, species] - 1) * np.prod(
+            1 + scales[others] * (models[:, others] - 1), axis=1
+        )
+    return derivatives
 
 
 
@@ -368,6 +397,8 @@ def fit_telluric_star(
     fiber: int = -1,
     continuum_width: int = 201,
     max_iterations: int = 12,
+    form: str = "linear",
+    clip: float | None = None,
 ) -> TelluricStarFit:
     """Fit the strengths of CH4, CO2 and H2O to one hot standard star.
 
@@ -398,6 +429,14 @@ def fit_telluric_star(
         Continuum running-median width in pixels.  Default 201.
     max_iterations : int, optional, keyword-only
         Most fit iterations.  Default 12.
+    form : {"linear", "power"}, optional, keyword-only
+        Transmission form (:func:`telluric_transmission`).  Default
+        ``"linear"`` (IDL).
+    clip : float, optional, keyword-only
+        If given, pixels whose residual exceeds ``clip`` sigma are dropped
+        from the fit (and from ``rchisq``) in later iterations; unflagged
+        detector defects and cosmic rays otherwise dominate the
+        chi-square of faint standards.  Default None (IDL: no clipping).
 
     Returns
     -------
@@ -457,8 +496,9 @@ def fit_telluric_star(
     scales = np.ones(3)
     continuum = np.maximum(_smooth(flux, 101), 1.0)
     fit_pixels = good
+    outliers = np.zeros(flux.size, dtype=bool)
     for _ in range(max_iterations):
-        transmission = telluric_transmission(selected, scales)
+        transmission = telluric_transmission(selected, scales, form=form)
         continuum = np.maximum(_smooth(flux / transmission, continuum_width), 1.0)
         normalized = flux / continuum
         normalized_error = np.maximum(error / continuum, 0.02)
@@ -467,6 +507,7 @@ def fit_telluric_star(
             & (transmission < 0.99)
             & (normalized > 0)
             & (sky_lines < 0.5 * continuum)
+            & ~outliers
         )
         if candidate.sum() < 10:
             break
@@ -474,7 +515,7 @@ def fit_telluric_star(
         result = least_squares(
             lambda pars: (
                 normalized[fit_pixels]
-                - telluric_transmission(selected[fit_pixels], pars)
+                - telluric_transmission(selected[fit_pixels], pars, form=form)
             )
             / normalized_error[fit_pixels],
             scales,
@@ -482,10 +523,18 @@ def fit_telluric_star(
         )
         change = np.max(np.abs(result.x - scales) / np.maximum(result.x, 1e-8))
         scales = result.x
-        if change < 1e-3:
+        new_outliers = np.zeros_like(outliers)
+        if clip is not None:
+            model = telluric_transmission(selected, scales, form=form)
+            residual = (normalized - model) / normalized_error
+            new_outliers = fit_pixels & (np.abs(residual) > clip)
+            outliers |= new_outliers
+        if change < 1e-3 and not new_outliers.any():
             break
     # Reduced chi-square of the final fit over the fitted pixels.
-    transmission = telluric_transmission(selected, scales)
+    if clip is not None:
+        fit_pixels = fit_pixels & ~outliers
+    transmission = telluric_transmission(selected, scales, form=form)
     residual = (flux / continuum - transmission) / np.maximum(
         error / continuum, 0.02
     )
@@ -493,6 +542,119 @@ def fit_telluric_star(
     return TelluricStarFit(
         fiber, scales, snr, rchisq, 1, best, continuum, transmission
     )
+
+
+def choose_models_by_chi2(
+    stars: Sequence[tuple],
+    models: Any,
+    start: Any,
+    *,
+    form: str = "linear",
+    clip: float | None = None,
+    max_passes: int = 2,
+) -> tuple[np.ndarray, list[TelluricStarFit], dict]:
+    """Choose the frame's model of each species by the standards' chi-square.
+
+    Starting from ``start`` (e.g. the IDL-style first-pass choice), each
+    species in turn is tried with every model, the others held fixed; every
+    standard is refit (:func:`fit_telluric_star`) and the combination with
+    the lowest median per-star chi-square is kept.  This is repeated until
+    nothing changes (at most ``max_passes`` times).
+
+    Unlike the IDL first pass, which scores each species alone and by an
+    unweighted scatter, all three species are scored together, weighted by
+    the errors, on one pixel set per star: unmasked pixels with telluric
+    absorption (the ``start`` models below 0.99) away from strong sky
+    lines.  Residuals beyond 5 sigma are left out of the score.
+
+    Parameters
+    ----------
+    stars : sequence of tuple
+        ``(fiber, flux, error, mask, sky)`` per standard, chips joined.
+    models : array-like, shape (nfiber, npix, 3, nmodel)
+        Model grids at every fiber.
+    start : array-like of int, shape (3,)
+        Starting model of each species.
+    form, clip : optional, keyword-only
+        Passed to :func:`fit_telluric_star`.
+    max_passes : int, optional, keyword-only
+        Most passes over the three species.  Default 2.
+
+    Returns
+    -------
+    best : ndarray of int, shape (3,)
+        Chosen model of each species.
+    fits : list of TelluricStarFit
+        The standards' fits with the chosen models (order of ``stars``).
+    scores : dict
+        Median chi-square of every combination tried, keyed by tuple.
+    """
+
+    models = np.asarray(models)
+    nmodel = models.shape[-1]
+    start = np.asarray(start, dtype=int)
+    pixel_sets = []
+    for fiber, flux, error, mask, sky in stars:
+        flux = np.asarray(flux, dtype=np.float64)
+        reference = np.prod(
+            np.stack([models[fiber, :, s, start[s]] for s in range(3)], 1), 1
+        )
+        usable = np.isfinite(flux) & (flux > 0) & (reference < 0.99)
+        if mask is not None:
+            usable &= np.asarray(mask) == 0
+        if sky is not None:
+            sky = np.asarray(sky, dtype=np.float64)
+            usable &= sky - _smooth(sky, 51) < 0.5 * np.maximum(
+                _smooth(flux, 101), 1.0
+            )
+        pixel_sets.append(usable)
+    fits_by_combo: dict = {}
+    scores: dict = {}
+
+    def score(combo: tuple) -> float:
+        if combo in scores:
+            return scores[combo]
+        fits, values = [], []
+        for (fiber, flux, error, mask, sky), usable in zip(stars, pixel_sets):
+            chosen = np.stack([models[fiber, :, s, combo[s]] for s in range(3)], 1)
+            fit = fit_telluric_star(
+                flux, error, chosen, mask=mask, sky=sky, fiber=int(fiber),
+                form=form, clip=clip,
+            )
+            fits.append(fit)
+            if fit.status <= 0 or usable.sum() < 50:
+                continue
+            continuum = fit.continuum
+            sigma = np.maximum(
+                np.maximum(np.asarray(error, dtype=np.float64), 1.0) / continuum,
+                0.02,
+            )
+            residual = (np.asarray(flux) / continuum - fit.transmission) / sigma
+            residual = residual[usable]
+            residual = residual[np.abs(residual) < 5]
+            if residual.size:
+                values.append(np.mean(residual**2))
+        fits_by_combo[combo] = fits
+        scores[combo] = float(np.median(values)) if values else np.inf
+        return scores[combo]
+
+    best = [int(value) for value in start]
+    score(tuple(best))
+    for _ in range(max_passes):
+        changed = False
+        for species in range(3):
+            trial = []
+            for model in range(nmodel):
+                combo = list(best)
+                combo[species] = model
+                trial.append((score(tuple(combo)), model))
+            model = min(trial)[1]
+            if model != best[species]:
+                best[species] = model
+                changed = True
+        if not changed:
+            break
+    return np.asarray(best), fits_by_combo[tuple(best)], scores
 
 
 def fit_spatial_scales(
@@ -627,6 +789,8 @@ def apply_telluric_correction(
     zeta: float,
     eta: float,
     spatial_fits: Sequence[TelluricSpatialFit],
+    *,
+    form: str = "linear",
 ) -> TelluricCorrection:
     """Divide one fiber's spectrum by the telluric transmission at its position.
 
@@ -647,6 +811,9 @@ def apply_telluric_correction(
         Focal-plane position of the fiber.
     spatial_fits : sequence of TelluricSpatialFit
         From :func:`fit_spatial_scales`.
+    form : {"linear", "power"}, optional, keyword-only
+        Transmission form (:func:`telluric_transmission`).  Default
+        ``"linear"``.
 
     Returns
     -------
@@ -657,13 +824,8 @@ def apply_telluric_correction(
     error = np.asarray(error, dtype=np.float64)
     models = np.asarray(models, dtype=np.float64)
     scales, scale_error = evaluate_spatial_scales(zeta, eta, spatial_fits)
-    transmission = telluric_transmission(models, scales)
-    derivatives = np.empty((flux.size, 3))
-    for species in range(3):
-        others = [item for item in range(3) if item != species]
-        derivatives[:, species] = (models[:, species] - 1) * np.prod(
-            1 + scales[others] * (models[:, others] - 1), axis=1
-        )
+    transmission = telluric_transmission(models, scales, form=form)
+    derivatives = _transmission_derivatives(models, scales, form)
     transmission_error = np.sqrt(
         np.sum((derivatives * scale_error) ** 2, axis=1)
     )
@@ -977,6 +1139,9 @@ def telluric_correct_frame(
     single: bool = False,
     telescope: str = "apo25m",
     copy_frame: bool = True,
+    model_choice: str = "chi2",
+    form: str = "power",
+    clip: float | None = 5.0,
 ) -> TelluricFrameResult:
     """Correct an exposure for telluric absorption (IDL ``aptelluric.pro``).
 
@@ -984,9 +1149,11 @@ def telluric_correct_frame(
        there are fewer than 2 (1 for ``single``): with ``force`` and no
        hot standards at all, return the frame uncorrected (transmission
        1); otherwise raise.
-    2. Fit each standard (:func:`fit_telluric_star`), take the median
-       best model of each species, and refit every standard with those
-       models.
+    2. Fit each standard (:func:`fit_telluric_star`) and take the median
+       of the per-star model choices (IDL's first pass).  With
+       ``model_choice="chi2"`` refine that choice by the standards' joint
+       chi-square (:func:`choose_models_by_chi2`); with ``"idl"`` keep it.
+       Every standard is then fit with the chosen models.
     3. Drop poor fits (failed, S/N <= 20, large chi-square or outlying
        strengths; relaxed if fewer than 4 remain).  At least 4 good
        standards are needed (1 for ``single``).
@@ -1021,6 +1188,16 @@ def telluric_correct_frame(
         ``"apo25m"``.
     copy_frame : bool, optional, keyword-only
         Work on a copy.  Default True.
+    model_choice : {"chi2", "idl"}, optional, keyword-only
+        How the frame's model of each species is chosen.  Default
+        ``"chi2"``.
+    form : {"power", "linear"}, optional, keyword-only
+        Transmission form (:func:`telluric_transmission`).  Default
+        ``"power"``.
+    clip : float or None, optional, keyword-only
+        Outlier clipping of the star fits (:func:`fit_telluric_star`).
+        Default 5.0.  ``model_choice="idl", form="linear", clip=None``
+        reproduces IDL ``aptelluric``.
 
     Returns
     -------
@@ -1111,6 +1288,8 @@ def telluric_correct_frame(
                 mask=combined_mask,
                 sky=combined_sky,
                 fiber=int(detector),
+                form=form,
+                clip=clip,
             )
         )
     successful = [fit for fit in star_fits if fit.status > 0]
@@ -1123,7 +1302,26 @@ def telluric_correct_frame(
         idl.median(np.asarray([fit.best_model for fit in successful]), axis=0)
     ).astype(int)
 
-    if models.shape[-1] > 1:
+    if model_choice not in ("chi2", "idl"):
+        raise ValueError(f"unknown model_choice {model_choice!r}")
+    if models.shape[-1] > 1 and model_choice == "chi2":
+        stars = []
+        for detector in detector_rows:
+            stars.append(
+                (
+                    int(detector),
+                    *[
+                        np.concatenate(
+                            [np.asarray(getattr(chip, name))[detector] for chip in chips]
+                        )
+                        for name in ("flux", "err", "mask", "sky")
+                    ],
+                )
+            )
+        best_model, star_fits, _ = choose_models_by_chi2(
+            stars, models, best_model, form=form, clip=clip
+        )
+    elif models.shape[-1] > 1:
         fixed = np.stack(
             [models[:, :, species, best_model[species]] for species in range(3)],
             axis=2,
@@ -1150,6 +1348,8 @@ def telluric_correct_frame(
                     mask=combined_mask,
                     sky=combined_sky,
                     fiber=int(detector),
+                    form=form,
+                    clip=clip,
                 )
             )
         star_fits = refitted
@@ -1257,6 +1457,7 @@ def telluric_correct_frame(
             float(zeta_all[plug_row]),
             float(eta_all[plug_row]),
             spatial_fits,
+            form=form,
         )
         tellstar["scale"][detector] = corrected.scale
         tellstar["zeta"][detector] = zeta_all[plug_row]
