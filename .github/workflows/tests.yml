@@ -72,7 +72,7 @@ jobs:
           # fail to import under numpy 1.19, which took apred/rv.py and its
           # tests down with it. Rebuild esutil against the installed numpy.
           if [ "${{ matrix.stack }}" = production ]; then
-            python -m pip install --force-reinstall --no-deps --no-binary esutil \
+            python -m pip install --force-reinstall --no-deps --no-cache-dir --no-binary esutil \
               --no-build-isolation esutil
           fi
           python -m pip list

@@ -12,8 +12,15 @@ more information.
 
 import numpy as np
 
+import collections
+import collections.abc
+
 # thecannon 1.0.0 (imported by doppler, and so by apred/rv.py) does
-# "from numpy import RankWarning", which numpy 2 removed. Restore the alias so
-# the rv tests can be collected on the "latest" stack. Utah runs numpy 1.19.
+# "from numpy import RankWarning" (removed in numpy 2) and
+# "from collections import Iterable" (removed in Python 3.10). Restore the
+# aliases so the rv tests can be collected on the "latest" stack. Utah runs
+# Python 3.8 and numpy 1.19, where both exist.
 if not hasattr(np, "RankWarning"):
     np.RankWarning = np.exceptions.RankWarning
+if not hasattr(collections, "Iterable"):
+    collections.Iterable = collections.abc.Iterable
