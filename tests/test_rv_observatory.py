@@ -4,7 +4,7 @@ import types
 
 import pytest
 
-rv = pytest.importorskip("apogee_drp.apred.rv")
+from apogee_drp.apred import rv
 
 
 @pytest.mark.parametrize("telescope,site", [("lco25m", "lco"), (" lco25m ", "lco"),

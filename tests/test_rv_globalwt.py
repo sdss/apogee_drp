@@ -1,9 +1,8 @@
 """visitcomb's "global" weighting (apStar row 1) must re-inflate the errors of
 every SIG_SKYLINE (visit, pixel) by x10 after the 100-pixel median filter."""
 import numpy as np
-import pytest
 
-rv = pytest.importorskip("apogee_drp.apred.rv")
+from apogee_drp.apred import rv
 
 SKY = 2**13  # any bit value; global_weight_err takes it as an argument
 OTHER = 2**0

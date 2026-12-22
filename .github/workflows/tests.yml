@@ -53,7 +53,7 @@ jobs:
           # One resolve, so the other packages cannot upgrade the pinned ones
           # (a separate install moved numpy past 1.19 and broke astropy 5.0).
           python -m pip install ${{ matrix.pins }} \
-            esutil astroplan psycopg2-binary luigi dill emcee corner sdss-access sdssdb
+            esutil astroplan psycopg2-binary luigi dill emcee corner sdss-access sdssdb barycorrpy
           # SDSS packages at the versions Utah loads. Their setup.py files do
           # not all build (holtztools 1.0.1), so put their python/ folders on
           # PYTHONPATH as the Utah modules do.
@@ -68,6 +68,13 @@ jobs:
           # Scratch directory for decompressed raw frames (APOGEE_LOCALDIR at Utah)
           mkdir -p "$RUNNER_TEMP/localdir"
           echo "APOGEE_LOCALDIR=$RUNNER_TEMP/localdir" >> "$GITHUB_ENV"
+          # The esutil wheels are built against numpy >= 1.23 (C API 0x10) and
+          # fail to import under numpy 1.19, which took apred/rv.py and its
+          # tests down with it. Rebuild esutil against the installed numpy.
+          if [ "${{ matrix.stack }}" = production ]; then
+            python -m pip install --force-reinstall --no-deps --no-cache-dir --no-binary esutil \
+              --no-build-isolation esutil
+          fi
           python -m pip list
 
       - name: Run unit tests

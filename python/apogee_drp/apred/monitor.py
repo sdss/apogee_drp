@@ -13,7 +13,7 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 from numpy.lib.recfunctions import append_fields, merge_arrays
 from astroplan import moon_illumination
-from astropy.coordinates import SkyCoord, get_moon
+from astropy.coordinates import SkyCoord
 from astropy import units as astropyUnits
 from scipy.signal import medfilt2d as ScipyMedfilt2D
 from apogee_drp.utils import plan,apload,yanny,plugmap,platedata,bitmask

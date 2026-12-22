@@ -15,7 +15,7 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 from numpy.lib.recfunctions import append_fields, merge_arrays
 from astroplan import moon_illumination
-from astropy.coordinates import SkyCoord, get_moon
+from astropy.coordinates import SkyCoord, get_body
 from astropy import units as astropyUnits
 from apogee_drp.utils import plan,apload,yanny,plugmap,platedata,bitmask,peakfit,colorteff,info
 from apogee_drp.apred import wave,monitor
@@ -681,7 +681,7 @@ def makePlateSum(load=None, telescope=None, ims=None, imsReduced=None, plate=Non
         # Get moon distance and phase.
         dateobs = dhdr['DATE-OBS']
         tt = Time(dateobs, format='fits')
-        moonpos = get_moon(tt)
+        moonpos = get_body("moon", tt)  # get_moon was removed in astropy 7
         moonra = moonpos.ra.deg
         moondec = moonpos.dec.deg
         try:
