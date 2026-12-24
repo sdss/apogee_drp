@@ -19,12 +19,48 @@ from scipy.optimize import least_squares, minimize_scalar
 from scipy.special import ndtr, eval_hermitenorm
 from astropy.io import fits
 
+from .lsf_parameters import GAUSSIAN_WING, check_wing_type, wing_cdf_pdf
+
 LOGW0 = 4.179
 DLOGW = 6e-6
 BAD_BITS = sum(1 << i for i in [0, 1, 2, 3, 4, 5, 6, 7, 14, 15])
 
+# Gaussian-fit centring ("option A"). The Hermite terms here multiply
+# He_m(u) / sqrt(m!), so the condition h1 - 1.5 h3 + 3.75 h5 = 0 for unit-
+# normalised He_m reads h1 = CENTRE_H3 * h3 + CENTRE_H5 * h5. To first order it
+# makes the centre of a Gaussian fitted to the core zero, which matches the
+# Gaussian line centres that define the wavelength scale.
+CENTRE_H3 = 1.5 / math.sqrt(6.0)
+CENTRE_H5 = -3.75 / math.sqrt(120.0)
+CENTRE_H7 = 13.125 / math.sqrt(5040.0)
+# Coefficient of each odd Hermite term in the centring H1, by order.
+CENTRE = {3: CENTRE_H3, 5: CENTRE_H5, 7: CENTRE_H7}
 
-def edge_profile(lo, hi, center, fields, horder, derivatives=False):
+
+def centre_terms(horder):
+    """(order, coefficient) pairs of the odd terms H3..Horder in the centring H1."""
+    if horder < 3 or horder > 8:
+        raise ValueError("Gaussian centring supports Hermite orders 3 to 8")
+    return [(m, CENTRE[m]) for m in (3, 5, 7) if m <= horder]
+
+
+def check_fixed_wing(fixed_wing):
+    """A validated (3, 2) array of per-chip (wing fraction, wing sigma)."""
+    w = np.array(fixed_wing, float)
+    if w.shape != (3, 2) or not np.isfinite(w).all():
+        raise ValueError("fixed_wing must be three finite (fraction, sigma) pairs")
+    if np.any(w[:, 0] < 0) or np.any(w[:, 0] >= 1) or np.any(w[:, 1] <= 0):
+        raise ValueError("fixed_wing needs 0 <= fraction < 1 and sigma > 0")
+    return w
+
+
+def centred_h1(fields, horder):
+    """H1 of a Gaussian-centred profile, from its fields (sigma, H3..)."""
+    return sum(c * fields[m - 2] for m, c in centre_terms(horder))
+
+
+def edge_profile(lo, hi, center, fields, horder, derivatives=False, centred=False,
+                 wing_type=GAUSSIAN_WING):
     """Bin probabilities and analytic derivatives in the supplied coordinates.
 
     Bin edges, centers and widths must share units. The native-pixel fitter
@@ -33,8 +69,14 @@ def edge_profile(lo, hi, center, fields, horder, derivatives=False):
 
     H1 and H2 are fixed to zero: independent line centers define the centroid,
     and sigma defines the core width. Remaining fields are sigma, H3..Horder,
-    wing area and wing sigma. No extra integration or profile normalization is
+    wing area and wing sigma. With centred, H1 is not zero but follows from H3
+    and H5 (:func:`centred_h1`), so the core's Gaussian-fit centre is zero;
+    derivatives are then with respect to the same free fields. No extra integration or profile normalization is
     applied after integration over the actual native pixel edges.
+
+    wing_type selects the wing profile of the packed format: 1 Gaussian
+    (wing width = sigma) or 2 Lorentzian (wing width = half width at half
+    maximum), whose 1/x^2 tail is the measured grating-scatter wing.
     """
 
     def basis(width, order):
@@ -66,7 +108,14 @@ def edge_profile(lo, hi, center, fields, horder, derivatives=False):
 
     sigma, fraction, wing_sigma = fields[0], fields[-2], fields[-1]
     b, dw, dc = basis(sigma, horder)
-    w, ww, wc = basis(wing_sigma, 0)
+    wl = (lo - center[:, None]) / wing_sigma[:, None]
+    wr = (hi - center[:, None]) / wing_sigma[:, None]
+    cl, pl_w = wing_cdf_pdf(wl, wing_type)
+    cr, pr_w = wing_cdf_pdf(wr, wing_type)
+    w = (cr - cl)[..., None]
+    if derivatives:
+        ww = ((wl * pl_w - wr * pr_w) / wing_sigma[:, None])[..., None]
+        wc = ((pl_w - pr_w) / wing_sigma[:, None])[..., None]
     core = b[..., 0].copy()
     if derivatives:
         corew = dw[..., 0].copy()
@@ -76,11 +125,20 @@ def edge_profile(lo, hi, center, fields, horder, derivatives=False):
         if derivatives:
             corew += fields[1 + j, :, None] * dw[..., m]
             corec += fields[1 + j, :, None] * dc[..., m]
+    if centred:
+        h1 = centred_h1(fields, horder)[:, None]
+        core += h1 * b[..., 1]
+        if derivatives:
+            corew += h1 * dw[..., 1]
+            corec += h1 * dc[..., 1]
     value = (1 - fraction[:, None]) * core + fraction[:, None] * w[..., 0]
     if not derivatives:
         return value
     local = [(1 - fraction[:, None]) * corew]
     local += [(1 - fraction[:, None]) * b[..., m] for m in range(3, horder + 1)]
+    if centred:
+        for m, c in centre_terms(horder):
+            local[m - 2] = local[m - 2] + (1 - fraction[:, None]) * c * b[..., 1]
     local += [w[..., 0] - core, fraction[:, None] * ww[..., 0]]
     return (
         value,
@@ -477,6 +535,8 @@ class NativePolynomialLSF:
             np.array([q0]),
             self.fields(np.array([q0])),
             self.horder,
+            centred=getattr(self, "centred", False),
+            wing_type=getattr(self, "wing_type", GAUSSIAN_WING),
         )[0]
         response = np.sum(weights * value[inverse.reshape(index.shape)], axis=1)
         return response / response.sum()
@@ -489,13 +549,15 @@ class NativePolynomialLSF:
         fields = self.fields(center)
         first = center - lines.separation / 2
         second = center + lines.separation / 2
+        centred = getattr(self, "centred", False)
+        wt = getattr(self, "wing_type", GAUSSIAN_WING)
         if not derivatives:
             return 0.5 * (
-                edge_profile(lines.lo, lines.hi, first, fields, self.horder)
-                + edge_profile(lines.lo, lines.hi, second, fields, self.horder)
+                edge_profile(lines.lo, lines.hi, first, fields, self.horder, centred=centred, wing_type=wt)
+                + edge_profile(lines.lo, lines.hi, second, fields, self.horder, centred=centred, wing_type=wt)
             )
-        a, da, ca = edge_profile(lines.lo, lines.hi, first, fields, self.horder, True)
-        b, db, cb = edge_profile(lines.lo, lines.hi, second, fields, self.horder, True)
+        a, da, ca = edge_profile(lines.lo, lines.hi, first, fields, self.horder, True, centred, wt)
+        b, db, cb = edge_profile(lines.lo, lines.hi, second, fields, self.horder, True, centred, wt)
         value = (a + b) / 2
         local = (da + db) / 2
         field_derivative = (
@@ -564,6 +626,9 @@ def fit_native_polynomial(
     extra_bounds=None,
     extra_prior=None,
     check_points=None,
+    fixed_wing=None,
+    centred=False,
+    wing_type=GAUSSIAN_WING,
 ):
     """Fit measured line bins with one shared polynomial LSF and free centers.
 
@@ -580,6 +645,13 @@ def fit_native_polynomial(
     check_points optionally replaces the grid on which the soft physical-field
     constraints are applied (default: 160 points from the first to the last
     line); pass the grid a later field check uses, so both agree.
+    fixed_wing, shape (3, 2), holds the wing at a constant (fraction, sigma in
+    native pixels) on each chip instead of fitting it; it needs a native-pixel
+    model (:class:`~apogee_drp.utils.pixel_lsf.NativePixelLSF`). Only sigma and
+    H3..Horder are then free. centred imposes Gaussian-fit centring through H1
+    (:func:`centred_h1`). wing_type is the wing profile: 1 Gaussian (default)
+    or 2 Lorentzian (width = half width at half maximum; the wing may then be
+    narrower than the core, and is normally held fixed with fixed_wing).
     Its reported linearized error marginalizes over the fitted nuisance values
     within the adopted model; intrinsic-profile/systematic errors are excluded.
 
@@ -618,7 +690,20 @@ def fit_native_polynomial(
     coefs[-1, 0] = 4.0
     factory = NativePolynomialLSF if model_factory is None else model_factory
     model = factory(coefs, origin, scale, horder, {})
-    ncoefs = coefs.size
+    model.wing_type = check_wing_type(wing_type)
+    free = np.ones(coefs.shape, bool)
+    if fixed_wing is not None:
+        if not hasattr(model, "chip_offsets"):
+            raise ValueError("A fixed wing needs a native-pixel model")
+        coefs[-2:] = 0.0
+        free[-2:] = False
+        model.fixed_wing = check_fixed_wing(fixed_wing)
+    if centred:
+        centred_h1(np.zeros((fields, 1)), horder)  # checks horder
+    model.centred = bool(centred)
+    full = coefs.copy()
+    freeflat = free.ravel()
+    ncoefs = int(free.sum())
     extra_initial = np.asarray([] if extra_initial is None else extra_initial, float)
     nextra = len(extra_initial)
     if nextra and extra_bounds is None:
@@ -646,13 +731,19 @@ def fit_native_polynomial(
     vcheck = cheb.chebvander((qcheck - origin) / scale, degree)
     cache = {}
 
+    def expand(parameters):
+        """Full coefficient array from the free parameters."""
+        c = full.copy()
+        c[free] = parameters[:ncoefs]
+        return c
+
     def evaluate(parameters):
         """Residuals and Jacobian for one parameter vector (cached), including
         the soft constraints that keep the width physical.
         """
         if "x" in cache and np.array_equal(cache["x"], parameters):
             return cache["r"], cache["j"]
-        model.coefficients = parameters[:ncoefs].reshape(coefs.shape)
+        model.coefficients = expand(parameters)
         if nextra:
             model.extra = parameters[ncoefs:nshared]
         shift = parameters[nshared:]
@@ -662,6 +753,12 @@ def fit_native_polynomial(
         )
         active = constraint < 0
         active[3] = constraint[3] > 0
+        if fixed_wing is not None:
+            # Only the core width is fitted; the wing may be narrower than it.
+            active[1:] = False
+        elif model.wing_type != GAUSSIAN_WING:
+            # A Lorentzian's half width may be narrower than the core sigma.
+            active[1] = False
         penalty = np.where(active, constraint, 0.0) * 300
         pj = np.zeros((4, len(qcheck), fields, degree + 1))
         pj[0, :, 0] = vcheck
@@ -678,7 +775,8 @@ def fit_native_polynomial(
             derivative = np.concatenate([shared, center[..., None]], axis=-1)
             residual, derivative, linear = project_lines(profile, data, derivative)
             jac = np.zeros((data.flux.shape[0], data.flux.shape[1], nshared + nline))
-            jac[:, :, :nshared] = derivative[:, :, :nshared]
+            jac[:, :, :ncoefs] = derivative[:, :, : coefs.size][:, :, freeflat]
+            jac[:, :, ncoefs:nshared] = derivative[:, :, coefs.size : coefs.size + nextra]
             for i in range(nline):
                 jac[i, :, nshared + i] = derivative[i, :, -1]
             jac = jac.reshape(-1, nshared + nline)
@@ -688,7 +786,10 @@ def fit_native_polynomial(
             [
                 jac,
                 np.column_stack(
-                    [pj.reshape(-1, ncoefs), np.zeros((penalty.size, nextra + nline))]
+                    [
+                        pj.reshape(-1, coefs.size)[:, freeflat],
+                        np.zeros((penalty.size, nextra + nline)),
+                    ]
                 ),
             ]
         )
@@ -707,14 +808,15 @@ def fit_native_polynomial(
     low[-1], high[-1] = -10, 10
     low[-1, 0], high[-1, 0] = 0.5, 15.0
     low[-2], high[-2] = -0.4, 0.4
-    initial = np.r_[coefs.ravel(), extra_initial, np.zeros(nline)]
+    low, high = low[free], high[free]
+    initial = np.r_[coefs[free], extra_initial, np.zeros(nline)]
     result = least_squares(
         lambda x: evaluate(x)[0],
         initial,
         jac=lambda x: evaluate(x)[1],
         bounds=(
-            np.r_[low.ravel(), extra_bounds[0] if nextra else [], np.full(nline, -0.8)],
-            np.r_[high.ravel(), extra_bounds[1] if nextra else [], np.full(nline, 0.8)],
+            np.r_[low, extra_bounds[0] if nextra else [], np.full(nline, -0.8)],
+            np.r_[high, extra_bounds[1] if nextra else [], np.full(nline, 0.8)],
         ),
         x_scale="jac",
         max_nfev=max_nfev,
@@ -724,7 +826,7 @@ def fit_native_polynomial(
     )
     if not result.success:
         raise RuntimeError(result.message)
-    model.coefficients = result.x[:ncoefs].reshape(coefs.shape)
+    model.coefficients = expand(result.x)
     if nextra:
         model.extra = result.x[ncoefs:nshared]
     model.diagnostics = dict(
@@ -735,8 +837,14 @@ def fit_native_polynomial(
         horder=horder,
         fiber=lines.provenance.get("fiber"),
         message=result.message,
-        condition="centers free; H1=H2=0",
+        condition="centers free; "
+        + ("H1 Gaussian-centred, H2=0" if centred else "H1=H2=0")
+        + ("; wing fixed per chip" if fixed_wing is not None else "")
+        + ("; Lorentzian wing" if model.wing_type != GAUSSIAN_WING else ""),
+        wing_type=int(model.wing_type),
     )
+    if fixed_wing is not None:
+        model.diagnostics["fixed_wing"] = np.asarray(model.fixed_wing).tolist()
     if hasattr(data, "source"):
         model.diagnostics["training_centers"] = [
             dict(

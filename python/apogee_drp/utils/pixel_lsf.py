@@ -17,6 +17,7 @@ from scipy.optimize import brentq
 from astropy.io import fits
 
 from .calibration_lsf import (
+    centre_terms,
     NativePolynomialLSF,
     LineWindows,
     LOGW0,
@@ -24,7 +25,7 @@ from .calibration_lsf import (
     edge_profile,
     fit_native_polynomial,
 )
-from .lsf_parameters import pack_parameters
+from .lsf_parameters import pack_parameters, GAUSSIAN_WING, check_wing_type
 from .apstar_lsf import evaluate_apogee_gh
 
 
@@ -44,10 +45,43 @@ class NativePixelLSF(NativePolynomialLSF):
         They affect polynomial variation only, not the local profile offset.
     npix : int
         Number of pixels in the native calibration detector arrays.
+    centred : bool
+        If true, H1 is not zero but set from H3 and H5 so that the core's
+        Gaussian-fit centre is zero (see
+        :func:`~apogee_drp.utils.calibration_lsf.centred_h1`).
+    fixed_wing : ndarray, shape (3, 2), or None
+        Per-chip constant (wing fraction, wing width in native pixels). When
+        given, it replaces the wing rows of the coefficients, which are zero.
+    wing_type : int
+        Wing profile (packed ``Wproftype``): 1 Gaussian (width = sigma) or 2
+        Lorentzian (width = half width at half maximum).
     """
 
     chip_offsets: np.ndarray = field(default_factory=lambda: np.zeros(3))
     npix: int = 2048
+    centred: bool = False
+    fixed_wing: object = None
+    wing_type: int = GAUSSIAN_WING
+
+    def chip_of(self, x):
+        """Chip index (0-2) of common coordinates X: the chip whose pixel
+        range is nearest.
+        """
+        x = np.asarray(x, float)
+        offsets = np.asarray(self.chip_offsets, float)
+        middle = offsets + (self.npix - 1) / 2
+        return np.argmin(np.abs(x[..., None] - middle), axis=-1)
+
+    def fields(self, centers):
+        """LSF fields at the given line centres, with the fixed wing if any."""
+        values = super().fields(centers)
+        if self.fixed_wing is not None:
+            w = np.asarray(self.fixed_wing, float)
+            chip = self.chip_of(centers)
+            values = np.array(values, float, copy=True)
+            values[-2] = w[chip, 0]
+            values[-1] = w[chip, 1]
+        return values
 
     def parameters(self, chip, pixel_scale=1.0, binsize=1.0):
         """Export exact standard APOGEE GH coefficients for a detector chip.
@@ -69,6 +103,14 @@ class NativePixelLSF(NativePolynomialLSF):
         gh[0] = power[0]
         for m in range(3, self.horder + 1):
             gh[m] = power[m - 2]
+        if self.centred:
+            gh[1] = sum(c * power[m - 2] for m, c in centre_terms(self.horder))
+        wings = power[-2:]
+        if self.fixed_wing is not None:
+            w = np.asarray(self.fixed_wing, float)[int(chip)]
+            wings = np.zeros((2, 1))
+            wings[0, 0] = w[0]
+            wings[1, 0] = w[1] * pixel_scale
         order = lambda rows: np.array(
             [np.flatnonzero(r)[-1] if np.any(r) else 0 for r in rows]
         )
@@ -79,10 +121,10 @@ class NativePixelLSF(NativePolynomialLSF):
                 Horder=self.horder,
                 Porder=order(gh),
                 GHcoefs=gh,
-                Wproftype=1,
+                Wproftype=check_wing_type(self.wing_type),
                 nWpar=2,
-                WPorder=order(power[-2:]),
-                Wcoefs=power[-2:],
+                WPorder=order(wings),
+                Wcoefs=wings,
             )
         )
 
@@ -107,11 +149,15 @@ class NativePixelLSF(NativePolynomialLSF):
             fields = self.fields(center)
             if not derivatives:
                 pieces.append(
-                    edge_profile(lines.lo, lines.hi, center, fields, self.horder)
+                    edge_profile(
+                        lines.lo, lines.hi, center, fields, self.horder,
+                        centred=self.centred, wing_type=self.wing_type,
+                    )
                 )
                 continue
             value, local, center_derivative = edge_profile(
-                lines.lo, lines.hi, center, fields, self.horder, True
+                lines.lo, lines.hi, center, fields, self.horder, True, self.centred,
+                self.wing_type,
             )
             derivative = (
                 cheb.chebval(
@@ -166,6 +212,10 @@ class NativePixelLSF(NativePolynomialLSF):
                 chip_offsets=self.chip_offsets,
                 npix=self.npix,
                 diagnostics=np.array(json.dumps(self.diagnostics)),
+                centred=bool(self.centred),
+                fixed_wing=np.zeros((0, 2)) if self.fixed_wing is None
+                else np.asarray(self.fixed_wing, float),
+                wing_type=int(self.wing_type),
             )
 
     @classmethod
@@ -185,6 +235,12 @@ class NativePixelLSF(NativePolynomialLSF):
                 json.loads(str(data["diagnostics"])),
                 data["chip_offsets"].copy(),
                 int(data["npix"]),
+                bool(data["centred"]) if "centred" in data else False,
+                data["fixed_wing"].copy()
+                if "fixed_wing" in data and data["fixed_wing"].size
+                else None,
+                check_wing_type(int(data["wing_type"])) if "wing_type" in data
+                else GAUSSIAN_WING,
             )
 
 
@@ -294,7 +350,8 @@ def pixel_line_windows(lines, files, fiber, chip_offsets=None):
 
 
 def fit_native_pixel(
-    lines, files, fiber, degree=3, horder=5, chip_offsets=None, max_nfev=160
+    lines, files, fiber, degree=3, horder=5, chip_offsets=None, max_nfev=160,
+    fixed_wing=None, centred=False, wing_type=GAUSSIAN_WING,
 ):
     """Fit the LSF of one fiber in pixel coordinates on all three chips at once.
 
@@ -318,6 +375,12 @@ def fit_native_pixel(
         Chip offsets; default from the wavelength solutions.
     max_nfev : int, optional
         Most function evaluations.  Default 160.
+    fixed_wing : array, shape (3, 2), optional
+        Per-chip constant (wing fraction, wing sigma); only the core is fitted.
+    centred : bool, optional
+        Gaussian-fit centring through H1.  Default False.
+    wing_type : int, optional
+        Wing profile: 1 Gaussian (default) or 2 Lorentzian.
 
     Returns
     -------
@@ -333,7 +396,8 @@ def fit_native_pixel(
     pixel, offsets, npix = pixel_line_windows(lines, files, fiber, chip_offsets)
     factory = lambda *args: NativePixelLSF(*args, chip_offsets=offsets, npix=npix)
     model = fit_native_polynomial(
-        pixel, degree=degree, horder=horder, max_nfev=max_nfev, model_factory=factory
+        pixel, degree=degree, horder=horder, max_nfev=max_nfev, model_factory=factory,
+        fixed_wing=fixed_wing, centred=centred, wing_type=wing_type,
     )
     model.diagnostics.update(
         coordinate="native_pixel", chip_offsets=offsets.tolist(), npix=npix

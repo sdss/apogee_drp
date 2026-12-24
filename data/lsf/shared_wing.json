@@ -1,0 +1,89 @@
+{
+ "description": "Fixed per-chip LSF wing (fraction, sigma in native pixels) for chips a, b, c, by LSF era (reference apLSF frame). Measured on stacked sky-fiber airglow with the clean line list (data/skylines/airglow_lsf_clean.txt): grid of shared wings, core free per fiber and 512-column bin, 2026-12-22. Stacked profiles show no flux beyond +-6 px on clean lines, so the wing only shapes the near core. APO: since 2026-12-23 a Lorentzian (wing_type 2) wing measured on arc lines, which show the 1/x^2 grating-scatter wing to >=40 px (airglow lines are too faint for it). LCO: still the Gaussian airglow wing (no arc measurement yet).",
+ "apo": {
+  "53780015": {
+   "mjd": [
+    60916,
+    99999
+   ],
+   "wing": [
+    [
+     0.115,
+     1.75
+    ],
+    [
+     0.12,
+     1.4
+    ],
+    [
+     0.15,
+     1.05
+    ]
+   ],
+   "nights": [
+    60967,
+    61009,
+    61051,
+    61093,
+    61136,
+    61177,
+    61219,
+    61270,
+    61304,
+    61347,
+    61387
+   ],
+   "gaussian_wing_previous": [
+    [
+     0.2,
+     1.8
+    ],
+    [
+     0.0,
+     2.0
+    ],
+    [
+     0.2,
+     1.5
+    ]
+   ],
+   "wing_type": 2,
+   "wing_source": "Lorentzian (fraction, HWHM px) from per-line fits of an H4 Gauss-Hermite core + Lorentzian wing to ~1100-1460 bright isolated ThArNe arc lines per chip (48 frames, 12 nights 60967-61387), 2026-12-23. f*gamma (far wing) = 0.20/0.17/0.15 px; gamma 16-84%: a 1.4-2.0, b 1.1-1.8, c 0.8-1.3."
+  }
+ },
+ "lco": {
+  "49060033": {
+   "mjd": [
+    59800,
+    99999
+   ],
+   "wing": [
+    [
+     0.1,
+     1.8
+    ],
+    [
+     0.2,
+     1.5
+    ],
+    [
+     0.2,
+     1.5
+    ]
+   ],
+   "nights": [
+    59950,
+    60091,
+    60231,
+    60371,
+    60510,
+    60650,
+    60790,
+    60930,
+    61070,
+    61210,
+    61350
+   ]
+  }
+ }
+}

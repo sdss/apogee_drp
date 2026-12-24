@@ -19,8 +19,10 @@ from scipy.special import ndtr
 from astropy.io import fits
 from astropy.table import Table
 from .calibration_lsf import (
+    centre_terms,
     LineWindows,
     BAD_BITS,
+    centred_h1,
     edge_profile,
     fit_native_polynomial,
     evaluate_held_out,
@@ -28,6 +30,16 @@ from .calibration_lsf import (
     load_calibration_windows,
 )
 from .pixel_lsf import NativePixelLSF, pixel_line_windows
+from .lsf_parameters import GAUSSIAN_WING, check_wing_type, wing_cdf_pdf
+
+
+def _same_shape_options(model, reference):
+    """Give model the centring, fixed wing and wing type of reference; return model."""
+    model.centred = bool(getattr(reference, "centred", False))
+    model.wing_type = check_wing_type(getattr(reference, "wing_type", GAUSSIAN_WING))
+    w = getattr(reference, "fixed_wing", None)
+    model.fixed_wing = None if w is None else np.array(w, float)
+    return model
 
 
 class FPIDataUnavailable(ValueError):
@@ -53,7 +65,8 @@ def _voigt_asymptotic_coefficients(n):
 
 
 def broadened_profile(
-    lo, hi, center, fields, horder, fwhm, kind="lorentzian", derivatives=False
+    lo, hi, center, fields, horder, fwhm, kind="lorentzian", derivatives=False,
+    centred=False, wing_type=GAUSSIAN_WING,
 ):
     """Pixel-integrated instrumental GH profile convolved with an intrinsic line.
 
@@ -62,13 +75,23 @@ def broadened_profile(
     changes both the core width AND the Hermite amplitudes, and broadens wings.
     Returns value and derivatives with respect to instrument fields, center and
     intrinsic FWHM when requested. Pixel integration is performed exactly once.
+    centred sets H1 from H3 and H5 as in
+    :func:`~apogee_drp.utils.calibration_lsf.edge_profile`.
+    wing_type 2 is a Lorentzian instrumental wing; convolved with the
+    Lorentzian etalon it stays a Lorentzian whose half width is the sum of the
+    two, integrated exactly over each pixel.
     """
+    wing_type = check_wing_type(wing_type)
     fwhm = np.broadcast_to(np.asarray(fwhm, float), np.shape(center))
     if np.any(fwhm < 0):
         raise ValueError("Intrinsic FWHM must be nonnegative")
     if kind not in ("lorentzian", "gaussian"):
         raise ValueError("Unknown intrinsic profile")
     if kind == "gaussian":
+        if centred:
+            raise ValueError("Gaussian centring is implemented for the Lorentzian etalon only")
+        if wing_type != GAUSSIAN_WING:
+            raise NotImplementedError("The Gaussian etalon comparison supports only a Gaussian wing")
         s = fwhm / _FWHM_SIGMA
         effective = fields.copy()
         sigma = fields[0]
@@ -164,7 +187,20 @@ def broadened_profile(
         return np.array(values), np.array(ds), np.array(dc), np.array(dg)
 
     b, bs, bc, bg = basis(fields[0], horder)
-    w, ws, wc, wg = basis(fields[-1], 0)
+    if wing_type == GAUSSIAN_WING:
+        w, ws, wc, wg = basis(fields[-1], 0)
+    else:
+        # Lorentzian (*) Lorentzian = Lorentzian with summed half widths.
+        total = fields[-1] + gamma
+        zl = (lo - center[:, None]) / total[:, None]
+        zr = (hi - center[:, None]) / total[:, None]
+        cl, pl = wing_cdf_pdf(zl, wing_type)
+        cr, pr = wing_cdf_pdf(zr, wing_type)
+        dwidth = (zl * pl - zr * pr) / total[:, None]
+        w = [cr - cl]
+        ws = [dwidth]
+        wc = [(pl - pr) / total[:, None]]
+        wg = [0.5 * dwidth]  # d/d fwhm, since gamma = fwhm / 2
     core = b[0].copy()
     core_s = bs[0].copy() if derivatives else None
     if derivatives:
@@ -176,15 +212,22 @@ def broadened_profile(
             core_s += fields[j, :, None] * bs[m]
             core_c += fields[j, :, None] * bc[m]
             core_g += fields[j, :, None] * bg[m]
+    if centred:
+        h1 = centred_h1(fields, horder)[:, None]
+        core += h1 * b[1]
+        if derivatives:
+            core_s += h1 * bs[1]
+            core_c += h1 * bc[1]
+            core_g += h1 * bg[1]
     fraction = fields[-2, :, None]
     value = (1 - fraction) * core + fraction * w[0]
     if not derivatives:
         return value
-    local = (
-        [(1 - fraction) * core_s]
-        + [(1 - fraction) * b[m] for m in range(3, horder + 1)]
-        + [w[0] - core, fraction * ws[0]]
-    )
+    hermite = [(1 - fraction) * b[m] for m in range(3, horder + 1)]
+    if centred:
+        for m, c in centre_terms(horder):
+            hermite[m - 3] = hermite[m - 3] + (1 - fraction) * c * b[1]
+    local = [(1 - fraction) * core_s] + hermite + [w[0] - core, fraction * ws[0]]
     return (
         value,
         np.stack(local, axis=-1),
@@ -257,11 +300,12 @@ class JointProfile(NativePixelLSF):
             fwhm = self.extra[0] * lines.intrinsic_scale[use]
             args = (lines.lo[use], lines.hi[use], center, field, self.horder)
             if not derivatives:
-                v = broadened_profile(*args, fwhm, self.kind)
+                v = broadened_profile(*args, fwhm, self.kind, centred=self.centred,
+                                      wing_type=self.wing_type)
                 value[use] += ratio * v
                 continue
             v, local, center_derivative, dwidth = broadened_profile(
-                *args, fwhm, self.kind, True
+                *args, fwhm, self.kind, True, self.centred, self.wing_type
             )
             value[use] += ratio * v
             design = cheb.chebvander((center - self.origin) / self.scale, degree)
@@ -639,7 +683,8 @@ def _unique_sky_pixels(lines):
 
 
 def _check_instrument_fields(
-    physical, wing_fraction_tolerance=0.005, width_order_tolerance=0.01
+    physical, wing_fraction_tolerance=0.005, width_order_tolerance=0.01,
+    fixed_wing=False,
 ):
     """Check sampled fields, permitting small soft-penalty fraction excursions.
 
@@ -647,7 +692,10 @@ def _check_instrument_fields(
     points), not a relative error. width_order_tolerance (pixels) likewise
     permits the wing width to fall slightly below the core width; at that
     point the wing is a copy of the core, so the profile is unaffected.
-    Width positivity remains strict.
+    Width positivity remains strict. With fixed_wing the wing is a measured
+    per-chip constant, which may be narrower than the core; only its order is
+    then not checked (callers pass it for a Lorentzian wing too, whose half
+    width may be narrower than the core sigma).
     Returns an auditable warning for excursions outside [0, 0.4]; does not clip
     polynomial coefficients or change the fitted profiles.
     """
@@ -664,7 +712,7 @@ def _check_instrument_fields(
         if np.any(physical[0] <= 0):
             problems.append(f"core width min {np.min(physical[0]):.4g} px <= 0")
         order = np.min(physical[-1] - physical[0])
-        if order < -width_order_tolerance:
+        if order < -width_order_tolerance and not fixed_wing:
             problems.append(f"wing-core width min {order:.4g} px")
         if np.min(fraction) < -wing_fraction_tolerance:
             problems.append(f"wing fraction min {np.min(fraction):.4g}")
@@ -684,7 +732,7 @@ def _check_instrument_fields(
         near_boundary=bool(
             np.any(fraction < 0)
             or np.any(fraction > 0.4)
-            or np.any(physical[-1] < physical[0] - 1e-4)
+            or (not fixed_wing and np.any(physical[-1] < physical[0] - 1e-4))
         ),
         profiles_clipped=False,
     )
@@ -755,11 +803,15 @@ def scaled_width_lsf(reference, scale_coefficients, scale_wing=True, kind=None):
         reference.horder,
         {},
     )
+    if getattr(reference, "fixed_wing", None) is not None:
+        coefficients[-1] = reference.coefficients[-1]  # the fixed wing is not scaled
     if kind is None:
-        return NativePixelLSF(*args, np.asarray(reference.chip_offsets, float), reference.npix)
-    return JointProfile(
-        *args, chip_offsets=np.asarray(reference.chip_offsets, float), npix=reference.npix, kind=kind
-    )
+        model = NativePixelLSF(*args, np.asarray(reference.chip_offsets, float), reference.npix)
+    else:
+        model = JointProfile(
+            *args, chip_offsets=np.asarray(reference.chip_offsets, float), npix=reference.npix, kind=kind
+        )
+    return _same_shape_options(model, reference)
 
 
 class ChipScaledLSF(NativePixelLSF):
@@ -792,6 +844,7 @@ class ChipScaledLSF(NativePixelLSF):
         self.horder, self.npix = reference.horder, reference.npix
         self.chip_offsets = np.asarray(reference.chip_offsets, float)
         self.diagnostics = {}
+        _same_shape_options(self, reference)
 
     update_kind = "scale"
 
@@ -852,6 +905,10 @@ class ChipScaledLSF(NativePixelLSF):
                 chip_offsets=self.chip_offsets,
                 npix=self.npix,
                 diagnostics=np.array(json.dumps(self.diagnostics)),
+                centred=bool(self.centred),
+                fixed_wing=np.zeros((0, 2)) if self.fixed_wing is None
+                else np.asarray(self.fixed_wing, float),
+                wing_type=int(self.wing_type),
             )
 
     @classmethod
@@ -870,6 +927,12 @@ class ChipScaledLSF(NativePixelLSF):
                 {},
                 data["chip_offsets"].copy(),
                 int(data["npix"]),
+                bool(data["centred"]) if "centred" in data else False,
+                data["fixed_wing"].copy()
+                if "fixed_wing" in data and data["fixed_wing"].size
+                else None,
+                check_wing_type(int(data["wing_type"])) if "wing_type" in data
+                else GAUSSIAN_WING,
             )
             out = kinds[coordinate](
                 reference, data["chip_update_coefficients"].copy(), bool(data["scale_wing"])
@@ -899,14 +962,17 @@ def adjusted_width_lsf(reference, chip, coefficients, wing_follow=True, kind=Non
         coefficients = np.pad(coefficients, ((0, 0), (0, 1)))
     coefficients[0, 0] += a - b * uk
     coefficients[0, 1] += b
-    if wing_follow:
+    if wing_follow and getattr(reference, "fixed_wing", None) is None:
+        # A fixed (measured) wing stays as it is: only the core width changes.
         coefficients[-1] *= 1 + a / sigma_center
     args = (coefficients, reference.origin, reference.scale, reference.horder, {})
     if kind is None:
-        return NativePixelLSF(*args, np.asarray(reference.chip_offsets, float), reference.npix)
-    return JointProfile(
-        *args, chip_offsets=np.asarray(reference.chip_offsets, float), npix=reference.npix, kind=kind
-    )
+        model = NativePixelLSF(*args, np.asarray(reference.chip_offsets, float), reference.npix)
+    else:
+        model = JointProfile(
+            *args, chip_offsets=np.asarray(reference.chip_offsets, float), npix=reference.npix, kind=kind
+        )
+    return _same_shape_options(model, reference)
 
 
 class ChipAdjustedLSF(ChipScaledLSF):
@@ -1253,6 +1319,9 @@ def fit_joint_native(
     diagnostic_directory=None,
     wing_fraction_tolerance=0.005,
     airglow_role="train",
+    fixed_wing=None,
+    centred=False,
+    wing_type=GAUSSIAN_WING,
 ):
     """Fit one fiber's shared instrumental LSF using sky and FPI pixels jointly.
 
@@ -1264,6 +1333,12 @@ def fit_joint_native(
     Airglow lines anchor the instrumental profile and break its width degeneracy
     with intrinsic FPI broadening. An optional (mean,sigma) prior is in km/s.
     fixed intrinsic widths require fit_intrinsic=False; unknown widths are fitted.
+
+    fixed_wing, shape (3, 2), holds the wing at measured per-chip constants
+    (fraction, sigma in native pixels) and fits only sigma and H3..Horder.
+    centred makes the core's Gaussian-fit centre zero through H1 (option A,
+    :func:`~apogee_drp.utils.calibration_lsf.centred_h1`). wing_type 2 makes the
+    wing Lorentzian (fixed_wing then gives its fraction and half width).
 
     wing_fraction_tolerance permits small numerical excursions of the wing
     mixture fraction outside [0, 0.4], flagged FIELD_BOUND_TOLERANCE. It does
@@ -1442,6 +1517,9 @@ def fit_joint_native(
         else None,
         extra_prior=intrinsic_prior if fit_intrinsic else None,
         check_points=coverage,
+        fixed_wing=fixed_wing,
+        centred=centred,
+        wing_type=wing_type,
     )
     intrinsic = float(evaluator.extra[0])
     error = (
@@ -1458,8 +1536,12 @@ def fit_joint_native(
         offsets,
         npix,
     )
+    _same_shape_options(instrumental, evaluator)
     physical = instrumental.fields(coverage)
-    field_check = _check_instrument_fields(physical, wing_fraction_tolerance)
+    field_check = _check_instrument_fields(
+        physical, wing_fraction_tolerance,
+        fixed_wing=fixed_wing is not None or instrumental.wing_type != GAUSSIAN_WING,
+    )
     validation, _, held = evaluate_held_out(evaluator, lines)
     sky_validation = [v for v, s in zip(validation, held.source) if s == 0]
     fpi_validation = [v for v, s in zip(validation, held.source) if s == 1]
