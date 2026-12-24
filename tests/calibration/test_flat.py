@@ -155,7 +155,7 @@ def test_dithered_spectral_smoothing_runs_along_x(monkeypatch):
     flat_module.make_flat_chip(
         np.ones((40, 60)), np.zeros((40, 60), np.uint32),
         dithered=True, bad_pixel_bits=0)
-    # The (100, 10) local-flat smoothing is idl.zap; the spectral flat is
+    # The (100, 10) local-flat smoothing is numerics.zap; the spectral flat is
     # smoothed 100 pixels, then 50 along x.
     assert calls == [100, (1, 50)]
 

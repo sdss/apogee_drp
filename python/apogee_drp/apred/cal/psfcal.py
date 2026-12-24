@@ -23,7 +23,7 @@ from .. import ap3d
 from ..psf import loadepsf, makeprofilegrid, saveepsf
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
-from ...utils import idl
+from ...utils import numerics
 from .utils import average_calibration_frames, product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -299,8 +299,8 @@ def build_empirical_psf(frame, solution, *, half_width=7,
 def _idl_scat_level(flux):
     """Level subtracted by IDL ``scat_remove, a, scat=1`` (no mask)."""
     flux = np.asarray(flux, dtype=float)
-    bottom = idl.median(flux[5:11, 100:1948], dtype=np.float64)
-    top = idl.median(flux[2038:2043, 100:1948], dtype=np.float64)
+    bottom = numerics.median(flux[5:11, 100:1948], dtype=np.float64)
+    top = numerics.median(flux[2038:2043, 100:1948], dtype=np.float64)
     return 0.5 * (bottom + top)
 
 
@@ -319,7 +319,7 @@ def _idl_scat_grid(flux, nbox=51):
         i1, i2 = max(4, i - half), min(2044, i + half)
         for jj, j in enumerate(centers):
             j1, j2 = max(4, j - half), min(2044, j + half)
-            value, sigma = idl.mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
+            value, sigma = numerics.mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
             if sigma > 0:
                 grid[ii, jj] = value
     ramp = np.arange(nbox, dtype=float)
@@ -474,7 +474,7 @@ def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
         red -= _idl_scat_level(red)
     bits = PixelBitMask().badval() if bad_pixel_bits is None else int(bad_pixel_bits)
     red[(mask.astype(np.uint64) & bits) != 0] = np.nan
-    psf = idl.zap(red, (2 * (int(average) // 2), 1))
+    psf = numerics.zap(red, (2 * (int(average) // 2), 1))
     # IDL: where(mask[*,j] and badmask() gt 0) -- precedence makes this
     # bit 0 only; rows that are entirely bad are zeroed.
     rowbad = np.all((mask.astype(np.int64) & 1) != 0, axis=1)

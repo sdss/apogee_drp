@@ -19,7 +19,7 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import median_filter, uniform_filter1d
 
-from ...utils import idl
+from ...utils import numerics
 from ...utils.bitmask import PixelBitMask
 from .output import BADERR
 from ...datamodel.frame import Frame
@@ -541,9 +541,9 @@ def sky_subtract(
             sky_spectrum[valid] = total[valid] / total_weight[valid]
             sky_error[valid] = np.sqrt(1.0 / total_weight[valid])
             # IDL: skycont = MEDFILT1D(skyspec,251,/edge); skysig = MAD(skylines)
-            sky_continuum = idl.medfilt1d(sky_spectrum, 251, edge_copy=1)
+            sky_continuum = numerics.medfilt1d(sky_spectrum, 251, edge_copy=1)
             sky_lines = sky_spectrum - sky_continuum
-            scatter = idl.mad(sky_lines)
+            scatter = numerics.mad(sky_lines)
             # Sky-line scale: median ratio of fiber to sky lines at the
             # strongest lines (above 10, else 5, else 2 sigma), using ratios in
             # 0.5-1.5 when there are any.

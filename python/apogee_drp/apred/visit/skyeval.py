@@ -459,12 +459,12 @@ def _self_scale(flux, err, mask, sky, lines, *, frac=0.05, nsigma=4.0):
 def _empirical_self(data, sky_rows, target_rows, ctx, nearest_rows=None):
     """Clipped mean of all skies (as :func:`method_empirical`) with the
     production line scaling (251-pixel median continuum, lines scaled)."""
-    from ...utils import idl
+    from ...utils import numerics
     sky = method_empirical(data, sky_rows, target_rows, ctx, nearest_rows=nearest_rows)
     for c in range(3):
         for i, t in enumerate(target_rows):
             s = np.nan_to_num(sky[c, i])
-            cont = idl.medfilt1d(s, 251, edge_copy=1)
+            cont = numerics.medfilt1d(s, 251, edge_copy=1)
             k = _self_scale(data.flux[c, t], data.err[c, t], data.mask[c, t], s, s - cont)
             sky[c, i] = cont + k * (s - cont)
     return sky
@@ -556,12 +556,12 @@ def make_empirical_lsq(nearest_rows=10, block=False):
     """Empirical sky of the nearest-row sky fibers, whole sky scaled by the
     least-squares line scale (no model)."""
     def method(data, sky_rows, target_rows, ctx):
-        from ...utils import idl
+        from ...utils import numerics
         emp = method_empirical(data, sky_rows, target_rows, ctx, nearest_rows=nearest_rows, block=block)
         for c in range(3):
             for i, t in enumerate(target_rows):
                 s_ = np.nan_to_num(emp[c, i])
-                lines = s_ - idl.medfilt1d(s_, 251, edge_copy=1)
+                lines = s_ - numerics.medfilt1d(s_, 251, edge_copy=1)
                 k = _self_scale(data.flux[c, t], data.err[c, t], data.mask[c, t], s_, lines)
                 emp[c, i] = k * s_
         return emp

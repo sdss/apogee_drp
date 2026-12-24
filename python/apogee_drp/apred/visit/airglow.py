@@ -21,7 +21,7 @@ import numpy as np
 from scipy.optimize import curve_fit
 from scipy.special import erf, hermitenorm
 
-from ...utils import idl
+from ...utils import numerics
 
 
 @dataclass(frozen=True)
@@ -398,14 +398,14 @@ def _continuum_removed(flux: np.ndarray) -> np.ndarray:
     the IDL kernel), so the sky lines do not pull the continuum up.
     """
     flux = np.asarray(flux, dtype=np.float64)
-    med0 = idl.medfilt1d(flux, 101, edge_copy=1)
-    sig1 = idl.mad(flux)
+    med0 = numerics.medfilt1d(flux, 101, edge_copy=1)
+    sig1 = numerics.mad(flux)
     temporary = flux.copy()
     temporary[_grow_mask(np.abs(flux - med0) > 2 * sig1)] = np.nan
-    med1 = idl.medfilt1d(temporary, 101, edge_copy=1)
+    med1 = numerics.medfilt1d(temporary, 101, edge_copy=1)
     temporary = flux.copy()
     temporary[_grow_mask(np.abs(flux - med1) > 2 * sig1)] = np.nan
-    med2 = idl.medfilt1d(temporary, 101, edge_copy=1)
+    med2 = numerics.medfilt1d(temporary, 101, edge_copy=1)
     return flux - med2
 
 
@@ -446,7 +446,7 @@ def fit_sky_lines(
             clean = _continuum_removed(flux)
             # IDL: sig = MAD(shift(flux,1)-flux, /zero)
             difference = np.roll(flux, 1) - flux
-            difference_scatter = idl.mad(difference, zero=True)
+            difference_scatter = numerics.mad(difference, zero=True)
             median_error = np.median(error)
             added_error = np.sqrt(
                 max(difference_scatter**2 - median_error**2, 0.0)
@@ -517,8 +517,8 @@ def _weighted_location(
     IDL: ``sig0 = MAD(values) [> floor]``, keep ``|values - median| < 3*sig0``.
     The line-flux ratios use ``floor=1``; the fiber flux fractions none.
     """
-    center = idl.median(values, even=True)
-    mad = idl.mad(values)
+    center = numerics.median(values, even=True)
+    mad = numerics.mad(values)
     if floor is not None:
         mad = max(mad, floor)
     good = np.abs(values - center) < 3 * mad
@@ -546,14 +546,14 @@ def _spatial_fit(
     if values.size < 11:
         coefficients = np.zeros(11)
         coefficients[0] = np.median(values)
-        scatter = idl.mad(values - coefficients[0])     # IDL MAD(zz-median(zz))
+        scatter = numerics.mad(values - coefficients[0])     # IDL MAD(zz-median(zz))
         errors = np.zeros(11)
         errors[0] = scatter
         return coefficients, errors, scatter
     good = np.isfinite(values)
     coefficients, *_ = np.linalg.lstsq(design[good], values[good], rcond=None)
     residual = values - design @ coefficients
-    scatter = idl.mad(residual[good])                    # IDL sig = mad(diff)
+    scatter = numerics.mad(residual[good])                    # IDL sig = mad(diff)
     if scatter > 0:
         good &= np.abs(residual) <= 2.5 * scatter
         coefficients, *_ = np.linalg.lstsq(
@@ -563,7 +563,7 @@ def _spatial_fit(
     else:
         residual = residual[good]
     # IDL: sig = MAD(zz-yfit, /zero), taken about zero
-    scatter = idl.mad(residual, zero=True)
+    scatter = numerics.mad(residual, zero=True)
     dof = max(np.count_nonzero(good) - 11, 1)
     covariance = np.linalg.pinv(design[good].T @ design[good])
     variance = float(np.sum(residual**2) / dof)

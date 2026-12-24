@@ -25,7 +25,7 @@ from scipy.ndimage import median_filter
 from scipy.interpolate import CubicSpline
 from scipy.optimize import least_squares
 
-from ...utils import idl
+from ...utils import numerics
 from ...utils.bitmask import PixelBitMask
 
 from ... import datamodel as dm
@@ -244,7 +244,7 @@ def _check_telluric_correction(
 
     The normalized spectrum is divided by 1 + s (model - 1) for 100
     strengths s from 0.1 to 10; the standard deviation of the result is
-    interpolated by IDL's tension spline (:func:`~apogee_drp.utils.idl.spline`)
+    interpolated by IDL's tension spline (:func:`~apogee_drp.utils.numerics.spline`)
     onto 1000 strengths and its minimum taken.
 
     Parameters
@@ -263,7 +263,7 @@ def _check_telluric_correction(
     std = np.std(corrected, axis=1, ddof=1)
     fine = np.linspace(0.1, 10.0, 1000)
     # IDL SPLINE (tension 1): it decides near-ties between models.
-    fine_std = idl.spline(scales, std, fine)
+    fine_std = numerics.spline(scales, std, fine)
     index = int(np.argmin(fine_std))
     return float(fine[index]), float(fine_std[index])
 
@@ -327,7 +327,7 @@ def select_telluric_models(
     sky_lines = (
         np.zeros(npix) if sky_lines is None else np.asarray(sky_lines, float)
     )
-    continuum1 = idl.medfilt1d(flux, 100, edge_copy=1)
+    continuum1 = numerics.medfilt1d(flux, 100, edge_copy=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         normalized1 = flux / continuum1
     usable = (
@@ -354,7 +354,7 @@ def select_telluric_models(
     for count in range(max_iterations):
         with np.errstate(divide="ignore", invalid="ignore"):
             continuum = np.maximum(
-                idl.medfilt1d(flux / transmission, 200, edge_copy=1), 1.0
+                numerics.medfilt1d(flux / transmission, 200, edge_copy=1), 1.0
             )
         normalized = flux / continuum
         strengths = np.zeros(3)
@@ -721,7 +721,7 @@ def fit_spatial_scales(
         )
         # Reject outliers (IDL: sig = mad(diff); bd = |diff| > 2.5*sig) and refit
         residual = values[:, species] - design @ coefficients
-        sig = idl.mad(residual[good])
+        sig = numerics.mad(residual[good])
         bad = good & (np.abs(residual) > reject_sigma * sig)
         nbad = int(bad.sum())
         if nbad > nstar // 2:
@@ -736,7 +736,7 @@ def fit_spatial_scales(
                 design[good], values[good, species], rcond=None
             )
         # Scatter about the median, and the error vector IDL uses downstream
-        sig = idl.mad(values[good, species] - idl.median(values[good, species], even=True))
+        sig = numerics.mad(values[good, species] - numerics.median(values[good, species], even=True))
         errors = np.zeros(npars)
         errors[0] = sig
         output.append(
@@ -1109,10 +1109,10 @@ def _good_star_fits(fits: Sequence[TelluricStarFit]) -> np.ndarray:
         return valid
     medchi = np.median(rchisq[valid])
     # IDL: sig_rchisq = mad(rchisq) > 1.0; sigpar = mad(par, dim=2)
-    sigchi = max(idl.mad(rchisq[valid]), 1.0)
+    sigchi = max(numerics.mad(rchisq[valid]), 1.0)
     if valid.sum() >= 2:
         medscale = np.median(scales[valid], axis=0)
-        sigscale = idl.mad(scales[valid], axis=0)
+        sigscale = numerics.mad(scales[valid], axis=0)
     else:
         medscale = scales[valid][0]
         sigscale = np.full(3, 2.0)
@@ -1299,7 +1299,7 @@ def telluric_correct_frame(
     # every star with only that model (IDL does the same second pass).
     # IDL: nint(median(bestmod)) without /EVEN, i.e. the upper middle value.
     best_model = np.asarray(
-        idl.median(np.asarray([fit.best_model for fit in successful]), axis=0)
+        numerics.median(np.asarray([fit.best_model for fit in successful]), axis=0)
     ).astype(int)
 
     if model_choice not in ("chi2", "idl"):

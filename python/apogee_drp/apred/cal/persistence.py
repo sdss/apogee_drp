@@ -6,7 +6,7 @@ from ... import datamodel as dm
 from ...datamodel.calibration import Persist
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
-from ...utils import idl
+from ...utils import numerics
 from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -86,7 +86,7 @@ def make_persistence_mask(dark_flux, flat_flux, dark_mask=None, flat_mask=None,
     np.divide(dark, flat, out=ratio, where=~bad)
     # ZAP(r,[10,10]) in the IDL code: an 11x11 running median with
     # truncated edges (not a 10x10 window with replicated edges).
-    rate = idl.zap(ratio, smooth_size)
+    rate = numerics.zap(ratio, smooth_size)
     severity = np.zeros(dark.shape, dtype=np.int16)
     severity[rate > threshold / 4] = 4
     severity[rate > threshold / 2] = 2

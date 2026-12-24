@@ -12,7 +12,7 @@ from ...datamodel.calibration import FlatCal
 from ...utils import apload, utils
 from ...utils import provenance
 from ...utils.bitmask import PixelBitMask
-from ...utils import idl
+from ...utils import numerics
 from .. import ap3d
 from .utils import product_build_lock,nan_uniform_filter,safe_divide
 from .flathtml import flathtml
@@ -58,7 +58,7 @@ def _idl_grow_mask(mask, localflat, low=0.95, high=1.05, niter=11):
 
 def _normalization_median(array, region, label):
     """Return a valid normalization median (IDL MEDIAN semantics)."""
-    value = idl.median(np.asarray(array)[region])
+    value = numerics.median(np.asarray(array)[region])
     if not np.isfinite(value) or value == 0:
         raise ValueError(f"Invalid {label} normalization: {value}")
     return np.float32(value)
@@ -216,7 +216,7 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
 
     # IDL: localflat = flat/zap(flat,[100,10])
     with np.errstate(invalid="ignore", divide="ignore"):
-        localflat = flat / idl.zap(flat, (100, 10), dtype=np.float32)
+        localflat = flat / numerics.zap(flat, (100, 10), dtype=np.float32)
         rejected = (localflat < 0.85) | (flat < 0.1) | (localflat > 1.25)
     mask[rejected] |= np.uint8(2)
     _idl_grow_mask(mask, localflat)
@@ -329,7 +329,7 @@ def combine_flat_frames(load, images, nrep):
             if len(samples) == 1:
                 flatsum[:, :, ichip] += samples[0]
             else:
-                flatsum[:, :, ichip] += idl.median(np.stack(samples), axis=0)
+                flatsum[:, :, ichip] += numerics.median(np.stack(samples), axis=0)
 
     if first_header is None:
         raise RuntimeError("No ap2D flat frames were read")

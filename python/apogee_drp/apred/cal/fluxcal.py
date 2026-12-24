@@ -28,7 +28,7 @@ from ... import datamodel as dm
 from ...datamodel.calibration import FluxCal
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
-from ...utils import idl
+from ...utils import numerics
 from ..process import process
 from .utils import (product_build_lock,robust_polyfit,running_nanmedian,
                     interpolate_nonfinite,planck)
@@ -146,21 +146,21 @@ def make_reference_spectra(fluxes, masks=None, *, telescope="apo25m",
         # IDL apmkfluxcal: use fibers whose (unmasked) median level is > 0.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            level = idl.median(flux, axis=0, dtype=np.float64)
+            level = numerics.median(flux, axis=0, dtype=np.float64)
         work = flux.copy()
         if mask is not None:
             if np.shape(mask) != flux.shape:
                 raise ValueError("mask and flux shapes must match")
             work[(np.asarray(mask, dtype=np.uint64) & bits) != 0] = np.nan
         work[:, ~(np.isfinite(level) & (level > 0))] = np.nan
-        smooth = idl.medfilt1d(work, median_width, edge_copy=1)
+        smooth = numerics.medfilt1d(work, median_width, edge_copy=1)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            reference = idl.median(smooth, axis=1, dtype=np.float64)
+            reference = numerics.median(smooth, axis=1, dtype=np.float64)
         reference[:4] = np.nan
         reference[-4:] = np.nan
         # IDL then smooths the fiber median once more: MEDFILT1D(...,41,/edge).
-        original[:, chip] = idl.medfilt1d(reference, 41, edge_copy=1)
+        original[:, chip] = numerics.medfilt1d(reference, 41, edge_copy=1)
 
     offsets = np.array([-2048 - 150, 0, 2048 + 150], float)
     x = np.arange(npix, dtype=float)[:, None] - (npix - 1) / 2 + offsets
@@ -196,7 +196,7 @@ def _repair_fibers(ratio, *, mjd, telescope):
     good = np.flatnonzero(np.isfinite(medians))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        global_ratio = idl.median(ratio, axis=1, dtype=np.float64)
+        global_ratio = numerics.median(ratio, axis=1, dtype=np.float64)
     for target in sorted(set(t for t in targets if 0 <= t < ratio.shape[1])):
         candidates = good[good != target]
         nearest = candidates[np.argsort(np.abs(candidates - target))[:2]]
@@ -301,18 +301,18 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
                         pixel[lo:hi][good], ratio[lo:hi, fiber][good], 2)
                     ratio[affected, fiber] = np.polynomial.polynomial.polyval(
                         pixel[affected], coefficients)
-        smoothed = idl.medfilt1d(ratio, median_width, edge_copy=1)
+        smoothed = numerics.medfilt1d(ratio, median_width, edge_copy=1)
         missing = ~np.isfinite(smoothed)
         for fiber in np.flatnonzero(missing.any(axis=0) & np.isfinite(smoothed).any(axis=0)):
-            fallback = idl.medfilt1d(smoothed[:, fiber], fill_width, edge_copy=1)
+            fallback = numerics.medfilt1d(smoothed[:, fiber], fill_width, edge_copy=1)
             smoothed[missing[:, fiber], fiber] = fallback[missing[:, fiber]]
         smoothed = interpolate_nonfinite(smoothed)
         # IDL SMOOTH uses width+1 for an even width; /EDGE_TRUNCATE = nearest.
         width = int(smooth_width) + (1 - int(smooth_width) % 2)
         smoothed = uniform_filter1d(smoothed, size=width,
                                     axis=0, mode="nearest")
-        throughput = idl.median(smoothed, axis=0, dtype=np.float64)
-        throughput /= idl.median(throughput, dtype=np.float64)
+        throughput = numerics.median(smoothed, axis=0, dtype=np.float64)
+        throughput /= numerics.median(throughput, dtype=np.float64)
         results.append(smoothed.astype(np.float32))
         throughputs.append(throughput.astype(np.float32))
     return results, throughputs

@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from ...utils import idl
+from ...utils import numerics
 
 
 def _safe_sinc(x: np.ndarray, frequency: float) -> np.ndarray:
@@ -119,7 +119,7 @@ def sinc_interlaced(
     sinc2x1 = _safe_sinc(x1, 2.0)
     cot_factor = np.pi / np.tan((1.0 - shift) * np.pi)
     afunc = sinc2x1 - cot_factor * x1 * sincx1**2
-    apart = idl.convol(left, afunc)
+    apart = numerics.convol(left, afunc)
 
     x2 = np.arange(ksize, dtype=np.float64) - (ksize // 2)
     x2 -= outshift - shift
@@ -127,13 +127,13 @@ def sinc_interlaced(
     sincx2 = _safe_sinc(x2, 1.0)
     sinc2x2 = _safe_sinc(x2, 2.0)
     bfunc = sinc2x2 - cot_factor * x2 * sincx2**2
-    bpart = idl.convol(right, bfunc)
+    bpart = numerics.convol(right, bfunc)
     output = apart + bpart
 
     variance = None
     if have_errors:
-        variance = idl.convol(leftvar, afunc**2)
-        variance += idl.convol(rightvar, bfunc**2)
+        variance = numerics.convol(leftvar, afunc**2)
+        variance += numerics.convol(rightvar, bfunc**2)
     return output, variance
 
 

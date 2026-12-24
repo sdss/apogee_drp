@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ...utils import idl
+from ...utils import numerics
 
 
 def fowler_sample(cube, nfowler):
@@ -129,8 +129,8 @@ def getrn(cubes1, cubes2, *, max_reads=47):
                     continue
                 section2 = image2[y0:y1, x0:x1]
                 difference = image1[y0:y1, x0:x1] - section2
-                rn1 = idl.mad(section2)
-                rn2 = idl.mad(difference) / np.sqrt(2.0)
+                rn1 = numerics.mad(section2)
+                rn2 = numerics.mad(difference) / np.sqrt(2.0)
                 result["rn1"][ichip, quadrant, sampling] = rn1
                 result["rn1corr"][ichip, quadrant, sampling] = rn1 * correction
                 result["rn2"][ichip, quadrant, sampling] = rn2
@@ -138,7 +138,7 @@ def getrn(cubes1, cubes2, *, max_reads=47):
                 if sampling == 1:
                     reads = first[y0:y1, x0:x1]
                     result["rn3"][ichip, quadrant, sampling] = (
-                        idl.mad(np.diff(reads, axis=-1)) / np.sqrt(2.0)
+                        numerics.mad(np.diff(reads, axis=-1)) / np.sqrt(2.0)
                     )
     return result
 
