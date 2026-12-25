@@ -280,49 +280,36 @@ Both are removed (decision): all calibrations are made ahead of time in `master`
 
 Today `plan` (`makeplanfiles`, `apogeedrp.py:3643`) runs `mkplan` per night. Its own work is fast: grouping the exposures into visits, choosing the calibration IDs (now the shared recipe module), writing the plan YAML, creating the field directories and the `plan-*.lis` file. It also calls `platedata.getdata` (`mkplan.py:682`), which queries catalogdb/targetdb for each visit (`platedata.py:499`, `:526`, `:565`) and caches the result in an apPlateData file next to the plan (`:238`, `:1109`). `makeplanfiles` runs only 2 nights at a time "so we don't overload the database" (`apogeedrp.py:3690-3691`). `visit/read.py:129` calls `platedata.getdata` again and normally just reads the cached file.
 
-**The `plan` step goes away;** the `visit` driver does its work before it submits the visit tasks:
-1. **Groups the night's exposures into visits** with the shared grouping function, from what `calib1d` recorded. Exposures without an ap1D are left out and listed in the visit summary.
-2. **Writes each visit's plan file**, as a record and for backwards compatibility. The waveid, lsfid, fluxid, field, platetype, ... are what `Visit.from_planfile` reads (`visit/visit.py:149-176`), taken from what the exposures actually used, so plan and files can't disagree. `fpi`, `psfid` and `modelpsf` are kept as a record.
-3. **Writes each visit's apPlateData from the config files, plus one ID lookup per night** (below). The catalog and targeting metadata are no longer fetched here; the `rv` driver fetches them (below).
-4. **Skips visits whose apPlateData exists** unless `--clobber`.
+**The `plan` step goes away.** Its work is split between the `visit` driver and the visit tasks:
+1. **The `visit` driver groups the night's exposures into visits** with the shared grouping function, from what `calib1d` recorded. Exposures without an ap1D are left out and listed in the visit summary.
+2. **The driver writes each visit's plan file**, as a record and for backwards compatibility. The waveid, lsfid, fluxid, field, platetype, ... are what `Visit.from_planfile` reads (`visit/visit.py:149-176`), taken from what the exposures actually used, so plan and files can't disagree. `fpi`, `psfid` and `modelpsf` are kept as a record. Steps 1–2 take milliseconds per night and need no DB lookup.
+3. **Each visit task makes its own apPlateData, with all the metadata, as today,** and then runs ap1dvisit. It reads the visit's confSummary or plugmap once, fetches the catalog and targeting data for its stars over one DB session, and writes the apPlateData. If the apPlateData already exists and `--clobber` isn't set, it just reads it, as `visit/read.py:129` does today. The apVisit, allVisit, apStar and allStar contents don't change.
 
-`--steps plan` stays as an alias that does only steps 1–3, for manual use. The per-exposure detail lives in `exposure_recipe` and the ap1D headers. The cal, extra and dark plans no longer drive anything; whether to keep writing them is open question 4.
+`--steps plan` stays as an alias that does only steps 1–2, for manual use. The per-exposure detail lives in `exposure_recipe` and the ap1D headers. The cal, extra and dark plans no longer drive anything; whether to keep writing them is open question 4.
 
-**What the visit stage needs from the plate data.** The spectral processing in `apred/visit/` uses only the fibre layout and the H magnitude:
-- `fiberid`, `spectrographid`, `holetype`, `objtype`, `assigned`/`on_target`/`valid`, `ra`/`dec`, `eta`/`zeta`;
-- H from `mag[:,1]`, in the relative flux calibration (`flux.py:326-333`) and the sky-fibre brightness cut (`sky.py:145`). `flux.py:262` only checks that `mag` has at least two columns; J and K are only copied into the outputs (`summary.py:46`, `output.py:541`).
+**Why in the visit tasks.**
+- **The DB load is like the `rv` step's.** Every rv task already opens the DB at its start (`rv.py:80-85`, a `visit` query) and at its end (`rv.py:1290-1339`, ingests into `star` and `rv_visit`). With 5 nodes by default (`run(nodes=5)`, `apogeedrp.py:4482`), that is hundreds of tasks, without problems. Each task runs for minutes and holds a connection only briefly. A night has ~40 visit tasks, a full rerun ~100,000, fewer than rv's one per star.
+- **The cost is small next to ap1dvisit.** Today's full per-design catalog call takes ~1 s (measured below), even with its ~6 separate connections, against minutes of ap1dvisit.
+- **It is parallel for free.** On a full rerun the per-visit work spreads over all the visit tasks, instead of 2 nights at a time in `mkplan`.
+- **The slow parts of today's `plan` were not the queries** (section 4.10.1). The confSummary parsed twice, the QA check recomputed and the repeated `ApLoad`s go away: the confSummary is read once, and the QA comes from the DB.
 
-For plates all of this is in the plPlugMap/plateHoles files. For FPS it is in the confSummary. The format was checked on configs 5494 and 10015746 (MJD 60868). It has `h_mag`, optical `mag[5]`, Gaia G/BP/RP, `pmra`/`pmdec`/`parallax`, `catalogid`, `firstcarton`, `program`, `category`, `cadence` and `sdssv_apogee_target0`. It does **not** have J or K, sdss_id, a 2MASS ID or a Gaia source ID. Today the FPS magnitudes are taken from the catalogdb query (`platedata.py:926`); they would come from the confSummary instead.
-
-**The one thing that needs the DB: the object name.** APOGEE_ID names the apStar files and is the key the `rv` step groups visits by (`rv.py:80-86` queries the `visit` table by `apogee_id`). For FPS it is `2M` + the 2MASS designation from catalogdb, or a name made from the coordinates when there is no match (`platedata.py:905-936`). The confSummary coordinates are Gaia epoch 2016, not the 2MASS positions, so names made from them would differ from today's for many stars. So the `visit` driver does one lookup per night, over one connection, for all the catalogids in the night's confSummaries:
-
-```sql
-select f.catalogid, f.sdss_id, x.gaia_dr3_source__source_id,
-       t.designation, t.j_m, t.h_m, t.k_m
-from catalogdb.sdss_id_flat f
-join catalogdb.sdss_id_to_catalog x on x.sdss_id = f.sdss_id
-left join catalogdb.twomass_psc t on t.pts_key = x.twomass_psc__pts_key
-where f.catalogid in (...)
-```
-
-This is the same path today's code takes in three queries (`getsdssid`, `catalogdb.py:107`; `getxmatchids`, `:14`; `sdssidcatalogquery`, `:491`). It also gives the sdss_id, the Gaia DR3 source ID and J/K, so the apVisit headers keep SDSSID, the Gaia ID and J/K. An sdss_id can have several cross-match rows, and a few catalogids map to two sdss_ids, so a rule picks one row, as `getxmatchids` does now. Plates keep their names from the plateHoles files, with the same lookup only to fill missing names.
+**Fixes inside `platedata`/`catalogdb`** (they also speed up today's code):
+- one DB session per visit, passed to every `catalogdb` function, instead of a new connection per sub-query (~6 per call today);
+- the confSummary parsed once; the field ID from its header lines (as `platedata.py:229-232` does), not a second full yanny parse in `apload.apfield`;
+- the bright-neighbour check (`catalogdb.py:321-328`, one query per flagged star) and the star-by-star fallback loop in `platedata.getdata` (`platedata.py:955-972`) batched within the visit.
 
 **Measured (read-only, at Utah, MJD 61381 APO, 2026-12-24):** 44 object exposures in 15 configurations, 2,567 APOGEE catalogids.
 
 | What | Time |
 |---|---|
-| The combined join above, whole night, one connection | 0.46 s cold, 0.20 s warm (7,017 rows) |
-| Today's three queries, batched for the whole night | ~3 s (`getsdssid` 0.1–0.2 s, `getxmatchids` 1.3 s, 2MASS 1.4 s) |
-| Today's full `catalogdb.getdata(designid=...)` (with targeting, Gaia, bright neighbours), per design | 0.76–1.43 s, mean ~1.0 s over 4 designs (~15 s for the night) |
+| Today's full `catalogdb.getdata(designid=...)` (catalog, sdss_id, targeting, 2MASS, Gaia, bright neighbours), per design | 0.76–1.43 s, mean ~1.0 s over 4 designs |
+| The catalogid → sdss_id → 2MASS name, J/H/K, Gaia DR3 ID lookup as one join, whole night, one connection | 0.46 s cold, 0.20 s warm |
+| Today's three ID queries, batched for the whole night | ~3 s |
 | Reading the 15 confSummary files with `yanny` | 7.9 s (~0.5 s per file) |
 
-2,219 of the 2,569 sdss_ids (86%) have a 2MASS designation; the rest get coordinate names, as today. In passing, the DB `exposure` table has `designid = -999` for these exposures, so design IDs come from the confSummary headers.
+2,219 of the 2,569 sdss_ids (86%) have a 2MASS designation; the rest get names made from their coordinates, as today. In passing: the DB `exposure` table has `designid = -999` for these exposures, so design IDs come from the confSummary headers.
 
-So the ID lookup costs under a second a night, and a full rerun's worth well under an hour serially. And the catalog queries themselves are not what makes `plan` slow today (section 4.10.1).
-
-**The rest of the catalog and targeting metadata moves to the `rv` step** (by the driver in bulk, or by each rv task; see below): targeting pks and carton lists, Gaia DR3 astrometry and photometry errors, bright-neighbour flags, healpix. Before it submits the rv tasks, the driver knows the list of stars. It fetches their metadata in bulk, once per unique star (chunks of ~10,000 IDs, one connection), and stores it in the DB. Each rv task then gets it through the query it already makes. apStar and allStar get it as today (`rv.py:184-190`, `:1045-1085`), and allVisit (built in `summary`) reads it from the DB. Alternatively, and more simply, each rv task fetches its own star's metadata. Today every rv task already opens the DB twice: it queries the `visit` table at the start (`rv.py:80-85`) and ingests into `star` and `rv_visit` at the end (`rv.py:1290-1339`). With 5 nodes by default (`run(nodes=5)`, `apogeedrp.py:4482`), that is hundreds of tasks, and it hasn't caused problems. Each task runs for minutes and holds a connection only briefly. The metadata query would reuse the session the task opens at the start: one query per star, against minutes of Doppler fitting. The catalogdb functions would have to take that session rather than open their own (today ~6 connections per call). This avoids a bulk step in the driver. Which of the two is open question 7.
-
-The apVisit files keep everything that comes from the confSummary and the ID lookup (CATID, SDSSID, Gaia ID, J/H/K, CARTON1, target bits). They lose only the targeting lists, the Gaia astrometry errors and the bright-neighbour flags, which live in allVisit, apStar, allStar and the DB.
+**Considered and not chosen:** a visit stage using only the config files, with the catalog and targeting metadata fetched later by `rv`. It is workable: the spectral processing needs only the fibre layout and H, which the confSummary has (it has `h_mag`, `catalogid`, `firstcarton`, target bits, Gaia G/BP/RP; not J/K, sdss_id or a 2MASS ID). The APOGEE_ID would still need a per-night ID lookup (the join above), because the confSummary coordinates are Gaia epoch 2016 and would change the 2MASS-style names. Fetching everything in the visit tasks is simpler and leaves every product as today.
 
 ### 4.10.1 Why `plan` is slow today
 
@@ -339,7 +326,7 @@ Profiled with cProfile at Utah (2026-12-24) on MJD 61394 APO: 42 plans, `make_mj
 So the catalog queries are a minor part. Most of the time is parsing the same files repeatedly and recomputing what is already known. The 2-at-a-time limit makes it slow for reruns: at ~2.5–3 minutes per night, ~6,000 nights take 5–6 days.
 
 **What removes it:**
-- In this design, the QA comes from the DB, the catalog metadata moves out of the `visit` stage, and `ApLoad` and `expinfo` are made once per night. What's left per visit is reading one confSummary, once.
+- In this design, the QA comes from the DB, `ApLoad` and `expinfo` are made once per night, and each visit task reads its confSummary once and makes its own catalog queries over one session, in parallel.
 - The confSummary reader. The field ID needs only the header line (as `platedata.py:229-232` already does with `readlines`), not a full yanny parse. The FIBERMAP table could use a faster reader (vectorised, or cached per configuration).
 - These fixes would also speed up today's `mkplan` without the redesign: parse once, reuse `expinfo` in `check`, reuse one `ApLoad`. That is probably from ~2.5 minutes to well under a minute per night, but not measured.
 
@@ -399,8 +386,8 @@ From a grep of `origin/daily` (`ap2d`, `ap2dproc`, `ap1dwavecal`, `skycal`, `fpi
 | `python/apogee_drp/plan/runapogee.py` | `run_daily` (`:335-447`): the same sequence; its QA call (`:343`) reads the DB; `summary_email` (`:95`). |
 | `python/apogee_drp/plan/mkplan.py` | The visit grouping and the calibration choices (`:1064-1340`) move to `stage2d.recipe`; its QA call (`:918`) reads the DB. `make_mjd5_yaml` and `mkplan()` write visit plans from the recipes. The `ap2d=True` single-exposure 2DPlan mode (`:485-488`) is removed. |
 | `python/apogee_drp/utils/plan.py` | Tolerate plans without the removed keys. |
-| `python/apogee_drp/utils/platedata.py`, `database/catalogdb.py` | `platedata.getdata` builds the fibre table from the config files only (FPS magnitudes from the confSummary), with the night's ID lookup passed in; one-visit `getdata` keeps working. `catalogdb`: the combined ID join; a bulk metadata fetch for many stars over one shared session (targeting, Gaia, bright neighbours in one query each, ID lists in chunks). |
-| `python/apogee_drp/apred/rv.py`, `plan/apogeedrp.py` (`runrv`) | The catalog and targeting metadata: fetched in bulk by the `rv` driver and stored in the DB, or per star by each rv task over the session it already opens (open question 7). |
+| `python/apogee_drp/utils/platedata.py`, `database/catalogdb.py`, `utils/apload.py` | One DB session per visit passed to every `catalogdb` function; the confSummary parsed once (`apfield` reads the field ID from the header lines); the bright-neighbour check and the fallback loop (`platedata.py:955-972`) batched within the visit. |
+| `python/apogee_drp/apred/ap1dvisit.py`, `apred/visit/read.py` | The visit task makes its apPlateData (`platedata.getdata`) before ap1dvisit, or reads it if it exists. |
 | `python/apogee_drp/utils/apload.py` | `1X` as a file type; `.fz` for 1D and 1X (as `2Dmodel`, `:1225`); look for `.fits.fz` then `.fits`. |
 | SDSS `tree` (external repo) | New species `ap1X`; `ap1D` path with `.fz`. A tree PR and release; until then ApLoad carries the templates locally. |
 | `python/apogee_drp/datamodel/{layouts,fitsio,products}.py` | New `1X` layout; `1D` gains optional FLUXCAL; a per-type `compress` setting; the engine writes and reads `CompImageHDU` (its image test, `fitsio.py:205`, must accept them); `products.py` entry for 1X. |
@@ -491,7 +478,7 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 11. **Names:** steps `2d`, `calib1d`; `apred` renamed `visit`. `astra/` deleted.
 12. **QA at the end of each ap3d task**, written to the ap2D header, measured values included.
 13. **The streaming gather:** `slrm.queue_wait` calls an optional callback with newly completed tasks; the driver reads their headers with a thread pool and does one batch upsert per call. Tasks never touch the DB. Used for every per-exposure step.
-14. **No `plan` step.** The `visit` driver writes the plan files (a record) and the apPlateData from the config files, with one ID lookup per night (catalogid → sdss_id, 2MASS name, J/K; under a second). The catalog and targeting metadata are fetched in bulk by the `rv` driver. `--steps plan` stays as an alias.
+14. **No `plan` step.** The `visit` driver groups the exposures and writes the plan files (a record). Each visit task makes its own apPlateData with all the metadata, as today, over one DB session, then runs ap1dvisit. `--steps plan` stays as an alias.
 
 ### Still open
 
@@ -501,4 +488,3 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 4. **The cal, extra and dark plan files.** They no longer drive anything. Keep writing them as a record, or stop?
 5. **Compressing ap2D** (~126 MB per exposure, uncompressed today) with the same mechanism, as a follow-up.
 6. **Quick fixes to today's `mkplan`** (section 4.10.1): worth doing before the redesign, given full reruns take days?
-7. **Where the catalog and targeting metadata is fetched:** in bulk by the `rv` driver, or per star by each rv task, reusing its DB session (section 4.10).
