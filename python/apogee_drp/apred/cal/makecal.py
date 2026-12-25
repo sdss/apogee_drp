@@ -9,17 +9,16 @@ product, assuming that its prerequisites have already been built.
      this object contains everything the builders need
      use this instead of **kw
 3) context initialization
-4) calibration routine loading
-5) existing product handling
-6) executing one node
-7) requested-product-only execution
-8) dependency execution
-9) the public makecal() function
-10) the individual builders
+4) existing product handling
+5) executing one node
+6) requested-product-only execution
+7) dependency execution
+8) the public makecal() function and the ID=1 batch mode
+9) the individual builders
     det,dark,flat,bpm,fiber,sparse,littrow,psf,modelpsf,
     fpi,persist,persistmodel,flux,response,wave,multiwave,
-    dailywave,telluric,lsf
-11) psf selection
+    dailywave,dailylsf,telluric,lsf
+10) psf selection
 
 The central idea is that makecal() decides what to run,
 dependencies.py decides what is required, and each builder knows only
@@ -30,7 +29,6 @@ how to construct its own calibration product.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from importlib import import_module
 import os
 from typing import Any, Callable, Mapping
 
@@ -210,26 +208,6 @@ class CalibrationContext:
         return default
 
 
-def _routine(name: str) -> Callable:
-    """Load a translated calibration routine only when its builder runs."""
-
-    module_name = f"{__package__}.{name}"
-    try:
-        module = import_module(module_name)
-    except ModuleNotFoundError as error:
-        if error.name == module_name:
-            raise NotImplementedError(
-                f"The Python calibration routine {name!r} has not been translated yet"
-            ) from error
-        raise
-    try:
-        return getattr(module, name)
-    except AttributeError as error:
-        raise NotImplementedError(
-            f"{module_name!r} does not define {name!r}"
-        ) from error
-
-
 def _context_from_arguments(apred, telescope, options) -> CalibrationContext:
     """Construct a context while preserving the legacy ``makecal`` API."""
 
@@ -373,7 +351,8 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
           ``"detector"`` (apDetector), ``"dark"`` (apDark), ``"flat"``
           (apFlat), ``"bpm"`` (apBPM), ``"sparse"`` (apSparse),
           ``"modelpsf"`` (apPSFModel), ``"littrow"`` (apLittrow),
-          ``"persist"`` (apPersist), ``"persistmodel"`` (IDL only),
+          ``"persist"`` (apPersist), ``"persistmodel"`` (only checked:
+          the apPersistModel files are made outside the pipeline),
           ``"response"`` (apResponse), ``"multiwave"`` (apWave from
           several nights of arcs) and ``"lsf"`` (apLSF).
         - Daily calibrations, made from a single night's exposures:
@@ -469,8 +448,9 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
         If a master calibration type has no row named ``name``.
     EnvironmentError
         If ``calfile`` is not given and ``APOGEE_DRP_DIR`` is not set.
-    NotImplementedError
-        For ``"persistmodel"``, which still needs IDL.
+    RuntimeError
+        For ``"persistmodel"`` when its files do not exist (makecal cannot
+        build them, as in IDL).
 
     See Also
     --------
