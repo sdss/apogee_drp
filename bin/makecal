@@ -3,85 +3,128 @@
 #
 # @Author: Jon Holtzman
 # @Date: March 2018
-# @Filename: mkgrid
+# @Filename: makecal
 # @License: BSD 3-Clause
 # @Copyright: Jon Holtzman
 # updates by D. Nidever, 12/17/2021
 
-from __future__ import division
-from __future__ import print_function
-from __future__ import absolute_import
-from __future__ import unicode_literals
+"""Build APOGEE calibration files from the command line.
+
+makecal builds one or more calibration products (darks, flats, PSFs,
+wavelength solutions, LSFs, ...) for one reduction version and telescope,
+then checks that each product was made and records the result in the
+database.  The pipeline (mkmastercals and runcals in plan/apogeedrp.py)
+runs one makecal per product as a Slurm job; it can also be run by hand.
+
+What it does
+------------
+1. Reads the options and works out which calibration products to make.
+   Each product option takes the calibration ID, e.g. ``--dark 53540002``
+   (for dailywave and dailylsf the ID is the MJD).  For dark, flat, bpm,
+   wave, multiwave and lsf an ID of 1 means every entry of that type in
+   the master calibration file (only those taken on ``--mjd``, and every
+   ``--nskip``-th one), as in IDL makecal.pro.
+2. Builds them with the Python makecal (apogee_drp.apred.cal.makecal),
+   or with the IDL makecal.pro if ``--idl`` is given.  A product whose
+   files all exist is skipped unless ``--clobber``.
+3. Checks that every product's files exist (ApLoad.product_exists) and
+   loads the result into the database: mastercal_status for master
+   calibrations, calib_status for daily ones (see
+   apogee_drp.plan.apogeedrp.check_makecal).  ``--nodb`` checks without
+   loading, ``--nocheck`` skips the check.  If the database cannot be
+   reached, the check is still done.
+4. Exits with status 0 if everything was built, and 1 if a build failed
+   or a product is missing.
+
+Examples
+--------
+  makecal --dark 53540002                    # one master dark
+  makecal --psf 58360003 --vers daily        # one daily PSF
+  makecal --flux 58360003 --psf 58360004     # flux cal, extracted with that PSF
+  makecal --wave 1 --mjd 61398               # all arcs in the master file from MJD 61398
+  makecal --dailywave 61398 --telescope lco25m
+  makecal --dark 53540002 --idl              # the IDL makecal.pro
+"""
 
 import argparse
 import os
 import sys
 import subprocess
-import pdb
 import traceback
 import datetime
 import time
-from apogee_drp.database import apogeedb
 from apogee_drp.plan import apogeedrp
 
 if __name__ == '__main__' :
 
+    #------------------------------------------------------------------
+    # 1) Command-line options
+    #------------------------------------------------------------------
     parser = argparse.ArgumentParser(
         prog=os.path.basename(sys.argv[0]),
-        description='Build APOGEE calibration files (Python; --idl for the IDL makecal)')
-    parser.add_argument('--file', type=str, help='Master calibration index file')
+        description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    # Products to make: each takes the calibration ID (an exposure number,
+    #  or an MJD for dailywave/dailylsf; 1 = all entries, see above)
     parser.add_argument('--det', type=int, help='apDetector ID')
     parser.add_argument('--dark', type=int, help='apDark ID')
     parser.add_argument('--flat', type=int, help='apFlat ID')
-    parser.add_argument('--wave', type=int, help='apWave ID')
-    parser.add_argument('--multiwave', type=int, help='multiwave ID')
-    parser.add_argument('--dailywave', type=int, help='daily wavelength ID')
-    parser.add_argument('--lsf', type=int, help='LSF ID')
-    parser.add_argument('--dailylsf', type=int, help='DailyLSF MJD (Python only)')
     parser.add_argument('--bpm', type=int, help='apBPM ID')
-    parser.add_argument('--psf', type=int, help='PSF ID')
-    parser.add_argument('--flux', type=int, help='apFlux ID')
+    parser.add_argument('--fiber', type=int, help='Fiber trace (apETrace) ID')
     parser.add_argument('--sparse', type=int, help='apSparse ID')
-    parser.add_argument('--fiber', type=int, help='Fiber ID')
     parser.add_argument('--littrow', type=int, help='apLittrow ID')
     parser.add_argument('--persist', type=int, help='apPersist ID')
     parser.add_argument('--response', type=int, help='apResponse ID')
-    parser.add_argument('--modelpsf', type=str, help='apModelPSF ID')    
-    parser.add_argument('--fpi', type=int, help='FPI ID')
-    parser.add_argument('--telluric', type=str, help='Telluric ID')    
-    parser.add_argument('--mjd', type=int, help='MJD')
-    parser.add_argument('--nskip', type=int, help='Number of arclamps to skip for WAVE')
-    parser.add_argument('--vers', type=str, default='daily', help='APOGEE Reduction version')
-    parser.add_argument('--telescope', type=str, default='apo25m', help='Telescope')
-    parser.add_argument('--full', type=str, nargs='*', help='Full processing for MKLSF')
-    parser.add_argument('--clobber', type=str, nargs='*', help='Overwrite files')
-    parser.add_argument('--unlock', type=str, nargs='*', help='Remove lock file and start fresh')
+    parser.add_argument('--modelpsf', type=str, help='apPSFModel ID (with --flux, --wave or --fpi: the model PSF to extract with)')
+    parser.add_argument('--psf', type=int, help='apPSF ID (with --flux, --wave or --fpi: the PSF to extract with)')
+    parser.add_argument('--flux', type=int, help='apFlux ID')
+    parser.add_argument('--wave', type=int, help='apWave ID (arc wavelength solution)')
+    parser.add_argument('--multiwave', type=int, help='Multi-night apWave ID')
+    parser.add_argument('--dailywave', type=int, help='Daily apWave: the MJD')
+    parser.add_argument('--fpi', type=int, help='apWaveFPI: the FPI exposure number')
+    parser.add_argument('--lsf', type=int, help='apLSF ID')
+    parser.add_argument('--dailylsf', type=int, help='Daily apLSF: the MJD (Python only)')
+    parser.add_argument('--telluric', type=str, help='apTelluric name, <waveid>-<lsfid>')
+    # Which entries, and from which master calibration file
+    parser.add_argument('--file', type=str, help='Master calibration file (default $APOGEE_DRP_DIR/data/cal/<instrument>.par)')
+    parser.add_argument('--mjd', type=int, help='With an ID of 1: only the entries taken on this MJD')
+    parser.add_argument('--nskip', type=int, help='With an ID of 1: every nskip-th entry (wave, multiwave, lsf)')
+    # Reduction version and telescope
+    parser.add_argument('--vers', type=str, default='daily', help='APOGEE reduction version (default daily)')
+    parser.add_argument('--telescope', type=str, default='apo25m', help='Telescope (default apo25m)')
+    # Build options.  These flags can be given bare (--clobber) or with a
+    #  value (--clobber 1, --clobber false), as the pipeline does.
+    parser.add_argument('--full', type=str, nargs='*', help='Full LSF fit (lsf)')
+    parser.add_argument('--clobber', type=str, nargs='*', help='Remake products that already exist')
+    parser.add_argument('--unlock', type=str, nargs='*', help='Remove stale lock files before building')
+    # Status checks
     parser.add_argument('--pbskey', type=str, help='Slurm key of the job (stored with the status rows)')
     parser.add_argument('--nocheck', action='store_true', help='Do not check the products afterwards')
     parser.add_argument('--nodb', action='store_true', help='Check the products but do not load the status into the database')
-    parser.add_argument('--idl', action='store_true', help='Force the IDL makecal')
+    parser.add_argument('--idl', action='store_true', help='Use the IDL makecal.pro instead of Python')
     args = parser.parse_args()
     argsdict = vars(args)
 
-    # The calibration types (makecal option -> Python makecal type).  An ID
-    #  of 1 for dark, flat, bpm, wave, multiwave or lsf builds every entry of
-    #  the master calibration file (only those of --mjd, every --nskip-th
-    #  one), as makecal.pro does.  --file selects another master calibration
-    #  file.  --idl still runs the IDL makecal.
+    #------------------------------------------------------------------
+    # 2) Work out which products to make
+    #------------------------------------------------------------------
+    # The product options, and the calibration type each one is in the
+    #  Python makecal (apogee_drp.apred.cal.makecal.makecal)
     PYTHON_TYPES = {'det':'detector','dark':'dark','flat':'flat','bpm':'bpm',
                     'fiber':'fiber','sparse':'sparse','littrow':'littrow',
                     'persist':'persist','response':'response','psf':'psf',
                     'flux':'flux','wave':'wave','dailywave':'dailywave',
                     'fpi':'fpi','telluric':'telluric','lsf':'lsf','dailylsf':'dailylsf',
                     'multiwave':'multiwave','modelpsf':'modelpsf'}
+    # The types for which an ID of 1 means "every entry of the master file"
     BATCH_TYPES = ['dark','flat','bpm','wave','multiwave','lsf']
+    # The product options that were given, e.g. ['dark']
     products = [n for n in PYTHON_TYPES if argsdict[n] is not None]
-    # As in makecal.pro, --psf and --modelpsf are options (the PSF to use)
-    #  when building flux, wave or fpi
+    # As in makecal.pro, --psf and --modelpsf are options (the PSF to use),
+    #  not products, when building flux, wave or fpi
     psfoption = any(argsdict[n] is not None for n in ['flux','wave','fpi'])
     if psfoption:
         products = [n for n in products if n not in ['psf','modelpsf']]
-    # No calibration to make
+    # Nothing to make: print the help
     if len(products)==0:
         parser.print_help()
         sys.exit(1)
@@ -91,8 +134,8 @@ if __name__ == '__main__' :
     def flagset(key):
         """True if a flag (--clobber, --clobber 1, --clobber true) is set."""
         val = argsdict[key]
-        if val is None: return False
-        if len(val)==0: return True
+        if val is None: return False      # not given
+        if len(val)==0: return True       # given bare
         return val[0].lower() not in ['0','false','f']
 
     # As makecal.pro: a bare --file name is in the master calibration directory
@@ -104,33 +147,41 @@ if __name__ == '__main__' :
     start = time.time()
     print("Start: ",now.strftime("%Y-%m-%d %H:%M:%S"))
 
-    # Run the command
-    status = 0
+    #------------------------------------------------------------------
+    # 3) Build the products
+    #------------------------------------------------------------------
+    status = 0     # exit status: set to 1 by any failure below
     built = {}     # product option -> names that were made (for the checks)
     if not args.idl:
+        # Python makecal.  The options passed to every build:
         from apogee_drp.apred.cal import makecal as pymakecal
         opts = dict(apred=args.vers,telescope=args.telescope,clobber=flagset('clobber'),
                     unlock=flagset('unlock'),verbose=True,full=flagset('full'))
         if calfile is not None:
             opts['calfile'] = calfile
+        # The PSF to extract flux, wave or fpi exposures with
         if psfoption:
             if args.psf is not None: opts['psfid'] = args.psf
             if args.modelpsf is not None: opts['modelpsf'] = args.modelpsf
+        # Build each product; a failure is reported and the others still run
         for n in products:
             print('Python makecal '+PYTHON_TYPES[n]+' '+str(argsdict[n]))
             try:
                 if n in BATCH_TYPES and str(argsdict[n])=='1':
-                    # ID=1: every entry of the master calibration file
+                    # ID=1: every entry of the master calibration file.
+                    #  makecal_batch returns the names it built.
                     built[n] = pymakecal.makecal_batch(PYTHON_TYPES[n],mjd=args.mjd,
                                                        nskip=args.nskip or 1,**opts)
                 else:
+                    # One product
                     built[n] = [argsdict[n]]
                     pymakecal.makecal(PYTHON_TYPES[n],argsdict[n],**opts)
             except Exception:
                 traceback.print_exc()
                 status = 1
     else:
-        # The IDL command, e.g. makecal,dark=22,vers='daily',telescope='apo25m',clobber=1
+        # IDL makecal.pro.  Make the IDL command, e.g.
+        #  makecal,dark=22,vers='daily',telescope='apo25m',clobber=1
         cmd = "makecal"
         for key in ['file','det','dark','flat','wave','multiwave','dailywave','lsf','bpm','psf',
                     'flux','sparse','fiber','littrow','persist','response','modelpsf',
@@ -141,6 +192,7 @@ if __name__ == '__main__' :
         for key in ['full','clobber','unlock']:
             if argsdict[key] is not None:
                 cmd += ','+key+'='+('1' if flagset(key) else '0')
+        # Run it; a non-zero IDL exit status is a failure
         try:
             print(cmd)
             if subprocess.call(["idl","-e",cmd]) != 0:
@@ -149,10 +201,13 @@ if __name__ == '__main__' :
             traceback.print_exc()
             status = 1
 
-    # Check the products and load their status into the database
-    #  (mastercal_status or calib_status, as mkmastercals/runcals do)
+    #------------------------------------------------------------------
+    # 4) Check the products and load their status into the database
+    #    (mastercal_status or calib_status, as mkmastercals/runcals do)
+    #------------------------------------------------------------------
     if not args.nocheck:
-        # The job's log file, if stdout goes to one (as under Slurm)
+        # The job's log file, if stdout goes to one (as under Slurm); it is
+        #  stored with the status
         try:
             logfile = os.readlink('/proc/self/fd/1')
             if not os.path.isfile(logfile): logfile = ''
@@ -161,9 +216,11 @@ if __name__ == '__main__' :
         for n in products:
             if n not in apogeedrp.MAKECAL_CHECKS:
                 continue
+            # The names to check: those the Python build made, ...
             names = built.get(n)
             if names is None and n in BATCH_TYPES and str(argsdict[n])=='1':
-                # IDL ID=1 run (or a failed Python batch): the entries it builds
+                # ... for an IDL ID=1 run (or a Python batch that failed
+                #  before returning), the entries of the master file ...
                 try:
                     from apogee_drp.apred.cal import makecal as pymakecal
                     ctx = pymakecal._context_from_arguments(
@@ -176,9 +233,13 @@ if __name__ == '__main__' :
                     status = 1
                     continue
             elif names is None:
+                # ... or the one ID given
                 names = [argsdict[n]]
             if len(names)==0:
                 continue
+            # Check, and load into the database unless --nodb.  If the
+            #  database load fails, check again without it, so the exit
+            #  status still says whether the products were made.
             success = None
             for dbload in ([False] if args.nodb else [True,False]):
                 try:
@@ -190,6 +251,7 @@ if __name__ == '__main__' :
                     traceback.print_exc()
                     if dbload:
                         print('Could not load the status into the database; checking only')
+            # Any product that could not be checked, or is missing, is a failure
             if success is None or not all(success):
                 status = 1
 
