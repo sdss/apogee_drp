@@ -155,14 +155,14 @@ def make_reference_spectra(fluxes, masks=None, *, telescope="apo25m",
                 raise ValueError("mask and flux shapes must match")
             work[(np.asarray(mask, dtype=np.uint64) & bits) != 0] = np.nan
         work[:, ~(np.isfinite(level) & (level > 0))] = np.nan
-        smooth = numerics.medfilt1d(work, median_width, edge_copy=1)
+        smooth = numerics.idl_medfilt1d(work, median_width, edge_copy=1)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             reference = numerics.median(smooth, axis=1, dtype=np.float64)
         reference[:4] = np.nan
         reference[-4:] = np.nan
         # IDL then smooths the fiber median once more: MEDFILT1D(...,41,/edge).
-        original[:, chip] = numerics.medfilt1d(reference, 41, edge_copy=1)
+        original[:, chip] = numerics.idl_medfilt1d(reference, 41, edge_copy=1)
 
     offsets = np.array([-2048 - 150, 0, 2048 + 150], float)
     x = np.arange(npix, dtype=float)[:, None] - (npix - 1) / 2 + offsets
@@ -303,10 +303,10 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
                         pixel[lo:hi][good], ratio[lo:hi, fiber][good], 2)
                     ratio[affected, fiber] = np.polynomial.polynomial.polyval(
                         pixel[affected], coefficients)
-        smoothed = numerics.medfilt1d(ratio, median_width, edge_copy=1)
+        smoothed = numerics.idl_medfilt1d(ratio, median_width, edge_copy=1)
         missing = ~np.isfinite(smoothed)
         for fiber in np.flatnonzero(missing.any(axis=0) & np.isfinite(smoothed).any(axis=0)):
-            fallback = numerics.medfilt1d(smoothed[:, fiber], fill_width, edge_copy=1)
+            fallback = numerics.idl_medfilt1d(smoothed[:, fiber], fill_width, edge_copy=1)
             smoothed[missing[:, fiber], fiber] = fallback[missing[:, fiber]]
         smoothed = interpolate_nonfinite(smoothed)
         # IDL SMOOTH uses width+1 for an even width; /EDGE_TRUNCATE = nearest.

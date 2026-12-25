@@ -541,7 +541,7 @@ def sky_subtract(
             sky_spectrum[valid] = total[valid] / total_weight[valid]
             sky_error[valid] = np.sqrt(1.0 / total_weight[valid])
             # IDL: skycont = MEDFILT1D(skyspec,251,/edge); skysig = MAD(skylines)
-            sky_continuum = numerics.medfilt1d(sky_spectrum, 251, edge_copy=1)
+            sky_continuum = numerics.idl_medfilt1d(sky_spectrum, 251, edge_copy=1)
             sky_lines = sky_spectrum - sky_continuum
             scatter = numerics.mad(sky_lines)
             # Sky-line scale: median ratio of fiber to sky lines at the

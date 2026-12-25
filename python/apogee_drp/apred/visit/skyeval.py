@@ -464,7 +464,7 @@ def _empirical_self(data, sky_rows, target_rows, ctx, nearest_rows=None):
     for c in range(3):
         for i, t in enumerate(target_rows):
             s = np.nan_to_num(sky[c, i])
-            cont = numerics.medfilt1d(s, 251, edge_copy=1)
+            cont = numerics.idl_medfilt1d(s, 251, edge_copy=1)
             k = _self_scale(data.flux[c, t], data.err[c, t], data.mask[c, t], s, s - cont)
             sky[c, i] = cont + k * (s - cont)
     return sky
@@ -561,7 +561,7 @@ def make_empirical_lsq(nearest_rows=10, block=False):
         for c in range(3):
             for i, t in enumerate(target_rows):
                 s_ = np.nan_to_num(emp[c, i])
-                lines = s_ - numerics.medfilt1d(s_, 251, edge_copy=1)
+                lines = s_ - numerics.idl_medfilt1d(s_, 251, edge_copy=1)
                 k = _self_scale(data.flux[c, t], data.err[c, t], data.mask[c, t], s_, lines)
                 emp[c, i] = k * s_
         return emp

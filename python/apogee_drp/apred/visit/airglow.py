@@ -398,14 +398,14 @@ def _continuum_removed(flux: np.ndarray) -> np.ndarray:
     the IDL kernel), so the sky lines do not pull the continuum up.
     """
     flux = np.asarray(flux, dtype=np.float64)
-    med0 = numerics.medfilt1d(flux, 101, edge_copy=1)
+    med0 = numerics.idl_medfilt1d(flux, 101, edge_copy=1)
     sig1 = numerics.mad(flux)
     temporary = flux.copy()
     temporary[_grow_mask(np.abs(flux - med0) > 2 * sig1)] = np.nan
-    med1 = numerics.medfilt1d(temporary, 101, edge_copy=1)
+    med1 = numerics.idl_medfilt1d(temporary, 101, edge_copy=1)
     temporary = flux.copy()
     temporary[_grow_mask(np.abs(flux - med1) > 2 * sig1)] = np.nan
-    med2 = numerics.medfilt1d(temporary, 101, edge_copy=1)
+    med2 = numerics.idl_medfilt1d(temporary, 101, edge_copy=1)
     return flux - med2
 
 

@@ -327,7 +327,7 @@ def select_telluric_models(
     sky_lines = (
         np.zeros(npix) if sky_lines is None else np.asarray(sky_lines, float)
     )
-    continuum1 = numerics.medfilt1d(flux, 100, edge_copy=1)
+    continuum1 = numerics.idl_medfilt1d(flux, 100, edge_copy=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         normalized1 = flux / continuum1
     usable = (
@@ -354,7 +354,7 @@ def select_telluric_models(
     for count in range(max_iterations):
         with np.errstate(divide="ignore", invalid="ignore"):
             continuum = np.maximum(
-                numerics.medfilt1d(flux / transmission, 200, edge_copy=1), 1.0
+                numerics.idl_medfilt1d(flux / transmission, 200, edge_copy=1), 1.0
             )
         normalized = flux / continuum
         strengths = np.zeros(3)

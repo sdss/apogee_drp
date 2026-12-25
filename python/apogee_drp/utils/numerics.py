@@ -178,7 +178,7 @@ def _edge2_index(n: int, width: int) -> tuple[np.ndarray, np.ndarray]:
     return left, np.asarray(right)
 
 
-def medfilt1d(values: Any, width: int, edge_copy: int = 0) -> np.ndarray:
+def idl_medfilt1d(values: Any, width: int, edge_copy: int = 0) -> np.ndarray:
     """IDL ``MEDFILT1D(values, width, EDGE_COPY=edge_copy)``.
 
     A 1-D array is filtered along its length; a 2-D array along axis 0 (each
@@ -205,10 +205,15 @@ def medfilt1d(values: Any, width: int, edge_copy: int = 0) -> np.ndarray:
     -------
     numpy.ndarray
         Filtered array, same shape as ``values``.
+
+    See Also
+    --------
+    idl_median_filter_1d : the same family of IDL filters, along the last
+        axis, with IDL ``MEDFILT2D(..., DIM=2)`` placement by default.
     """
     data = np.asarray(values, dtype=np.float64)
     if data.ndim not in (1, 2):
-        raise ValueError("medfilt1d takes a 1-D or 2-D array")
+        raise ValueError("idl_medfilt1d takes a 1-D or 2-D array")
     one_d = data.ndim == 1
     if one_d:
         data = data[:, None]
@@ -233,7 +238,7 @@ def medfilt1d(values: Any, width: int, edge_copy: int = 0) -> np.ndarray:
     return result[:, 0] if one_d else result
 
 
-def smooth(values: Any, width: int) -> np.ndarray:
+def idl_smooth(values: Any, width: int) -> np.ndarray:
     """IDL ``SMOOTH(values, width)`` for a 1-D array (no ``/EDGE``, ``/NAN``).
 
     A boxcar of odd width (an even width is increased by one, as in IDL); the
@@ -253,7 +258,7 @@ def smooth(values: Any, width: int) -> np.ndarray:
 
     Examples
     --------
-    >>> smooth([0.0, 0.0, 3.0, 0.0, 0.0], 3)
+    >>> idl_smooth([0.0, 0.0, 3.0, 0.0, 0.0], 3)
     array([0., 1., 1., 1., 0.])
     """
     data = _float_array(values)
@@ -491,7 +496,7 @@ def round_half_away(value: float) -> int:
     return int(np.sign(value) * np.floor(abs(value) + 0.5))
 
 
-def mmm(sky_vector, highbad=None, minsky=20, maxiter=50):
+def idl_mmm(sky_vector, highbad=None, minsky=20, maxiter=50):
     """Port of Goddard ``MMM`` (DAOPHOT sky mode) for float32 input.
 
     The arithmetic follows IDL's types (float32 scalars, double sums,
@@ -1125,7 +1130,7 @@ def scat_remove_surface(flux, nbox=51):
         i1, i2 = max(4, i - half), min(2044, i + half)
         for jj, j in enumerate(centers):
             j1, j2 = max(4, j - half), min(2044, j + half)
-            value, sigma = mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
+            value, sigma = idl_mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
             if sigma > 0:
                 grid[ii, jj] = value
     ramp = np.arange(nbox, dtype=float)
@@ -1170,6 +1175,10 @@ def idl_median_filter_1d(
     ``MEDFILT1D(..., /EDGE_COPY)`` and ``MEDFILT2D(..., DIM=2,
     /EDGE_COPY)``.  Otherwise, incompletely supported edge values retain
     their unfiltered input values, as in IDL ``MEDIAN(array, width)``.
+
+    See Also
+    --------
+    idl_medfilt1d : IDL ``MEDFILT1D`` along axis 0, with an extra edge mode.
     """
 
     values = np.asarray(a)
@@ -1305,13 +1314,13 @@ __all__ = [
     "MAD_TO_SIGMA",
     "median",
     "mad",
-    "medfilt1d",
-    "smooth",
+    "idl_medfilt1d",
+    "idl_smooth",
     "zap",
     "convol",
     "spline",
     "round_half_away",
-    "mmm",
+    "idl_mmm",
     "median_absolute_deviation",
     "robust_polyfit",
     "idl_robust_poly_fit",

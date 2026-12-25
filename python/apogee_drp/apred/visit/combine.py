@@ -335,8 +335,8 @@ def estimate_continuum(
     # IDL requires odd MEDFILT width.  Reduce it for short synthetic spectra.
     width = min(int(median_width), work.size if work.size % 2 else work.size - 1)
     width = max(width, 1)
-    continuum = numerics.medfilt1d(work, width, edge_copy=2)
-    continuum = numerics.smooth(continuum, int(smooth_width))
+    continuum = numerics.idl_medfilt1d(work, width, edge_copy=2)
+    continuum = numerics.idl_smooth(continuum, int(smooth_width))
     if positive and np.any(continuum < 0):
         continuum = np.ones_like(continuum)
     return np.asarray(continuum, dtype=dtype)
