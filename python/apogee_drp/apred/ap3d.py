@@ -302,7 +302,7 @@ def fit_reference_coupling(
     return coeff
 
 
-REFCORR_COUPLING_FILE = Path(__file__).resolve().parents[1] / "etc" / "refcorr_coupling.yml"
+REFCORR_COUPLING_FILE = Path(__file__).resolve().parents[3] / "data" / "cal" / "refcorr_coupling.yml"
 _OBSERVATORY_ALIASES = {"apo": "apo", "apogee-n": "apo", "apr": "apo", "ap": "apo",
                         "lco": "lco", "apogee-s": "lco", "asr": "lco", "as": "lco"}
 
@@ -310,7 +310,7 @@ _OBSERVATORY_ALIASES = {"apo": "apo", "apogee-n": "apo", "apr": "apo", "ap": "ap
 def load_reference_coupling(observatory: str, chip: str, path: str | Path | None = None) -> dict:
     """Fixed reference-correction weights for one detector, from the coupling table.
 
-    The table (``etc/refcorr_coupling.yml``, built from dark ramps) holds, per
+    The table (``data/cal/refcorr_coupling.yml``, built from dark ramps) holds, per
     observatory, chip and amplifier:
 
     ``hp``
