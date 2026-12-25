@@ -11,7 +11,7 @@ The goal: every exposure with light in the fibers is extracted once, right after
 **The night:**
 
 ```
-3d → psf → 2d → cal → calib1d → plan → visit
+3d → psf → 2d → cal → calib1d → visit
 ```
 
 | Step | Does | Reads | Writes | Parallel |
@@ -21,8 +21,7 @@ The goal: every exposure with light in the fibers is extracted once, right after
 | `2d` | the driver first resolves the extraction part of the recipes (section 4.2); then each task extracts one exposure with light (all but darks and internal flats), PSF and model PSF only, unfluxed, no wavelengths | DB exposure list and QA, master cal file, apPSFs; ap2D, model PSF | `exposure_recipe` rows, the night's cal build list; **ap1X** | recipes: in the driver (seconds per night); extraction: per exposure |
 | `cal` | apFlux → apWave → DailyWave → apWaveFPI → DailyLSF → telluric, the driver chooses the build list with the same rules | ap1X, DB exposures and QA | cal products | per product |
 | `calib1d` (new) | the driver resolves the calibration part from the products that were built; each task divides by apFlux, attaches wavelengths, FPI or sky shift | ap1X, cal products, `calib_status`, recipe | **ap1D** | per exposure |
-| `plan` | visit plans, built from what each visit's exposures actually used (a visit-level record, kept for backwards compatibility) | recipes | apPlan files | per night |
-| `visit` (renamed from `apred`) | ap1dvisit | ap1D, plans | apCframe, apPlate, apVisit | per visit |
+| `visit` (renamed from `apred`; takes over `plan`) | the driver groups the exposures into visits, writes the plan files as a record, and fetches the targeting in bulk (section 4.10); each task runs ap1dvisit | ap1D, `exposure_recipe`, catalogdb/targetdb | apPlan, apPlateData; apCframe, apPlate, apVisit | plans and targeting: in the driver; ap1dvisit: per visit |
 
 The 2D stage is the `ap2d` program with two sub-steps, `2d` and `calib1d`. They are separate driver steps because `cal` runs between them. Resolving recipes takes seconds per night once the QA is in the DB (section 4.2), so it is part of the `2d` driver rather than a step of its own.
 
@@ -277,13 +276,36 @@ This turns questions like "which exposures used DailyWave 61381?" or "how many u
 
 Both are removed (decision): all calibrations are made ahead of time in `master`, `psf` and `cal`, where they run in parallel and are easy to trace. A missing calibration is a `missing_input` status for that exposure.
 
-### 4.10 Plan files
+### 4.10 No `plan` step: the `visit` driver writes the plans
 
-Plan files stay as a visit-level record of what the code used, and for backwards compatibility. `plan` runs after `calib1d` and builds them from what each visit's exposures actually used (the `fluxid`, `waveid`, `fpiid` columns), so they can't disagree:
-- waveid, lsfid, fluxid, field, platetype, ... are what `Visit.from_planfile` reads (`visit/visit.py:149-176`);
-- `fpi` and `psfid`/`modelpsf` are kept as a record.
+Today `plan` (`makeplanfiles`, `apogeedrp.py:3643`) runs `mkplan` per night. Apart from the targeting, all of its work is fast: grouping the exposures into visits, choosing the calibration IDs (now the shared recipe module), writing the plan YAML, creating the field directories and the `plan-*.lis` file. The slow part is `platedata.getdata` (`mkplan.py:682`). It queries catalogdb/targetdb for each visit (`platedata.py:499`, `:526`, `:565`) and caches the result in an apPlateData file next to the plan (`:238`, `:1109`). `makeplanfiles` runs only 2 nights at a time "so we don't overload the database" (`apogeedrp.py:3690-3691`). `visit/read.py:129` calls `platedata.getdata` again and normally just reads the cached file.
 
-The per-exposure detail lives in `exposure_recipe` and the ap1D headers. The cal, extra and dark plans are no longer needed to drive anything; whether to keep writing them is open question 4.
+**The `plan` step goes away;** the `visit` driver does its work before it submits the visit tasks:
+1. **Groups the night's exposures into visits** with the shared grouping function, from what `calib1d` recorded. Exposures without an ap1D are left out and listed in the visit summary.
+2. **Writes each visit's plan file**, as a record and for backwards compatibility. The waveid, lsfid, fluxid, field, platetype, ... are what `Visit.from_planfile` reads (`visit/visit.py:149-176`), taken from what the exposures actually used, so plan and files can't disagree. `fpi`, `psfid` and `modelpsf` are kept as a record.
+3. **Fetches the targeting in bulk** for all the night's visits, or for the whole MJD range on a rerun, then writes one apPlateData per visit (below). This replaces the 2-at-a-time `mkplan` runs and keeps the load off the shared database, like the streaming gather (section 4.12).
+4. **Skips visits whose apPlateData exists** unless `--clobber`. Targeting rarely changes, so reruns within a reduction version don't query again.
+
+`--steps plan` stays as an alias that does only steps 1–3, for manual use. The per-exposure detail lives in `exposure_recipe` and the ap1D headers. The cal, extra and dark plans no longer drive anything; whether to keep writing them is open question 4.
+
+**The targeting queries today.** Per visit, `platedata.getdata` calls `catalogdb.getdata` (`catalogdb.py:605`) once: by design ID for FPS (`platedata.py:565`), and by catalog ID (`:499`) and by position (`:526`) for plates. Those calls already send each visit's stars as one list (`IN (...)` lists, and a `VALUES` table with `q3c_join` for positions, `catalogdb.py:239-263`). The cost is elsewhere:
+- **Every sub-query opens its own DB connection.** `getdesign`, `getcatalog`, `getsdssid`, `gettargeting`, `sdssidcatalogquery` (once per table: 2MASS, Gaia DR3) and `checkbrightneighbors` each create a `DBSession` and close it. That is about 6 connections and 6 queries per visit.
+- **`checkbrightneighbors` queries one star at a time** for every star with more than one Gaia source within 1″ (`catalogdb.py:321-328`).
+- **The fallback loop in `platedata.getdata`** goes star by star over objects still without catalog data and calls `catalogdb.getdata` for each one, up to twice (by catalog ID, then by position, `platedata.py:955-972`). Each call is again ~6 connections. On a design with many unmatched stars this is likely the slowest part.
+- **The same stars are queried again on every visit** of a field. Fields are revisited many times, so on a full rerun most lookups repeat.
+
+**The bulk form.**
+1. **One session for everything:** every `catalogdb` function takes an optional `db` argument and reuses it instead of opening its own.
+2. **Many designs or plates per call:** `getdesign` takes a list (`a.design_id in (...)`) and returns `design_id` with each row. The catalog, sdss_id, targeting and 2MASS/Gaia queries then run once on the de-duplicated union of the night's stars (or the range's), in chunks of ~10,000 IDs per statement.
+3. **Bright neighbours in one query:** one `q3c_join` against Gaia DR3 that returns all neighbours of all flagged stars, with the flux fractions computed in numpy, instead of one query per star.
+4. **The fallback loop batched:** collect every star still missing data across all visits, then one call by catalog ID and one by position.
+5. **`platedata.getdata` split** into a fetch part (the queries above) and an assemble part (plugmap or confSummary, fibre table, flags, the apPlateData write). The `visit` driver runs the fetch for all visits, then assembles each visit from the fetched tables. Called on its own, `getdata` keeps working for one visit (it fetches for that visit and then assembles) and still reads the cached apPlateData first.
+
+A cache of fetched stars across nights (keyed by sdss_id, per reduction version) would remove the repeats on a full rerun entirely. It is optional; the per-range de-duplication in item 2 gets most of the benefit.
+
+**Cost.** Not measured. A night becomes about 10 queries over one connection instead of ~6 per visit plus the per-star loops. Measuring today's per-query times on one night is open question 6. It needs only read-only queries, and is not run yet.
+
+**Work.** About a week: the `catalogdb` changes (items 1–4) 1–2 days; splitting `platedata.getdata` (about 1,100 lines, with plate, FPS and 1-m branches) 2–3 days; the driver and tests 1–2 days. The check: apPlateData identical to today's for every visit of 61381 and of a plate-era night (M8).
 
 ### 4.11 Parallelism and command line
 
@@ -337,10 +359,11 @@ From a grep of `origin/daily` (`ap2d`, `ap2dproc`, `ap1dwavecal`, `skycal`, `fpi
 | `python/apogee_drp/apred/ap1dvisit.py`, `apred/visit/read.py` | Read ap1D `.fits.fz` (legacy `.fits` too). Remove the wavelength fallback (`read.py:276-281`). List missing exposures in the visit summary. |
 | `python/apogee_drp/apred/qa.py` | Dome-flat QA (`:1465`, `load.ap1D(fluxid)`) reads ap1X. Host the per-visit sky-dithershift plots and `skywavecal.html`. Optional: show `WSHIFT`/`WSHIFTOK`/`FPISKY`. |
 | `python/apogee_drp/apred/monitor.py` | Optional: a 2D panel (FPI vs sky, no-shift counts, FPI − sky). |
-| `python/apogee_drp/plan/apogeedrp.py` | `loadsteps` (`:70`): `['setup','master','3d','psf','2d','cal','calib1d','plan','visit','rv','summary','unified','qa']`; `cal` keeps working as a name for the old all-in-one daily cals for manual use, and `apred` is accepted as an alias of `visit` for a while. `run()` (`:4481`): the new blocks, log numbering and docstring. New `runpsf`, `run2d` (resolves the recipes, then submits), `runcalib1d` (modelled on `runap3d`, `:2953`). `rundailycals` (`:3117`) takes the build list from `recipe`; psf goes to `runpsf`. `makeplanfiles` (`:3643`) after `calib1d`, from recipes. `runapred` (`:3743`) → `runvisit`, submitting `apred <plan> --flag 100` (ap1dvisit only). `check_ap3d` (`:459`) becomes the ap3d gather callback; `check_apred` (`:793`): AP2D rows from ap1X and the recipe; new CALIB1D rows; `ap2d_success` from CALIB1D. The `2d` and `calib1d` gather callbacks. `rundailycals` and the QA calls in it (`:3275`) read the QA from the DB. `summary_email` (`:4388`): psf, recipe, 2d, calib1d sections. Fix `check_ap3d`'s `exposure_pk` (`:496`) while there. |
+| `python/apogee_drp/plan/apogeedrp.py` | `loadsteps` (`:70`): `['setup','master','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']`, with `plan` kept as an alias that only writes plans and apPlateData; `cal` keeps working as a name for the old all-in-one daily cals for manual use, and `apred` is accepted as an alias of `visit` for a while. `run()` (`:4481`): the new blocks, log numbering and docstring. New `runpsf`, `run2d` (resolves the recipes, then submits), `runcalib1d` (modelled on `runap3d`, `:2953`). `rundailycals` (`:3117`) takes the build list from `recipe`; psf goes to `runpsf`. `makeplanfiles` (`:3643`) becomes part of `runvisit`: plans from what the exposures used, plus the bulk targeting fetch. `runapred` (`:3743`) → `runvisit`, submitting `apred <plan> --flag 100` (ap1dvisit only). `check_ap3d` (`:459`) becomes the ap3d gather callback; `check_apred` (`:793`): AP2D rows from ap1X and the recipe; new CALIB1D rows; `ap2d_success` from CALIB1D. The `2d` and `calib1d` gather callbacks. `rundailycals` and the QA calls in it (`:3275`) read the QA from the DB. `summary_email` (`:4388`): psf, recipe, 2d, calib1d sections. Fix `check_ap3d`'s `exposure_pk` (`:496`) while there. |
 | `python/apogee_drp/plan/runapogee.py` | `run_daily` (`:335-447`): the same sequence; its QA call (`:343`) reads the DB; `summary_email` (`:95`). |
 | `python/apogee_drp/plan/mkplan.py` | The visit grouping and the calibration choices (`:1064-1340`) move to `stage2d.recipe`; its QA call (`:918`) reads the DB. `make_mjd5_yaml` and `mkplan()` write visit plans from the recipes. The `ap2d=True` single-exposure 2DPlan mode (`:485-488`) is removed. |
 | `python/apogee_drp/utils/plan.py` | Tolerate plans without the removed keys. |
+| `python/apogee_drp/utils/platedata.py`, `database/catalogdb.py` | `catalogdb`: an optional shared `db` session in every function; `getdesign` for a list of designs; `checkbrightneighbors` in one query; ID lists in chunks. `platedata.getdata` split into fetch and assemble, with the fallback loop (`:955-972`) batched; one-visit `getdata` keeps working and reads the cached apPlateData. |
 | `python/apogee_drp/utils/apload.py` | `1X` as a file type; `.fz` for 1D and 1X (as `2Dmodel`, `:1225`); look for `.fits.fz` then `.fits`. |
 | SDSS `tree` (external repo) | New species `ap1X`; `ap1D` path with `.fz`. A tree PR and release; until then ApLoad carries the templates locally. |
 | `python/apogee_drp/datamodel/{layouts,fitsio,products}.py` | New `1X` layout; `1D` gains optional FLUXCAL; a per-type `compress` setting; the engine writes and reads `CompImageHDU` (its image test, `fitsio.py:205`, must accept them); `products.py` entry for 1X. |
@@ -387,9 +410,9 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 | M3 | `skyshift`/`fpishift` split out of `skycal`/`fpi1dwavecal`. | `visit-ap2d-28742`, a sky plan (28529/61370) and an FPI plan: ap1D identical. |
 | M4 | `2d` and `calib1d` as functions (`ap2d --substeps`), with `ap2d --planfile` as a shim over them; the FPI decision in "plan-compatible" mode (last frame decides). | `visit-ap2d-28742` through the shim vs old: ap1D WAVELENGTH, WAVECOEF, FPITABLE and MASK identical, FLUX/ERROR within 1e-6 relative; ap2Dmodel identical. `rerun-calib1d` case added. |
 | M5 | Cal builders read ap1X; `cal/lsf.py` and Littrow use work directories. | `cal-flux-58190013`, `cal-wave-58190004`, `cal-dailywave-61381`, `cal-fpi-58190009`, `cal-lsf-53780015`, `cal-littrow-13400052`: products identical; no extra files left in the exposures directory. |
-| M6 | The driver: `psf`, `2d` (with recipes), `cal`, `calib1d`, `plan`, `visit` steps in `apogeedrp.run` and `run_daily`; `exposure_recipe` table (test DB first); `.fits.fz` output on. | Whole night 61381 (apo) in scratch, old vs new driver: all cal products identical; science ap1D as in M4; apCframe/apPlate/apVisit within tolerance (propagated ~1e-7); ap1Ds of the other types reviewed (new content). DB rows in a test DB. |
+| M6 | The driver: `psf`, `2d` (with recipes), `cal`, `calib1d`, `visit` (with plans) steps in `apogeedrp.run` and `run_daily`; `exposure_recipe` table (test DB first); `.fits.fz` output on. | Whole night 61381 (apo) in scratch, old vs new driver: all cal products identical; science ap1D as in M4; apCframe/apPlate/apVisit within tolerance (propagated ~1e-7); ap1Ds of the other types reviewed (new content). DB rows in a test DB. |
 | M7 | The FPI decision per exposure (section 4.7), with the FPI − sky check. | 28742 identical (FPI lit throughout). List the visits that change on a sample of FPS nights, with FPIFLUX and FPISKY, for your review; set the threshold. |
-| M8 | Plan files from what the exposures used. | Plans for 61381 match the old ones except removed or reworded keys; `visit-ap1dvisit-28742` identical. |
+| M8 | Plan files from what the exposures used, written by the `visit` driver; bulk targeting fetch. | Plans for 61381 match the old ones except removed or reworded keys; apPlateData identical to today's for every visit of 61381 and a plate-era night; `visit-ap1dvisit-28742` identical; time the targeting fetch old vs new. |
 | M9 | Remove: the recomputed QA calls (`rundailycals`, `mkplan`, `run_daily`, `wave.py`), `ap2d()`'s old body and the shim, the PSF library, `ap3d`'s `make_calibrations`, `mkplan(ap2d=True)`, the `visit/read.py` wavelength fallback, `astra/` (if not done earlier). | Unit tests; the harness suite against its baselines. |
 
 ## 8. Risks
@@ -418,7 +441,7 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 
 ### Decided (2026-12-24)
 
-1. **Order of the night:** `3d → psf → 2d → cal → calib1d → plan → visit`. Every exposure with light is extracted right after its PSF exists; the cal products are built from those extractions; every exposure is then calibrated.
+1. **Order of the night:** `3d → psf → 2d → cal → calib1d → visit`. Every exposure with light is extracted right after its PSF exists; the cal products are built from those extractions; every exposure is then calibrated.
 2. **Two files:** `ap1X` (extraction) and `ap1D` (calibrated, today's format plus FLUXCAL). An ap1D exists only when fully calibrated. A failed shift is still calibrated, but flagged. Re-extraction removes the ap1D. A failed rerun keeps the old ap1D, marked stale.
 3. **Flux calibration is always applied**, to every exposure type, and the applied apFlux is stored in the ap1D.
 4. **Wavelengths stay in the ap1D**, as they always have.
@@ -431,6 +454,7 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 11. **Names:** steps `2d`, `calib1d`; `apred` renamed `visit`. `astra/` deleted.
 12. **QA at the end of each ap3d task**, written to the ap2D header, measured values included.
 13. **The streaming gather:** `slrm.queue_wait` calls an optional callback with newly completed tasks; the driver reads their headers with a thread pool and does one batch upsert per call. Tasks never touch the DB. Used for every per-exposure step.
+14. **No `plan` step.** The `visit` driver writes the plan files (a record) and fetches the targeting in bulk; `--steps plan` stays as an alias.
 
 ### Still open
 
@@ -439,3 +463,4 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 3. **The ap1X precision**: float32 with a 1e-6 tolerance at the cutover (the choice here), or float64 for bit-identical output at about twice the size.
 4. **The cal, extra and dark plan files.** They no longer drive anything. Keep writing them as a record, or stop?
 5. **Compressing ap2D** (~126 MB per exposure, uncompressed today) with the same mechanism, as a follow-up.
+6. **How slow the targeting queries are** today, and so what batching them saves (section 4.10). This needs a read-only timing of one night's queries against the DB at Utah; not run yet.
