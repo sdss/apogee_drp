@@ -9,11 +9,12 @@ import os
 
 import numpy as np
 from astropy.io import fits
-from scipy.ndimage import binary_dilation, uniform_filter
+from scipy.ndimage import binary_dilation
 
 from ...utils import apload, lock, utils
 from ...utils import provenance
 from ...utils.bitmask import PixelBitMask
+from ...utils.numerics import nan_uniform_filter, safe_divide
 from .. import ap3d
 from .flathtml import flathtml
 from .flatplot import flatplot
@@ -22,41 +23,6 @@ from .flatplot import flatplot
 CHIPS = ("a", "b", "c")
 DETECTOR_SHAPE = (2048, 2048)
 NORM_SLICE = (slice(800, 1200), slice(800, 1000))
-
-
-def _nan_uniform_filter(array, size):
-    """Boxcar-smooth an array while ignoring nonfinite pixels."""
-    array = np.asarray(array, dtype=float)
-    finite = np.isfinite(array)
-    values = uniform_filter(
-        np.where(finite, array, 0.0),
-        size=size,
-        mode="nearest",
-    )
-    weights = uniform_filter(
-        finite.astype(float),
-        size=size,
-        mode="nearest",
-    )
-    output = np.full(array.shape, np.nan, dtype=float)
-    np.divide(values, weights, out=output, where=weights > 0)
-    return output
-
-
-def _safe_divide(numerator, denominator):
-    """Divide finite, nonzero values and return NaN elsewhere."""
-    numerator, denominator = np.broadcast_arrays(
-        np.asarray(numerator, dtype=float),
-        np.asarray(denominator, dtype=float),
-    )
-    output = np.full(numerator.shape, np.nan, dtype=float)
-    good = (
-        np.isfinite(numerator)
-        & np.isfinite(denominator)
-        & (denominator != 0)
-    )
-    np.divide(numerator, denominator, out=output, where=good)
-    return output
 
 
 def _finite_median(array, region, label):
@@ -131,8 +97,8 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     # IDL used ZAP(flat, [100, 10]) as a local reference image.  A
     # NaN-aware boxcar gives the same intended large-scale comparison
     # without the enormous cost of a 100x10 running median.
-    reference = _nan_uniform_filter(flat, size=(100, 10))
-    localflat = _safe_divide(flat, reference)
+    reference = nan_uniform_filter(flat, size=(100, 10))
+    localflat = safe_divide(flat, reference)
 
     rejected = (
         (localflat < 0.85)
@@ -156,13 +122,13 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     flat[zero] = np.nan
 
     if dithered:
-        smooth = _nan_uniform_filter(flat, size=100)
+        smooth = nan_uniform_filter(flat, size=100)
         row_level = np.nanmean(smooth, axis=1)[:, None]
         column_level = np.nanmean(smooth, axis=0)[None, :]
 
-        spectral_flat = _nan_uniform_filter(flat, size=(50, 1))
-        flat = _safe_divide(flat, spectral_flat)
-        flat *= _safe_divide(
+        spectral_flat = nan_uniform_filter(flat, size=(50, 1))
+        flat = safe_divide(flat, spectral_flat)
+        flat *= safe_divide(
             smooth,
             row_level * column_level,
         )

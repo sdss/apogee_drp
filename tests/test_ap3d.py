@@ -29,6 +29,7 @@ import pytest
 from astropy.io import fits
 
 from apogee_drp.apred import ap3d
+from apogee_drp.utils import numerics
 
 from unittest.mock import MagicMock
 
@@ -201,26 +202,26 @@ class TestPlanWrapper:
 class TestSmallNumericalHelpers:
     """Fast unit tests for private numerical building blocks."""
 
-    def test_idl_median_uses_upper_middle_without_even(self):
+    def test_median_uses_upper_middle_without_even(self):
         """IDL's default even-length median selects the upper middle value."""
 
         values = np.array([1.0, 2.0, 3.0, 4.0])
-        assert ap3d.utils.idl_median(values) == 3.0
-        assert ap3d.utils.idl_median(values, even=True) == 2.5
+        assert numerics.median(values) == 3.0
+        assert numerics.median(values, even=True) == 2.5
 
-    def test_idl_median_axis_and_nan_handling(self):
+    def test_median_axis_and_nan_handling(self):
         """Upper medians are computed independently while ignoring NaNs."""
 
         values = np.array(
             [[1.0, 2.0, 3.0, 4.0], [10.0, np.nan, 30.0, 40.0]]
         )
-        result = ap3d.utils.idl_median(values, axis=1)
+        result = numerics.median(values, axis=1)
         np.testing.assert_array_equal(result, [3.0, 30.0])
 
-    def test_idl_median_all_nan(self):
+    def test_median_all_nan(self):
         """An all-NaN sample remains NaN."""
 
-        assert np.isnan(ap3d.utils.idl_median([np.nan, np.nan]))
+        assert np.isnan(numerics.median([np.nan, np.nan]))
 
     def test_rolling_nanmedian_width_one_returns_copy(self):
         """A width-one rolling median preserves values but returns a copy."""

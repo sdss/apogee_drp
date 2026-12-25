@@ -12,7 +12,7 @@ from astropy.io import fits
 
 from ... import datamodel as dm
 from ...datamodel.calibration import DarkCal, DarkRate
-from ...utils import apload, utils
+from ...utils import apload, numerics, utils
 from ...utils import provenance
 from .. import ap3d
 from .utils import product_build_lock
@@ -196,7 +196,7 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
             # copy so the disk-backed Python ramp cache remains unchanged.
             samples = samples.copy()
             samples[read_masks] = _IDL_LONG_INVALID
-        model = utils.idl_median(samples, axis=0).astype(np.float32, copy=False)
+        model = numerics.median(samples, axis=0).astype(np.float32, copy=False)
         dark[:, ylo:yhi, :] = model
         variance = _idl_apvariance_float(model, nread=1, gain=gain,
                                          readnoise=readnoise)
@@ -243,7 +243,7 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
     nbad = int(np.count_nonzero(~np.isfinite(dark)))
     dark[~np.isfinite(dark)] = 0.0
     chi2[~np.isfinite(chi2)] = 0.0
-    medrate = float(utils.idl_median(rate))
+    medrate = float(numerics.median(rate))
     rate[~np.isfinite(rate)] = 0.0
 
     # MEDFILT2D(slice, 7, DIM=2) filters along the read dimension.

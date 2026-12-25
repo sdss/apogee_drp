@@ -132,57 +132,6 @@ def reduction_version() -> str:
 	or "unknown"
     )
 
-def idl_median(
-    a: np.ndarray,
-    axis: Optional[int] = None,
-    *,
-    even: bool = False,
-) -> np.ndarray:
-    """
-    Compute an IDL-compatible median while ignoring NaNs.
-    IDL returns the upper of the two middle values for an even number of
-    samples unless the ``/EVEN`` keyword is supplied. NumPy instead averages
-    the middle pair. This distinction matters for the 512-column reference
-    output used by AP3D.
-
-    Parameters
-    ----------
-    a 
-        Input values. NaNs are ignored, matching IDL ``MEDIAN`` behavior.
-    axis
-        Axis along which to compute the median. ``None`` flattens the input.
-    even
-        Reproduce IDL's ``/EVEN`` keyword by averaging the middle pair.
-
-    Returns
-    -------
-    numpy.ndarray
-        Median values with the selected axis removed.
-    """
-
-    values = np.asarray(a)
-    if even:
-        return np.nanmedian(values, axis=axis)
-    if axis is None:
-        values = values.ravel()
-        axis = 0
-    axis = np.core.numeric.normalize_axis_index(axis, values.ndim)
-    ordered = np.sort(values, axis=axis)
-    finite_count = np.sum(~np.isnan(ordered), axis=axis)
-    upper_index = finite_count // 2
-    safe_index = np.minimum(
-        upper_index, max(ordered.shape[axis] - 1, 0)
-    )
-    result = np.take_along_axis(
-	ordered,
-        np.expand_dims(safe_index, axis=axis),
-        axis=axis,
-    ).squeeze(axis=axis)
-    if np.ndim(result) == 0:
-        return np.asarray(np.nan if finite_count == 0 else result)
-    return np.where(finite_count == 0, np.nan, result)
-
-
 def idl_median_filter_1d(
     a: np.ndarray,
     width: int,

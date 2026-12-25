@@ -53,7 +53,7 @@ from scipy.ndimage import median_filter
 from .. import datamodel as dm
 from ..datamodel.fitsio import new_header
 from ..datamodel.frame import ChipFrame
-from ..utils import apzip,utils
+from ..utils import apzip,numerics,utils
 from ..utils.bitmask import PixelBitMask
 
 try:
@@ -1146,7 +1146,7 @@ def process_array(
         # IDL uses MEDIAN(ref, DIM=1) without /EVEN. Because the reference
         # output has 512 columns, it selects the upper middle value rather
         # than averaging the central pair as np.median would.
-        ref_profile = utils.idl_median(ref, axis=1).astype(np.float32)
+        ref_profile = numerics.median(ref, axis=1).astype(np.float32)
         smooth_profile = utils.idl_median_filter_1d(ref_profile[None, :], 7,
                                                     edge_copy=False)[0]
         ref -= smooth_profile[:, None]
@@ -1222,7 +1222,7 @@ def process_array(
     _update_header(hdr,nread=nread,gain=float(np.median(gain_image)),
         # AP3DPROC uses MEDIAN([sample_noise]) without /EVEN. The helper also
         # ignores the minority of non-finite per-pixel noise estimates.
-        readnoise=float(utils.idl_median(sample_noise[np.isfinite(sample_noise)])),
+        readnoise=float(numerics.median(sample_noise[np.isfinite(sample_noise)])),
         up_the_ramp=up_the_ramp,
         nfowler=None if up_the_ramp else nf,
         global_variability=global_variability,
