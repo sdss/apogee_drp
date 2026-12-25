@@ -137,7 +137,9 @@ if __name__ == '__main__' :
                     'multiwave':'multiwave','modelpsf':'modelpsf',
                     'modelpersist':'persistmodel'}
     BATCH_TYPES = ['dark','flat','bpm','wave','multiwave','lsf']
-    products = [n for n in chknames if argsdict[n] is not None]
+    # --file and --mjd are options (the master file, the ID=1 MJD), not
+    #  products; counting them would send every such run to IDL
+    products = [n for n in chknames if argsdict[n] is not None and n not in ['file','mjd']]
     # As in makecal.pro, --psf and --modelpsf are options (the PSF to use)
     #  when building flux, wave or fpi
     psfoption = any(argsdict[n] is not None for n in ['flux','wave','fpi'])
