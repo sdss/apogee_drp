@@ -7,7 +7,7 @@ import pytest
 from astropy.io import fits
 
 from apogee_drp.apred.cal import littrow as lit
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
 from apogee_drp.utils import numerics
 
@@ -242,7 +242,7 @@ def test_build_littrow_clears_lock_after_failure(monkeypatch, tmp_path):
 
 def test_makecal_littrow_dispatches_numbered_builder(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(makecal, "build_littrow",
+    monkeypatch.setattr("apogee_drp.apred.cal.littrow.build_littrow",
                         lambda *args, **kwargs: calls.append((args, kwargs)))
     load = FakeLoad(tmp_path)
     context = makecal.CalibrationContext(

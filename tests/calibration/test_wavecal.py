@@ -8,7 +8,7 @@ from astropy.io import fits
 
 from apogee_drp.apred import process as process_module
 from apogee_drp.apred import wave as wave_module
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
 from apogee_drp.apred.cal import wavecal as wv
 
@@ -307,7 +307,7 @@ def test_build_dailywave_rejects_nofit(monkeypatch, tmp_path):
 
 def test_makecal_uses_current_wave_builder(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(makecal, "build_wave",
+    monkeypatch.setattr("apogee_drp.apred.cal.wavecal.build_wave",
                         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={})
@@ -321,7 +321,7 @@ def test_makecal_uses_current_wave_builder(monkeypatch, tmp_path):
 def test_makecal_multiwave_never_builds_dependencies(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_multiwave",
+        "apogee_drp.apred.cal.wavecal.build_multiwave",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},
@@ -340,9 +340,9 @@ def test_makecal_multiwave_measures_unmeasured_pairs(monkeypatch, tmp_path):
     without apLines, with that night's PSF, before the combined fit."""
     from apogee_drp.apred.cal import wavecal as wavecal_module
     measured, fitted = [], []
-    monkeypatch.setattr(makecal, "build_wave",
+    monkeypatch.setattr("apogee_drp.apred.cal.wavecal.build_wave",
                         lambda pair, **kwargs: measured.append((list(pair), kwargs)))
-    monkeypatch.setattr(makecal, "build_multiwave",
+    monkeypatch.setattr("apogee_drp.apred.cal.wavecal.build_multiwave",
                         lambda *args, **kwargs: fitted.append(args))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={})
@@ -370,7 +370,7 @@ def test_makecal_dailywave_forwards_dependency_policy(
         monkeypatch, tmp_path, dependencies):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_dailywave",
+        "apogee_drp.apred.cal.wavecal.build_dailywave",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},

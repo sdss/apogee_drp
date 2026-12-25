@@ -34,23 +34,16 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
-from ..mkcal import getcal, getnums, readcal
-from .dependencies import (
+from .cal.index import getcal, getnums, readcal
+from .cal.dependencies import (
     CalibrationDependencyResolver,
     CalibrationGraph,
 )
-from .detector import build_detector
-from .dark import build_dark
-from .flat import build_flat
-from .bpm import build_bpm
-from .psfcal import build_fiber, build_modelpsf, build_psf, build_sparse
-from .lsf import build_lsf
-from .telluric import build_telluric
-from .littrow import build_littrow
-from .fpi import build_fpi
-from .wavecal import build_dailywave, build_multiwave, build_wave
-from .persistence import build_persist
-from .fluxcal import build_flux, build_response
+
+# The build_* functions are imported inside each builder below, when that
+#  product is built, so that importing this module does not load every
+#  builder module (and astropy, numba, Doppler, ...) and a problem in one
+#  builder module cannot stop the others from running.
 
 
 __all__ = [
@@ -216,7 +209,7 @@ def _context_from_arguments(apred, telescope, options) -> CalibrationContext:
     if load is None:
         if apred is None or telescope is None:
             raise ValueError("Provide either load or both apred and telescope")
-        from ...utils.apload import ApLoad
+        from ..utils.apload import ApLoad
 
         load = ApLoad(apred=apred, telescope=telescope)
 
@@ -461,7 +454,7 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
     --------
     Build one dark, assuming nothing else is needed:
 
-    >>> from apogee_drp.apred.cal.makecal import makecal
+    >>> from apogee_drp.apred.makecal import makecal
     >>> makecal("dark", 40740001, apred="daily", telescope="apo25m",   # doctest: +SKIP
     ...         verbose=True)
 
@@ -599,6 +592,7 @@ def detector(name: str, context: CalibrationContext) -> None:
     """Build detector calibration ``name`` (apDetector) from its calibration-
     list row.
     """
+    from .cal.detector import build_detector
     row = context.row("det", name)
     build_detector(
         name, linid=row["linid"], apred=context.apred,
@@ -610,6 +604,7 @@ def detector(name: str, context: CalibrationContext) -> None:
 @calibration_builder("dark")
 def dark(name: str, context: CalibrationContext) -> None:
     """Build dark calibration ``name`` (apDark) from its listed frames."""
+    from .cal.dark import build_dark
     build_dark(
         context.frames("dark", name), apred=context.apred,
         telescope=context.telescope, clobber=context.clobber,
@@ -621,6 +616,7 @@ def dark(name: str, context: CalibrationContext) -> None:
 def flat(name: str, context: CalibrationContext) -> None:
     """Build flat calibration ``name`` (apFlat) with the dark valid at its MJD.
     """
+    from .cal.flat import build_flat
     row = context.row("flat", name)
     frames = context.frames("flat", name)
     calibrations = context.calibrations(context.mjd(frames[0]))
@@ -636,6 +632,7 @@ def flat(name: str, context: CalibrationContext) -> None:
 def bpm(name: str, context: CalibrationContext) -> None:
     """Build bad-pixel mask ``name`` (apBPM) from the dark and flat in its row.
     """
+    from .cal.bpm import build_bpm
     row = context.row("bpm", name)
     build_bpm(
         name, apred=context.apred, telescope=context.telescope,
@@ -650,6 +647,7 @@ def fiber(name: str, context: CalibrationContext) -> None:
     """Build the fiber trace calibration (apETrace/fiber) of exposure ``name``,
     with the optional y shift from its row.
     """
+    from .cal.psfcal import build_fiber
     calibrations = context.calibrations(context.mjd(name))
     row = context.row("fiber", name, required=False)
     yshift = None
@@ -672,6 +670,7 @@ def sparse(name: str, context: CalibrationContext) -> None:
     """Build sparse-pack calibration ``name`` for the model PSF from its frames
     and read limits.
     """
+    from .cal.psfcal import build_sparse
     row = context.row("sparse", name)
     frames = context.frames("sparse", name)
     calibrations = context.calibrations(context.mjd(frames[0]))
@@ -695,6 +694,7 @@ def littrow(name: str, context: CalibrationContext) -> None:
     """Build the Littrow ghost mask of exposure ``name`` with the calibrations
     valid at its MJD.
     """
+    from .cal.littrow import build_littrow
     cmjd = context.load.cmjd(int(name))
     calibrations = context.calibrations(int(cmjd))
     build_littrow(
@@ -711,6 +711,7 @@ def littrow(name: str, context: CalibrationContext) -> None:
 @calibration_builder("psf")
 def psf(name: str, context: CalibrationContext) -> None:
     """Build the empirical PSF (apPSF/apEPSF) of exposure ``name``."""
+    from .cal.psfcal import build_psf
     calibrations = context.calibrations(context.mjd(name))
     build_psf(
         name, bpmid=calibrations.get("bpmid"),
@@ -730,6 +731,7 @@ def modelpsf(name: str, context: CalibrationContext) -> None:
     """Build model PSF ``name``, first making its sparse and PSF calibrations
     if needed (as makecal.pro).
     """
+    from .cal.psfcal import build_modelpsf
     row = context.row("modelpsf", name)
     # As makecal.pro: make the sparse and PSF calibrations first if needed
     from dataclasses import replace
@@ -763,6 +765,7 @@ def _selected_psf(context: CalibrationContext, calibrations):
 @calibration_builder("fpi")
 def fpi(name: str, context: CalibrationContext) -> None:
     """Build the FPI wavelength solution of exposure ``name`` (apWaveFPI)."""
+    from .cal.fpi import build_fpi
     calibrations = context.calibrations(context.mjd(name))
     psfid, model = _selected_psf(context, calibrations)
     build_fpi(
@@ -780,6 +783,7 @@ def persist(name: str, context: CalibrationContext) -> None:
     """Build persistence calibration ``name`` from the dark and flat in its
     row.
     """
+    from .cal.persistence import build_persist
     row = context.row("persist", name)
     cmjd = context.load.cmjd(int(name))
     calibrations = context.calibrations(int(cmjd))
@@ -824,6 +828,7 @@ def flux(name: str, context: CalibrationContext) -> None:
     """Build the flux (fiber throughput) calibration of dome flat ``name``
     (apFlux).
     """
+    from .cal.fluxcal import build_flux
     calibrations = context.calibrations(context.mjd(name))
     psfid, model = _selected_psf(context, calibrations)
     build_flux(
@@ -843,6 +848,7 @@ def response(name: str, context: CalibrationContext) -> None:
     """Build the absolute response calibration ``name`` for its blackbody
     temperature (apResponse).
     """
+    from .cal.fluxcal import build_response
     row = context.row("response", name)
     calibrations = context.calibrations(context.mjd(name))
     build_response(
@@ -858,6 +864,7 @@ def wave(name: str, context: CalibrationContext) -> None:
     """Build arc wavelength calibration ``name`` (apWave) from its listed
     frames or the single exposure.
     """
+    from .cal.wavecal import build_wave
     row = context.row("wave", name, required=False)
     if row is None:
         frames, output_name, row_psfid = [int(name)], str(name), None
@@ -887,6 +894,7 @@ def multiwave(name: str, context: CalibrationContext) -> None:
     first (MAKECAL,wave=...,/nofit); the combined fit skips exposures
     without an apLines file.
     """
+    from .cal.wavecal import build_multiwave, build_wave
     frames = context.frames("multiwave", name)
     # As mkmultiwave.pro: measure the arc lines of each exposure pair first
     # (MAKECAL,wave=...,/nofit). The combined fit (wave.wavecal) skips any
@@ -894,7 +902,7 @@ def multiwave(name: str, context: CalibrationContext) -> None:
     if context.clobber or not context.load.product_exists("multiwave", name):
         from dataclasses import replace
         from pathlib import Path
-        from .wavecal import _lines_file
+        from .cal.wavecal import _lines_file
         deps = replace(context, clobber=False, psfid=None)
         for index in range(0, len(frames), 2):
             pair = frames[index:index + 2]
@@ -928,6 +936,7 @@ def dailywave(name: str, context: CalibrationContext) -> None:
     """Build the daily wavelength solution of MJD ``name``
     (apWave-<chip>-<mjd>).
     """
+    from .cal.wavecal import build_dailywave
     mjd = int(name)
     calibrations = context.calibrations(mjd)
     psfid, model = _selected_psf(context, calibrations)
@@ -949,7 +958,7 @@ def dailylsf(name: str, context: CalibrationContext) -> None:
     reference LSF with each fiber's width updated from the FPI (or arcs) of
     the 7 nearest nights, as DailyWave.  See :mod:`.dailylsf`.
     """
-    from .dailylsf import build_dailylsf
+    from .cal.dailylsf import build_dailylsf
 
     mjd = int(name)
     refid = context.calibrations(mjd).get("lsf")
@@ -970,6 +979,7 @@ def dailylsf(name: str, context: CalibrationContext) -> None:
 @calibration_builder("telluric")
 def telluric(name: str, context: CalibrationContext) -> None:
     """Build the convolved telluric model calibration ``name`` (apTelluric)."""
+    from .cal.telluric import build_telluric
     build_telluric(
         name, apred=context.apred, telescope=context.telescope,
         clobber=context.clobber, unlock=context.unlock,
@@ -995,7 +1005,7 @@ def _lsf_fpiid(row) -> int:
     int
         The FPI exposure number, or 0 for an airglow-only fit.
     """
-    from ... import dailylsf_enabled
+    from .. import dailylsf_enabled
     if not dailylsf_enabled():
         return 0
     names = row.dtype.names if hasattr(row, "dtype") else tuple(row.keys())
@@ -1007,6 +1017,7 @@ def lsf(name: str, context: CalibrationContext) -> None:
     """Build LSF calibration ``name`` (apLSF), first making the multiwave and
     PSF calibrations it needs (as makecal.pro/mklsf.pro).
     """
+    from .cal.lsf import build_lsf
     row = context.row("lsf", name)
     frames = context.frames("lsf", name)
     calibrations = context.calibrations(context.mjd(frames[0]))

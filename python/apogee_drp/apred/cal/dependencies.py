@@ -14,7 +14,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
-from ..mkcal import getnums
+from .index import getnums
 
 __all__ = [
     "CalibrationNode",
@@ -159,7 +159,7 @@ def calibration_dependency_tree(
 
     See Also
     --------
-    apogee_drp.apred.cal.makecal.makecal : Build a product, with
+    apogee_drp.apred.makecal.makecal : Build a product, with
         ``dependencies=True`` to build its missing prerequisites.
 
     Examples
@@ -210,7 +210,7 @@ def calibration_dependency_tree(
             )
         calfile = os.path.join(drp_dir, "data", "cal", load.instrument + ".par")
 
-    from ..mkcal import readcal
+    from .index import readcal
 
     caldict = readcal(calfile)
     exists = (lambda node: apload_exists(load, node)) if check_exists else None
@@ -426,7 +426,7 @@ class CalibrationDependencyResolver:
     """Work out which calibrations each calibration product needs.
 
     The rules here mirror what each builder in
-    :mod:`apogee_drp.apred.cal.makecal` looks up, so that the whole graph
+    :mod:`apogee_drp.apred.makecal` looks up, so that the whole graph
     can be known before anything is built.  For each product, the
     prerequisites are either named in its master calibration row (e.g. a
     BPM's ``darkid`` and ``flatid``) or are the calibrations valid at the

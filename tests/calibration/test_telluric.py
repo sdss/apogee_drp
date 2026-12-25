@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import telluric
 from apogee_drp.apred.cal import utils as cal_utils
 
@@ -372,7 +372,7 @@ def test_build_telluric_clears_lock_on_failure(monkeypatch, tmp_path):
 def test_makecal_telluric_dispatches_current_builder(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_telluric",
+        "apogee_drp.apred.cal.telluric.build_telluric",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},

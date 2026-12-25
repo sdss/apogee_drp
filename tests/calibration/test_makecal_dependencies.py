@@ -1,4 +1,4 @@
-from apogee_drp.apred.cal import makecal as makecal_module
+from apogee_drp.apred import makecal as makecal_module
 from apogee_drp.apred.cal.dependencies import CalibrationGraph, CalibrationNode
 
 

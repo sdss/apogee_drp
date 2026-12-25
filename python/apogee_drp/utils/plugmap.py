@@ -5,7 +5,6 @@ import yaml
 from dlnpyutils import utils as dln,coords
 from apogee_drp.utils import spectra,yanny,apload
 from apogee_drp.plan import mkslurm
-from apogee_drp.apred import mkcal
 from sdss_access.path import path
 from astropy.io import fits
 from . import bitmask as bmask

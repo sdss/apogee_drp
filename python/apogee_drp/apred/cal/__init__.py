@@ -1,12 +1,12 @@
-"""APOGEE calibration builders: the Python version of IDL ``makecal``.
+"""APOGEE calibration builders: the code behind :mod:`apogee_drp.apred.makecal`.
 
-The command-line ``makecal`` script calls :func:`makecal.makecal`, which
-builds one calibration product with the builder registered for its type.
-The modules, by group:
+The command-line ``makecal`` script calls
+:func:`apogee_drp.apred.makecal.makecal`, the Python version of IDL
+``makecal``.  It builds one calibration product with the builder
+registered for its type; the builders and their helpers are the modules
+of this package, by group:
 
 Orchestration
-    :mod:`.makecal`        the builder registry, :func:`~.makecal.makecal`
-                           and the ID=1 batch mode
     :mod:`.dependencies`   which calibrations each product needs
     :mod:`.index`          reading the master calibration file
                            (``readcal``, ``getcal``, ``getnums``)
@@ -35,12 +35,12 @@ Plots and web pages
 Generic numerics are in :mod:`apogee_drp.utils.numerics`.
 """
 
-from .detector import aplincorr
+# Only the light master-file readers are imported here, so that
+#  ``import apogee_drp.apred.cal.index`` does not load the builders.
 from .index import getcal, getnums, readcal, readcalstr
 
 
 __all__ = [
-    "aplincorr",
     "getcal",
     "getnums",
     "readcal",

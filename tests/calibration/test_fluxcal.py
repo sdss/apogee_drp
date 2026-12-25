@@ -8,7 +8,7 @@ from astropy.io import fits
 
 from apogee_drp.apred.cal import fluxcal
 from apogee_drp.utils import spectra
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
 
 
@@ -420,7 +420,7 @@ def test_response_requires_wave_and_temperature():
 def test_makecal_flux_dispatches_current_builder(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_flux",
+        "apogee_drp.apred.cal.fluxcal.build_flux",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},
@@ -438,7 +438,7 @@ def test_makecal_flux_dispatches_current_builder(monkeypatch, tmp_path):
 def test_makecal_response_dispatches_current_builder(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_response",
+        "apogee_drp.apred.cal.fluxcal.build_response",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},

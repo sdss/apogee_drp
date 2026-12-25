@@ -8,7 +8,7 @@ from numpy.lib import recfunctions as rfn
 
 from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,plan,email,info,slurm as slrm,bitmask
-from ..apred import mkcal,calplots,qa,monitor
+from ..apred import makecal,calplots,qa,monitor
 from ..apred.cal.dependencies import calibration_dependency_tree
 from ..database import apogeedb
 from .. import dailylsf_enabled
@@ -1956,8 +1956,8 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
 
     # Read in the master calibration index
     caldir = os.environ['APOGEE_DRP_DIR']+'/data/cal/'
-    caldictn = mkcal.readcal(caldir+'apogee-n.par')
-    caldicts = mkcal.readcal(caldir+'apogee-s.par')
+    caldictn = makecal.readcal(caldir+'apogee-n.par')
+    caldicts = makecal.readcal(caldir+'apogee-s.par')
     
     # Symbolic links to another version
     if linkvers:
@@ -2055,7 +2055,7 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
                 # Fiber
                 elif d=='fiber':
                     # Create symlinks for all the fiber cal files, PSF, EPSF, ETrace
-                    caldict = mkcal.readcal(caldir+obs+'.par')
+                    caldict = makecal.readcal(caldir+obs+'.par')
                     fiberdict = caldict['fiber']
                     for f in fiberdict['name']:
                         epsffiles = glob(srcdir+'/'+prefix+'EPSF-?-'+f+'.fits')
@@ -2137,7 +2137,7 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
     # Read in the master calibration index
     caldir = os.environ['APOGEE_DRP_DIR']+'/data/cal/'
     calfile = caldir+load.instrument+'.par'
-    allcaldict = mkcal.readcal(calfile)
+    allcaldict = makecal.readcal(calfile)
 
     # Make calibration frames: darks, waves, LSFs
     
@@ -2982,7 +2982,7 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
                 psfid = qtzinfo['num'][bestind]
                 cmd1 += ' --psf '+str(psfid)
             # Use modelpsf, if possible
-            caldata1 = mkcal.getcal(calfile,mjd,verbose=False)
+            caldata1 = makecal.getcal(calfile,mjd,verbose=False)
             if caldata1.get('modelpsf') is not None:
                 cmd1 += ' --modelpsf '+str(caldata1['modelpsf'])
             cmd1 += ' --wave '+str(name)+' --unlock'
@@ -3683,7 +3683,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
                         logger.info(str(m)+' No exposures for MJD')
                         calinfo['num'][j] = 0
                         continue
-                    caldata = mkcal.getcal(calfile,m,verbose=False)
+                    caldata = makecal.getcal(calfile,m,verbose=False)
                     if caldata['lsf'] is None:
                         logger.info(str(m)+' No reference LSF calibration')
                         calinfo['num'][j] = 0
@@ -3717,7 +3717,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
                         logger.info(str(m)+' No exposures')
                         calinfo['num'][j] = ''
                         continue
-                    caldata = mkcal.getcal(calfile,m,verbose=False)
+                    caldata = makecal.getcal(calfile,m,verbose=False)
                     lsfid = caldata['lsf']
                     if lsfid is None:
                         logger.info(str(m)+' No LSF calibration file')
@@ -4768,7 +4768,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
             # Get MJDs from master calibration library file
             caldir = os.environ['APOGEE_DRP_DIR']+'/data/cal/'
             calfile = caldir+instrument+'.par'
-            allcaldict = mkcal.readcal(calfile)
+            allcaldict = makecal.readcal(calfile)
             sparsegriddict = allcaldict.get('sparsegrid')
             if sparsegriddict is None:
                 print('No sparsegrid information found in '+calfile)

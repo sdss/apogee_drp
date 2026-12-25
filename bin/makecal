@@ -24,7 +24,7 @@ What it does
    wave, multiwave and lsf an ID of 1 means every entry of that type in
    the master calibration file (only those taken on ``--mjd``, and every
    ``--nskip``-th one), as in IDL makecal.pro.
-2. Builds them with the Python makecal (apogee_drp.apred.cal.makecal),
+2. Builds them with the Python makecal (apogee_drp.apred.makecal),
    or with the IDL makecal.pro if ``--idl`` is given.  A product whose
    files all exist is skipped unless ``--clobber``.
 3. Checks that every product's files exist (ApLoad.product_exists) and
@@ -108,7 +108,7 @@ if __name__ == '__main__' :
     # 2) Work out which products to make
     #------------------------------------------------------------------
     # The product options, and the calibration type each one is in the
-    #  Python makecal (apogee_drp.apred.cal.makecal.makecal)
+    #  Python makecal (apogee_drp.apred.makecal.makecal)
     PYTHON_TYPES = {'det':'detector','dark':'dark','flat':'flat','bpm':'bpm',
                     'fiber':'fiber','sparse':'sparse','littrow':'littrow',
                     'persist':'persist','response':'response','psf':'psf',
@@ -154,7 +154,7 @@ if __name__ == '__main__' :
     built = {}     # product option -> names that were made (for the checks)
     if not args.idl:
         # Python makecal.  The options passed to every build:
-        from apogee_drp.apred.cal import makecal as pymakecal
+        from apogee_drp.apred import makecal as pymakecal
         opts = dict(apred=args.vers,telescope=args.telescope,clobber=flagset('clobber'),
                     unlock=flagset('unlock'),verbose=True,full=flagset('full'))
         if calfile is not None:
@@ -222,7 +222,7 @@ if __name__ == '__main__' :
                 # ... for an IDL ID=1 run (or a Python batch that failed
                 #  before returning), the entries of the master file ...
                 try:
-                    from apogee_drp.apred.cal import makecal as pymakecal
+                    from apogee_drp.apred import makecal as pymakecal
                     ctx = pymakecal._context_from_arguments(
                         args.vers,args.telescope,
                         {'calfile':calfile} if calfile is not None else {})

@@ -1926,7 +1926,7 @@ def ap3d(
         if load_factory is None:
             load_factory = _apload.ApLoad
     if make_calibrations and calibration_builder is None:
-        from apogee_drp.apred.cal.makecal import makecal
+        from apogee_drp.apred.makecal import makecal
 
         calibration_builder = makecal
 

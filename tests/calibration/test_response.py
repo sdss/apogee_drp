@@ -7,7 +7,7 @@ import pytest
 from astropy.io import fits
 
 from apogee_drp.apred.cal import fluxcal
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
 
 CHIPS = ("a", "b", "c")
@@ -129,10 +129,10 @@ def test_nonfinite_response_is_rejected_and_lock_cleared(monkeypatch, tmp_path):
 def test_makecal_response_calls_only_response_builder(monkeypatch, tmp_path):
     response_calls, flux_calls = [], []
     monkeypatch.setattr(
-        makecal, "build_response",
+        "apogee_drp.apred.cal.fluxcal.build_response",
         lambda *args, **kwargs: response_calls.append((args, kwargs)))
     monkeypatch.setattr(
-        makecal, "build_flux",
+        "apogee_drp.apred.cal.fluxcal.build_flux",
         lambda *args, **kwargs: flux_calls.append((args, kwargs)))
     monkeypatch.setattr(
         makecal.CalibrationContext, "row",

@@ -60,10 +60,10 @@ apogee\_drp.apred.lsf module
    :undoc-members:
    :show-inheritance:
 
-apogee\_drp.apred.mkcal module
-------------------------------
+apogee\_drp.apred.makecal module
+--------------------------------
 
-.. automodule:: apogee_drp.apred.mkcal
+.. automodule:: apogee_drp.apred.makecal
    :members:
    :undoc-members:
    :show-inheritance:

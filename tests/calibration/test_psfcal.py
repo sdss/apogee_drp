@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import psfcal
 from apogee_drp.apred.cal import utils as cal_utils
 
@@ -355,7 +355,7 @@ def test_build_modelpsf_clears_lock_on_failure(monkeypatch, tmp_path):
 def test_makecal_modelpsf_dispatches_builder(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_modelpsf",
+        "apogee_drp.apred.cal.psfcal.build_modelpsf",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},
@@ -374,7 +374,7 @@ def test_makecal_modelpsf_dispatches_builder(monkeypatch, tmp_path):
 
 def test_makecal_modelpsf_builds_missing_sparse_and_psf_first(monkeypatch, tmp_path):
     order = []
-    monkeypatch.setattr(makecal, "build_modelpsf",
+    monkeypatch.setattr("apogee_drp.apred.cal.psfcal.build_modelpsf",
                         lambda *args, **kwargs: order.append("modelpsf"))
     monkeypatch.setattr(makecal, "sparse",
                         lambda name, ctx: order.append(("sparse", name, ctx.clobber)))

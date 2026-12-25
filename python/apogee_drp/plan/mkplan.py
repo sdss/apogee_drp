@@ -14,7 +14,7 @@ except ImportError:
 
 from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,utils,info
-from ..apred import mkcal
+from ..apred import makecal
 from .. import dailylsf_enabled
 from . import mkslurm,check
 from sdss_access.path import path
@@ -553,7 +553,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
         fix0 = fixfiberid
     else:
         fix0 = None
-    caldata = mkcal.getcal(calfile,mjd)
+    caldata = makecal.getcal(calfile,mjd)
     if fix0 is not None:
         caldata['fixfiber'] = fix0
 

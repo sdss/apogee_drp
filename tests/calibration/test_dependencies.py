@@ -123,9 +123,9 @@ def test_roots_for_mjds_selects_only_overlapping_products():
 
 
 def test_public_function_plans_range(monkeypatch, tmp_path):
-    from apogee_drp.apred import mkcal
+    from apogee_drp.apred.cal import index
 
-    monkeypatch.setattr(mkcal, "readcal", lambda filename: sample_caldict())
+    monkeypatch.setattr(index, "readcal", lambda filename: sample_caldict())
     graph = calibration_dependency_tree(
         12,
         13,
