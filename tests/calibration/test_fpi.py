@@ -79,17 +79,15 @@ def test_fpi_exposures_requires_columns():
 
 
 def test_select_library_psf(monkeypatch):
-    import apogee_drp.apred.cal.getpsfcal as module
     calls = []
-    monkeypatch.setattr(module, "getpsfcal",
+    monkeypatch.setattr(fv, "getpsfcal",
                         lambda *args, **kwargs: calls.append((args, kwargs)) or 55)
     assert fv._select_library_psf(123, mjd=60000, telescope="apo25m") == 55
     assert calls[0][1]["psflibrary"] is True
 
 
 def test_select_library_psf_requires_result(monkeypatch):
-    import apogee_drp.apred.cal.getpsfcal as module
-    monkeypatch.setattr(module, "getpsfcal", lambda *args, **kwargs: -1)
+    monkeypatch.setattr(fv, "getpsfcal", lambda *args, **kwargs: -1)
     with pytest.raises(RuntimeError, match="No library PSF"):
         fv._select_library_psf(123, mjd=60000, telescope="apo25m")
 

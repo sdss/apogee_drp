@@ -15,12 +15,9 @@ from astropy.io import fits
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
-from .aplincorr import aplincorr
-from .getrn import fowler_sample, getrn, rnhtml
-from .noise import noise
 from ... import datamodel as dm
 from ...datamodel.calibration import Detector
-from ...utils import apload, apzip, lock, utils
+from ...utils import apload, apzip, lock, numerics, utils
 from .utils import file_build_lock, product_build_lock
 
 __all__ = ["LINEARITY_DTYPE", "aplincorr", "build_detector",
@@ -433,3 +430,360 @@ def build_detector(detid: int, *, linid: int | None = None,
             print("elapsed: %0.1f sec." % (time.time()-start))
 
         return
+
+
+# ----------------------------------------------------------------------
+# Linearity correction (IDL aplincorr), formerly aplincorr.py
+# ----------------------------------------------------------------------
+
+def aplincorr(slice_in, lindata, *, legacy=False):
+    """Correct one row of a ramp for detector non-linearity (IDL ``aplincorr``).
+
+    For each of the 4 readout channels (512 columns each), the counts
+    since reset are estimated for every read r >= 2 as
+    (read r - read 1) x (r+1)/(r-1), the same estimate used to measure
+    the linearity (:func:`~.detector.sample_linearity`).  The correction
+    factor is c0 + c1*counts + c2*counts**2 + ..., using that channel's
+    coefficients; reads 0 and 1 use the factor of read 2.  Every read is
+    divided by its factor.
+
+    Parameters
+    ----------
+    slice_in : array-like, shape (2048, nreads)
+        One detector row (2048 columns) of the raw ramp, reads along the
+        second axis.  At least 3 reads.
+    lindata : array-like, shape (4, ncoeff)
+        Linearity coefficients for each channel, constant first (the
+        LINEARITY CORRECTION extension of an apDetector file, transposed).
+    legacy : bool, optional, keyword-only
+        Reproduce the IDL bug that only corrects read 0 (``slice_out
+        [0:2047]`` addresses the first column in IDL).  Default False:
+        correct every read.
+
+    Returns
+    -------
+    corrected : ndarray of float, shape (2048, nreads)
+        The corrected row.
+
+    Raises
+    ------
+    ValueError
+        If the shapes are wrong or there are fewer than 3 reads.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> ramp = np.tile(np.arange(5.0) * 1000, (2048, 1))
+    >>> lin = np.tile([1.0, 0.0, 0.0], (4, 1))       # no correction
+    >>> np.allclose(aplincorr(ramp, lin), ramp)
+    True
+    """
+    data = np.asarray(slice_in)
+    coef = np.asarray(lindata)
+    if data.ndim != 2 or data.shape[0] != 2048:
+        raise ValueError("slice_in must have shape (2048, nreads)")
+    if data.shape[1] < 3:
+        raise ValueError("aplincorr requires at least three reads")
+    if coef.ndim != 2 or coef.shape[0] != 4:
+        raise ValueError("lindata must have shape (4, ncoeff)")
+
+    work = data.astype(np.result_type(data, coef, np.float32), copy=False)
+    corr = np.empty_like(work)
+    nreads = work.shape[1]
+
+    for quadrant in range(4):
+        slc = slice(512 * quadrant, 512 * (quadrant + 1))
+        level = work[slc].copy()
+        reads = np.arange(2, nreads)
+        level[:, reads] = (
+            (level[:, reads] - level[:, [1]])
+            * (reads + 1.0)[None, :]
+            / (reads - 1.0)[None, :]
+        )
+        level[~np.isfinite(level)] = 0.0
+
+        qcorr = np.full_like(level, coef[quadrant, 0])
+        term = level.copy()
+        for power in range(1, coef.shape[1]):
+            qcorr += coef[quadrant, power] * term
+            term *= level
+        qcorr[:, :2] = qcorr[:, [2]]
+        corr[slc] = qcorr
+
+    out = work.copy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if legacy:
+            out[:, 0] = work[:, 0] / corr[:, 0]
+        else:
+            out = work / corr
+    return out
+
+
+# ----------------------------------------------------------------------
+# Read noise from pairs of darks (IDL getrn, rnhtml), formerly getrn.py
+# ----------------------------------------------------------------------
+
+def fowler_sample(cube, nfowler):
+    """Turn a ramp into one image of total counts.
+
+    Parameters
+    ----------
+    cube : array-like, shape (ny, nx, nread)
+        The ramp, reads along the last axis.
+    nfowler : int
+        0: up-the-ramp, the least-squares slope through all reads times
+        (nread - 1).  m >= 1: Fowler sampling, the mean of the last m
+        reads minus the mean of the first m reads.
+
+    Returns
+    -------
+    image : ndarray of float, shape (ny, nx)
+        Total counts over the ramp.
+
+    Raises
+    ------
+    ValueError
+        If ``cube`` is not 3-D or ``2*nfowler > nread``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> cube = np.broadcast_to(np.arange(10.0), (2, 2, 10))
+    >>> fowler_sample(cube, 0)[0, 0], fowler_sample(cube, 2)[0, 0]
+    (9.0, 8.0)
+    """
+    cube = np.asarray(cube, dtype=float)
+    if cube.ndim != 3:
+        raise ValueError("cube must have shape (ny, nx, nread)")
+    nread = cube.shape[-1]
+    if nfowler == 0:
+        # Equally spaced up-the-ramp least-squares slope, scaled to total counts.
+        x = np.arange(nread, dtype=float)
+        weights = x - x.mean()
+        return np.tensordot(cube, weights, axes=(-1, 0)) / np.sum(
+            weights**2
+        ) * (nread - 1)
+    m = int(nfowler)
+    if m < 1 or 2 * m > nread:
+        raise ValueError("invalid Fowler sample count")
+    return np.mean(cube[..., -m:], axis=-1) - np.mean(cube[..., :m], axis=-1)
+
+
+def getrn(cubes1, cubes2, *, max_reads=47):
+    """Measure the read noise of each chip and readout channel from two darks.
+
+    Python version of IDL ``getrn.pro``.  For each chip, each of 6
+    sampling modes (up-the-ramp, then Fowler 1-5) and each of the 4
+    readout channels (512 columns, using columns 5-507 of the channel and
+    rows 10-2040), it measures:
+
+    - rn1: robust scatter (MAD-based) of the second exposure's image.
+    - rn2: robust scatter of the difference of the two images / sqrt(2),
+      which removes fixed patterns.  This is the usual read noise.
+    - rn1corr, rn2corr: rn1 and rn2 times sqrt(m*n*(n+1) / (12*(n-1))),
+      the factor that converts the noise of the sampled image to the
+      single-read noise for m samples at each of n points.
+    - rn3 (Fowler 1 only): robust scatter of read-to-read differences
+      / sqrt(2).
+
+    Parameters
+    ----------
+    cubes1, cubes2 : sequence of 3 array-like
+        Two dark exposures, each chips a, b, c, as ramps of shape
+        (ny, nx, nread).
+    max_reads : int, optional, keyword-only
+        Use only the first ``max_reads`` reads, as IDL does.  Default 47.
+
+    Returns
+    -------
+    rnlog : structured ndarray, 3 rows (one per chip)
+        Fields ``n`` and ``m`` (6,): the sampling points and samples per
+        point of each mode; ``rn1``, ``rn1corr``, ``rn2``, ``rn2corr``,
+        ``rn3``, ``rn4`` (4, 6): noise in DN per channel and mode.
+        ``rn4`` is not filled (0), as in IDL.
+
+    Raises
+    ------
+    ValueError
+        If there are not three chips per exposure or a pair of cubes does
+        not have the same 3-D shape.
+    """
+    if len(cubes1) != 3 or len(cubes2) != 3:
+        raise ValueError("cubes1 and cubes2 must each contain three chips")
+    dtype = [
+        ("n", "i2", (6,)),
+        ("m", "i2", (6,)),
+        ("rn1", "f4", (4, 6)),
+        ("rn1corr", "f4", (4, 6)),
+        ("rn2", "f4", (4, 6)),
+        ("rn2corr", "f4", (4, 6)),
+        ("rn3", "f4", (4, 6)),
+        ("rn4", "f4", (4, 6)),
+    ]
+    result = np.zeros(3, dtype=dtype)
+
+    for ichip, (first, second) in enumerate(zip(cubes1, cubes2)):
+        first = np.asarray(first, dtype=float)[..., :max_reads]
+        second = np.asarray(second, dtype=float)[..., :max_reads]
+        if first.shape != second.shape or first.ndim != 3:
+            raise ValueError("paired cubes must have identical 3-D shapes")
+        nreads = first.shape[-1]
+        for sampling in range(6):
+            m = 1 if sampling == 0 else sampling
+            n = nreads if sampling == 0 else 2
+            result["m"][ichip, sampling] = m
+            result["n"][ichip, sampling] = n
+            image1 = fowler_sample(first, sampling)
+            image2 = fowler_sample(second, sampling)
+            correction = np.sqrt(m * n * (n + 1.0) / (12.0 * (n - 1.0)))
+
+            for quadrant in range(4):
+                x0 = quadrant * 512 + 5
+                x1 = min((quadrant + 1) * 512 - 4, first.shape[1])
+                y0, y1 = 10, min(2041, first.shape[0])
+                if x0 >= x1 or y0 >= y1:
+                    continue
+                section2 = image2[y0:y1, x0:x1]
+                difference = image1[y0:y1, x0:x1] - section2
+                rn1 = numerics.mad(section2)
+                rn2 = numerics.mad(difference) / np.sqrt(2.0)
+                result["rn1"][ichip, quadrant, sampling] = rn1
+                result["rn1corr"][ichip, quadrant, sampling] = rn1 * correction
+                result["rn2"][ichip, quadrant, sampling] = rn2
+                result["rn2corr"][ichip, quadrant, sampling] = rn2 * correction
+                if sampling == 1:
+                    reads = first[y0:y1, x0:x1]
+                    result["rn3"][ichip, quadrant, sampling] = (
+                        numerics.mad(np.diff(reads, axis=-1)) / np.sqrt(2.0)
+                    )
+    return result
+
+
+def rnhtml(rn_tables, outfile):
+    """Write a web page table of read-noise measurements (IDL ``rnhtml``).
+
+    Parameters
+    ----------
+    rn_tables : iterable of (str, structured ndarray)
+        Pairs of a label (e.g. the exposure pair) and the :func:`getrn`
+        result.  One table row per label and chip, with the ``rn2`` value
+        of every sampling mode and channel.
+    outfile : str or Path
+        HTML file to write.  Its directory is created if needed.
+
+    Returns
+    -------
+    outfile : Path
+        The file written.
+    """
+    from pathlib import Path
+
+    rows = [
+        "<html><body>",
+        "Readout noise is given in DN (as measured)",
+        "<table border='2'><tr><th>File</th><th>Chip</th>",
+    ]
+    rows.extend(
+        f"<th>FS {fs}, Q{quad}</th>"
+        for fs in range(6)
+        for quad in range(4)
+    )
+    rows.append("</tr>")
+    for name, table in rn_tables:
+        for chip in range(3):
+            rows.append(f"<tr><td>{name}</td><td>{chip}</td>")
+            rows.extend(
+                f"<td>{table['rn2'][chip, quad, fs]:.2f}</td>"
+                for fs in range(6)
+                for quad in range(4)
+            )
+            rows.append("</tr>")
+    rows.append("</table></body></html>")
+    outfile = Path(outfile)
+    outfile.parent.mkdir(parents=True, exist_ok=True)
+    outfile.write_text("".join(rows), encoding="utf-8")
+    return outfile
+
+
+# ----------------------------------------------------------------------
+# Photon-transfer analysis (IDL noise.pro), formerly noise.py
+# ----------------------------------------------------------------------
+
+def noise(stack, error=None, *, bad=None, bins=40):
+    """Measure the pixel variance as a function of signal (photon transfer).
+
+    From repeated exposures of the same scene (e.g. flats), the mean and
+    variance of each pixel are computed across exposures.  Pixels are
+    then binned by mean signal and the median variance in each bin is
+    found.  For a Poisson-limited detector, variance = signal / gain +
+    read noise**2, so the slope gives the gain.  Optionally the pipeline
+    errors are binned the same way, to check them.
+
+    Parameters
+    ----------
+    stack : array-like, shape (nimage, ny, nx)
+        Repeated images, at least 2.
+    error : array-like, shape (nimage, ny, nx), optional
+        Pipeline 1-sigma errors of the images.  Default None.
+    bad : array-like of bool, shape (ny, nx), optional, keyword-only
+        True for pixels to leave out.  Default None.
+    bins : int or array-like, optional, keyword-only
+        Number of logarithmic bins between the 1st and 99th percentile of
+        the mean signal, or the bin edges.  Default 40.
+
+    Returns
+    -------
+    result : dict
+        Arrays with one value per bin: ``"signal"`` (median mean signal),
+        ``"variance"`` (median variance across images),
+        ``"difference_variance"`` (median of (image0 - image1)**2 / 2,
+        which is insensitive to fixed patterns), ``"npix"`` (pixels in
+        the bin) and, if ``error`` is given, ``"model_variance"``
+        (median of the pipeline error**2).  Also ``"edges"``, the bin
+        edges.  Empty bins are NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``stack`` is not 3-D with at least 2 images, or ``error`` has a
+        different shape.
+    """
+    data = np.asarray(stack, dtype=float)
+    if data.ndim != 3 or data.shape[0] < 2:
+        raise ValueError("stack must be (nimage, ny, nx) with nimage >= 2")
+    mean = np.nanmean(data, axis=0)
+    variance = np.nanvar(data, axis=0, ddof=1)
+    diff_variance = (data[0] - data[1]) ** 2 / 2.0
+    good = np.isfinite(mean) & np.isfinite(variance) & (mean > 0)
+    if bad is not None:
+        good &= ~np.asarray(bad, dtype=bool)
+    if np.isscalar(bins):
+        lo, hi = np.nanpercentile(mean[good], [1, 99])
+        edges = np.geomspace(max(lo, np.finfo(float).tiny), hi, int(bins) + 1)
+    else:
+        edges = np.asarray(bins, dtype=float)
+    index = np.digitize(mean, edges) - 1
+    output = {name: np.full(len(edges) - 1, np.nan) for name in
+              ("signal", "variance", "difference_variance")}
+    output["npix"] = np.zeros(len(edges) - 1, dtype=int)
+    if error is not None:
+        errors = np.asarray(error, dtype=float)
+        if errors.shape != data.shape:
+            raise ValueError("error must have the same shape as stack")
+        model_variance = np.nanmedian(errors**2, axis=0)
+        output["model_variance"] = np.full(len(edges) - 1, np.nan)
+    for i in range(len(edges) - 1):
+        selected = good & (index == i)
+        output["npix"][i] = selected.sum()
+        if selected.any():
+            output["signal"][i] = np.nanmedian(mean[selected])
+            output["variance"][i] = np.nanmedian(variance[selected])
+            output["difference_variance"][i] = np.nanmedian(
+                diff_variance[selected]
+            )
+            if error is not None:
+                output["model_variance"][i] = np.nanmedian(
+                    model_variance[selected]
+                )
+    output["edges"] = edges
+    return output

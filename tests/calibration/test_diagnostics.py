@@ -8,7 +8,7 @@ from apogee_drp.apred.cal.diagnostics import (
     flathtml,
     flatplot,
 )
-from apogee_drp.apred.cal.getrn import rnhtml
+from apogee_drp.apred.cal.detector import rnhtml
 
 
 def test_flatplot_writes_nonempty_jpeg(tmp_path):

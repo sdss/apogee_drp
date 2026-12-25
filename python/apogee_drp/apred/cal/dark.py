@@ -16,8 +16,7 @@ from ...utils import apload, numerics, utils
 from ...utils import provenance
 from .. import ap3d
 from .utils import product_build_lock
-from .darkhtml import darkhtml
-from .darkplot import darkplot
+from .diagnostics import darkhtml, darkplot
 
 
 CHIPS = ("a", "b", "c")

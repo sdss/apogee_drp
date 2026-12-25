@@ -1,17 +1,11 @@
 """Tests for calibration selection and command wrappers."""
 
-from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
-from apogee_drp.apred.cal.getpsfcal import _parse_psflibrary, getpsfcal
-from apogee_drp.apred.cal.makehist import makehist
-from apogee_drp.apred.cal.run_multi_apwavecal import (
-    build_multiwave_lines,
-    run_multi_apwavecal,
-)
+from apogee_drp.apred.cal.fpi import _parse_psflibrary, getpsfcal
+from apogee_drp.apred.legacy.makehist import makehist
 
 
 def test_parse_psflibrary_result():
@@ -116,42 +110,3 @@ def test_makehist_adds_dark_and_clobber():
     command = calls[0][0][0]
     assert command[-3:] == ["--darkid", "12345678", "--clobber"]
     assert ["--darkid", "12345678"] == command[4:6]
-
-
-def test_build_multiwave_lines_groups_by_days_and_count():
-    wave_ids = [10000001, 10000002, 10000003, 10000004]
-    mjds = [56000, 56003, 56020, 56021]
-    psfs = {10000001: 90000001, 10000003: 90000003}
-    lines = build_multiwave_lines(
-        wave_ids, mjds, psfs, shutdown_mjds=(55900, 56100),
-        max_days=10, max_solutions=10,
-    )
-    assert len(lines) == 2
-    assert "10000001,10000002" in lines[0]
-    assert "10000003,10000004" in lines[1]
-
-
-def test_build_multiwave_lines_obeys_max_solutions():
-    ids = np.arange(10000001, 10000007)
-    dates = np.arange(56000, 56006)
-    psfs = {int(value): 9 for value in ids}
-    lines = build_multiwave_lines(
-        ids, dates, psfs, shutdown_mjds=(55900, 56100),
-        max_solutions=2, max_days=30,
-    )
-    assert len(lines) == 3
-
-
-def test_build_multiwave_lines_skips_group_without_psf():
-    assert build_multiwave_lines(
-        [10000001], [56000], {}, shutdown_mjds=(55900, 56100)
-    ) == []
-
-
-def test_run_multi_apwavecal_writes_lines(tmp_path):
-    outfile = tmp_path / "mwave.par"
-    lines = run_multi_apwavecal(
-        [10000001, 10000002], [56000, 56001], {10000001: 90000001},
-        shutdown_mjds=(55900, 56100), outfile=outfile,
-    )
-    assert outfile.read_text().splitlines() == lines

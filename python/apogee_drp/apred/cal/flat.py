@@ -16,8 +16,7 @@ from ...utils import numerics
 from .. import ap3d
 from ...utils.numerics import nan_uniform_filter, safe_divide
 from .utils import product_build_lock
-from .flathtml import flathtml
-from .flatplot import flatplot
+from .diagnostics import flathtml, flatplot
 
 
 CHIPS = ("a", "b", "c")

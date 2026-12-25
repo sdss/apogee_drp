@@ -4,7 +4,6 @@ import numpy as np
 
 from apogee_drp.apred.cal.detector import aplincorr, fowler_sample
 from apogee_drp.apred.cal.index import readcalstr
-from apogee_drp.apred.cal.flatsmooth import flatsmooth
 from apogee_drp.utils.numerics import robust_slope
 
 
@@ -45,10 +44,3 @@ def test_fowler_sample():
     cube = np.arange(6.0)[None, None, :]
     np.testing.assert_allclose(fowler_sample(cube, 2), [[4.0]])
     np.testing.assert_allclose(fowler_sample(cube, 0), [[5.0]])
-
-
-def test_flatsmooth_plane():
-    yy, xx = np.indices((128, 128))
-    plane = 0.8 + xx * 1e-3 + yy * 2e-3
-    smooth = flatsmooth(plane, xstep=16, ystep=16, xbin=31, ybin=31)
-    np.testing.assert_allclose(smooth, plane, atol=2e-6)

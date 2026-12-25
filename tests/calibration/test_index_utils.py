@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 
 from apogee_drp.apred.cal.index import readcalstr
-from apogee_drp.apred.cal.flatsmooth import flatsmooth
 from apogee_drp.utils.numerics import robust_slope
 
 
@@ -86,48 +85,3 @@ def test_robust_slope_rejects_too_few_points():
         robust_slope([1, 2, 3], [2, 4, 6])
 
 
-def test_flatsmooth_recovers_plane_to_numerical_precision():
-    yy, xx = np.indices((128, 160))
-    plane = 0.7 + 1e-3 * xx - 7e-4 * yy
-    result = flatsmooth(plane, xstep=16, ystep=16, xbin=31, ybin=31)
-    np.testing.assert_allclose(result, plane, atol=2e-6)
-
-
-def test_flatsmooth_rejects_outliers():
-    yy, xx = np.indices((128, 128))
-    plane = 0.9 + 2e-4 * xx + 3e-4 * yy
-    corrupted = plane.copy()
-    corrupted[30:35, 50:55] = 100
-    result = flatsmooth(corrupted, xstep=16, ystep=16, xbin=31, ybin=31)
-    assert np.nanmedian(np.abs(result - plane)) < 1e-4
-
-
-def test_flatsmooth_ignores_values_outside_valid_range():
-    yy, xx = np.indices((96, 96))
-    plane = 0.8 + 1e-3 * xx
-    image = plane.copy()
-    image[:10] = 0
-    image[-10:] = 2
-    result = flatsmooth(
-        image, xstep=16, ystep=16, xbin=31, ybin=31, lobad=0.1, hibad=1.5
-    )
-    np.testing.assert_allclose(result[20:-20], plane[20:-20], atol=2e-4)
-
-
-def test_flatsmooth_rejects_non_image():
-    with pytest.raises(ValueError, match="two-dimensional"):
-        flatsmooth(np.ones(10))
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"xstep": 0}, {"ystep": 0}, {"xbin": 0}, {"ybin": -1}],
-)
-def test_flatsmooth_rejects_invalid_window_parameters(kwargs):
-    with pytest.raises(ValueError, match="positive"):
-        flatsmooth(np.ones((32, 32)), **kwargs)
-
-
-def test_flatsmooth_rejects_insufficient_valid_regions():
-    with pytest.raises(ValueError, match="not enough"):
-        flatsmooth(np.zeros((32, 32)), xstep=16, ystep=16)

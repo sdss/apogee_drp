@@ -21,6 +21,7 @@ Module                What it was
 ``rvcomp``            RV assessment across fields and visits
 ``rvgrid``            Build a synthetic grid for RVs (``mkgrid``)
 ``oldcal``            Old cal-par and dark/flat plot helpers (see ``apred.cal``)
+``makehist``          Run the ``makehist`` dark-histogram command for a night
 ``apquick_utah``      Quick-look reduction runs at Utah
 ``lsfmap``            LSF parameter maps and plots
 ``through``           Throughput plot
