@@ -247,9 +247,7 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
     rate[~np.isfinite(rate)] = 0.0
 
     # MEDFILT2D(slice, 7, DIM=2) filters along the read dimension.
-    dark = np.moveaxis(dark, 0, -1)
-    dark = numerics.idl_median_filter_1d(dark, 7, edge_copy=False)
-    dark = np.moveaxis(dark, -1, 0)
+    dark = numerics.idl_medfilt2d(dark, 7, axis=0)
 
     negative = dark < -10
     nneg = int(np.count_nonzero(negative))

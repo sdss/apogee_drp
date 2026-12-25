@@ -223,55 +223,6 @@ class TestSmallNumericalHelpers:
 
         assert np.isnan(numerics.median([np.nan, np.nan]))
 
-    def test_rolling_nanmedian_width_one_returns_copy(self):
-        """A width-one rolling median preserves values but returns a copy."""
-
-        values = np.array([[1.0, np.nan, 3.0]], dtype=np.float32)
-        result = ap3d._rolling_nanmedian(values, 1)
-        np.testing.assert_equal(result, values)
-        assert result is not values
-
-    def test_rolling_nanmedian_idl_edge_copy_and_nans(self):
-        """The rolling median ignores NaNs and copies complete-window medians."""
-
-        values = np.array([[1.0, np.nan, 9.0, 3.0]], dtype=np.float32)
-        result = ap3d._rolling_nanmedian(values, 3)
-        np.testing.assert_allclose(result, [[5.0, 5.0, 5.0, 5.0]])
-
-    def test_rolling_nanmedian_matches_ap3d_idl_edges(self):
-        """Width 11 reproduces the asymmetric IDL edges for 45 differences."""
-
-        values = np.arange(45, dtype=np.float32)[None, :]
-        result = ap3d._rolling_nanmedian(values, 11)
-
-        np.testing.assert_array_equal(result[0, :6], 5.0)
-        np.testing.assert_array_equal(result[0, 5:39], np.arange(5, 39))
-        np.testing.assert_array_equal(result[0, 38:], 38.0)
-
-    def test_rolling_nanmedian_even_width_uses_idl_even_median(self):
-        """An even window averages its two middle values like IDL /EVEN."""
-
-        values = np.arange(8, dtype=np.float32)[None, :]
-        result = ap3d._rolling_nanmedian(values, 4)
-
-        np.testing.assert_allclose(
-            result,
-            [[1.5, 1.5, 1.5, 2.5, 3.5, 4.5, 4.5, 4.5]],
-        )
-
-    def test_rolling_nanmedian_rejects_oversized_width(self):
-        """The median-filter width cannot exceed the filtering dimension."""
-
-        with pytest.raises(ValueError, match="must not exceed"):
-            ap3d._rolling_nanmedian(np.ones((2, 3)), 4)
-
-    def test_rolling_nanmedian_full_width(self):
-        """A full-width filter copies the sole complete-window median."""
-
-        values = np.array([[1.0, 4.0, 8.0, 20.0]], dtype=np.float32)
-        result = ap3d._rolling_nanmedian(values, 4)
-        np.testing.assert_allclose(result, [[6.0, 6.0, 6.0, 6.0]])
-
     def test_expand_quadrants(self):
         """Four values expand into four 512-column detector outputs."""
 

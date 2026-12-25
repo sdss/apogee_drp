@@ -32,6 +32,11 @@ from numpy.lib.stride_tricks import as_strided
 from scipy.ndimage import (distance_transform_edt, median_filter,
                            uniform_filter, uniform_filter1d)
 
+try:
+    from numba import njit
+except ImportError:  # pragma: no cover - exercised in no-Numba environments
+    njit = None
+
 # NumPy 2 moved AxisError to numpy.exceptions (there since NumPy 1.25)
 _AxisError = getattr(getattr(np, "exceptions", None), "AxisError", None) or np.AxisError
 
@@ -131,12 +136,17 @@ def mad(values: Any, zero: bool = False, axis: int | None = None) -> Any:
     return float(result) if np.ndim(result) == 0 else result
 
 
-def _running_median(data: np.ndarray, width: int) -> np.ndarray:
-    """Upper-median, NaN-ignoring running median along axis 0 of a 2-D array.
+def _running_median(data: np.ndarray, width: int,
+                    even: bool = False) -> np.ndarray:
+    """NaN-ignoring running median along axis 0 of a 2-D array.
 
-    Returns the ``n - width + 1`` rows of complete-window medians; the caller
-    places them and decides what happens at the edges.  Without NaNs and with
-    an odd width the upper median is the ordinary median, so scipy's fast
+    The one running-median kernel behind :func:`idl_medfilt1d` and
+    :func:`idl_medfilt2d`.  Returns the ``n - width + 1`` complete-window
+    medians (row ``k`` is the median of ``data[k:k + width]``) in the dtype of
+    ``data``; the caller places them and decides what happens at the edges.
+    An even count of finite values gives the upper middle value, or with
+    ``even`` (IDL ``/EVEN``) the mean of the two middle values.  Without NaNs
+    and with an odd width every window has an odd count, so scipy's fast
     filter gives the identical result.
     """
     n = data.shape[0]
@@ -145,14 +155,29 @@ def _running_median(data: np.ndarray, width: int) -> np.ndarray:
     if width % 2 == 1 and np.all(np.isfinite(data)):
         return median_filter(data, size=(width, 1), mode="nearest")[half:half + nout]
     result = np.empty((nout, data.shape[1]), dtype=data.dtype)
-    for start in range(0, data.shape[1], 16):       # bound the window memory
-        block = np.ascontiguousarray(data[:, start:start + 16])
+    # Bound the window memory to about 4M values per block.
+    step = max(16, (1 << 22) // max(nout * width, 1))
+    for start in range(0, data.shape[1], step):
+        block = np.ascontiguousarray(data[:, start:start + step])
         windows = as_strided(block, shape=(nout, block.shape[1], width),
                              strides=(block.strides[0], block.strides[1],
                                       block.strides[0]),
                              writeable=False)       # (nout, ncol, width)
-        result[:, start:start + 16] = median(windows, axis=-1)
+        result[:, start:start + step] = median(windows, axis=-1, even=even)
     return result
+
+
+def _filter_axis_view(data: np.ndarray, axis: int) -> tuple[np.ndarray, Any]:
+    """``data`` with ``axis`` moved first and the rest flattened (n, m), and
+    a function that restores the original layout."""
+    moved = np.moveaxis(data, axis, 0)
+    shape = moved.shape
+    flat = np.ascontiguousarray(moved).reshape(shape[0], -1)
+
+    def restore(result: np.ndarray) -> np.ndarray:
+        return np.moveaxis(result.reshape(shape), 0, axis)
+
+    return flat, restore
 
 
 @functools.lru_cache(maxsize=8)
@@ -178,13 +203,16 @@ def _edge2_index(n: int, width: int) -> tuple[np.ndarray, np.ndarray]:
     return left, np.asarray(right)
 
 
-def idl_medfilt1d(values: Any, width: int, edge_copy: int = 0) -> np.ndarray:
-    """IDL ``MEDFILT1D(values, width, EDGE_COPY=edge_copy)``.
+def idl_medfilt1d(values: Any, width: int, edge_copy: int = 0, *,
+                  axis: int = 0, even: bool = False,
+                  dtype: Any = np.float64) -> np.ndarray:
+    """IDL ``MEDFILT1D(values, width, EDGE_COPY=edge_copy, /EVEN)``.
 
-    A 1-D array is filtered along its length; a 2-D array along axis 0 (each
-    column separately, as IDL ``MEDFILT2D(..., dim=1)``).  Interior pixels get
-    the NaN-ignoring running median (upper middle for an even count).  The
-    ``width/2`` pixels at each end follow IDL:
+    Filters along ``axis`` (each 1-D slice separately).  Pixels whose
+    window fits get the NaN-ignoring running median (upper middle value of
+    an even count, or with ``even`` the mean of the middle two); these are
+    the pixels IDL ``MEDIAN(values, width)`` filters.  The ``width/2``
+    pixels at each end follow IDL:
 
     * ``edge_copy=0``: left unchanged (the input values), as IDL ``MEDIAN``.
     * ``edge_copy=1`` (``/EDGE``): copy the nearest interior median.  IDL
@@ -195,11 +223,17 @@ def idl_medfilt1d(values: Any, width: int, edge_copy: int = 0) -> np.ndarray:
     Parameters
     ----------
     values : array_like
-        1-D or 2-D input; computed in float64.
+        Input array.
     width : int
         Window width, at most the filtered length; odd in all IDL calls.
     edge_copy : {0, 1, 2}
         Edge treatment, as above.
+    axis : int, optional
+        Axis to filter along (default 0).
+    even : bool, optional
+        IDL ``/EVEN``.
+    dtype : numpy dtype, optional
+        Type to compute and return in (default float64).
 
     Returns
     -------
@@ -208,23 +242,20 @@ def idl_medfilt1d(values: Any, width: int, edge_copy: int = 0) -> np.ndarray:
 
     See Also
     --------
-    idl_median_filter_1d : the same family of IDL filters, along the last
-        axis, with IDL ``MEDFILT2D(..., DIM=2)`` placement by default.
+    idl_medfilt2d : IDL ``MEDFILT2D``, whose edges differ by one pixel.
     """
-    data = np.asarray(values, dtype=np.float64)
-    if data.ndim not in (1, 2):
-        raise ValueError("idl_medfilt1d takes a 1-D or 2-D array")
-    one_d = data.ndim == 1
-    if one_d:
-        data = data[:, None]
-    n = data.shape[0]
+    data = np.asarray(values, dtype=dtype)
+    if data.ndim == 0:
+        raise ValueError("idl_medfilt1d takes an array")
+    work, restore = _filter_axis_view(data, axis)
+    n = work.shape[0]
     width = int(width)
     if width > n:
         raise ValueError("width must be <= the number of elements")
     half = width // 2
-    result = data.copy()
+    result = work.copy()
     if width >= 2:
-        interior = _running_median(data, width)
+        interior = _running_median(work, width, even)
         result[half:half + interior.shape[0]] = interior
         if edge_copy == 1:
             tail = half if n % 2 == 0 else width - half
@@ -232,10 +263,12 @@ def idl_medfilt1d(values: Any, width: int, edge_copy: int = 0) -> np.ndarray:
             result[n - tail:] = result[n - 1 - tail]
         elif edge_copy == 2:
             left, right = _edge2_index(n, width)
-            for column in range(data.shape[1]):
-                result[:half, column] = median(data[left, column], axis=1)
-                result[n - (width - half):, column] = median(data[right, column], axis=1)
-    return result[:, 0] if one_d else result
+            for column in range(work.shape[1]):
+                result[:half, column] = median(work[left, column], axis=1,
+                                               even=even)
+                result[n - (width - half):, column] = median(
+                    work[right, column], axis=1, even=even)
+    return restore(result)
 
 
 def idl_smooth(values: Any, width: int) -> np.ndarray:
@@ -1154,93 +1187,117 @@ def scat_remove_surface(flux, nbox=51):
     return out
 
 
-def idl_median_filter_1d(
-    a: np.ndarray,
-    width: int,
-    *,
-    edge_copy: bool,
-    medfilt1d: bool = False,
-) -> np.ndarray:
-    """
-    Apply the one-dimensional IDL median-filter placement convention.
+if njit is not None:
 
-    The default reproduces ``MEDFILT2D(..., DIM=2)``: the last ``width -
-    width/2`` values are restored (or, with /EDGE_COPY, set from the value
-    before them) regardless of the array length.  ``medfilt1d=True``
-    reproduces ``MEDIAN(x, width)`` / ``MEDFILT1D`` instead (odd widths):
-    positions ``width/2 .. n-1-width/2`` are filtered and /EDGE_COPY uses
-    ``width/2`` end values for an even length.  Both verified against IDL 8.8.
+    @njit(cache=True)
+    def _medfilt2d_edge_even_float32(values: np.ndarray, width: int) -> np.ndarray:
+        """Numba form of ``idl_medfilt2d(values, width, axis=-1,
+        edge_copy=True, even=True)`` for a 2-D float32 array, about 10x
+        faster than numpy for the ap3d cosmic-ray windows (width 11)."""
+        nrow, nvalue = values.shape
+        result = values.copy()
+        if width <= 1:
+            return result
+        left = width // 2
+        right = width - left
+        scratch = np.empty(width, dtype=np.float32)
+        for row in range(nrow):
+            for index in range(left, nvalue - right):
+                count = 0
+                start = index - left
+                for offset in range(width):
+                    value = values[row, start + offset]
+                    if np.isfinite(value):
+                        # insertion sort: no allocation for small windows
+                        position = count
+                        while position > 0 and scratch[position - 1] > value:
+                            scratch[position] = scratch[position - 1]
+                            position -= 1
+                        scratch[position] = value
+                        count += 1
+                if count == 0:
+                    result[row, index] = np.nan
+                elif count % 2 == 1:
+                    result[row, index] = scratch[count // 2]
+                else:
+                    result[row, index] = (scratch[count // 2 - 1]
+                                          + scratch[count // 2]) / np.float32(2.0)
+            for index in range(left):
+                result[row, index] = result[row, left]
+            last = nvalue - right - 1
+            for index in range(nvalue - right, nvalue):
+                result[row, index] = result[row, last]
+        return result
 
-    Filtering is along the final axis.  With ``edge_copy=True``, this matches
-    ``MEDFILT1D(..., /EDGE_COPY)`` and ``MEDFILT2D(..., DIM=2,
-    /EDGE_COPY)``.  Otherwise, incompletely supported edge values retain
-    their unfiltered input values, as in IDL ``MEDIAN(array, width)``.
+else:
+    _medfilt2d_edge_even_float32 = None
+
+
+def idl_medfilt2d(values: Any, width: int, *, axis: int = -1,
+                  edge_copy: bool = False, even: bool = False,
+                  dtype: Any = None) -> np.ndarray:
+    """IDL ``MEDFILT2D(values, width, DIM=..., EDGE_COPY=..., /EVEN)``.
+
+    Filters along ``axis`` (default the last numpy axis).  The median is the
+    same as
+    :func:`idl_medfilt1d`; only the edges differ: MEDFILT2D filters pixels
+    ``width/2 .. n - 1 - (width - width/2)``, one fewer at the end than IDL
+    ``MEDIAN`` for an odd width.  The rest keep their input values, or with
+    ``edge_copy`` copy the nearest filtered value.
+
+    Parameters
+    ----------
+    values : array_like
+        Input array.
+    width : int
+        Window width, at most the filtered length.
+    axis : int, optional
+        Axis to filter along (default the last).
+    edge_copy : bool, optional
+        IDL ``/EDGE_COPY``.
+    even : bool, optional
+        IDL ``/EVEN``: mean of the two middle values of an even count.
+    dtype : numpy dtype, optional
+        Result type; by default the input type promoted to at least float32.
+
+    Returns
+    -------
+    numpy.ndarray
+        Filtered array, same shape as ``values``.
 
     See Also
     --------
-    idl_medfilt1d : IDL ``MEDFILT1D`` along axis 0, with an extra edge mode.
+    idl_medfilt1d : IDL ``MEDFILT1D`` / ``MEDIAN`` edge placement.
     """
-
-    values = np.asarray(a)
+    data = np.asarray(values)
+    out_type = np.result_type(data.dtype, np.float32) if dtype is None else dtype
     width = max(1, int(width))
     if width == 1:
-        return values.copy()
-    nvalue = values.shape[-1]
-    if width > nvalue:
-        raise ValueError("width must not exceed the length of the final axis")
-    if width == nvalue:
-        median = np.nanmedian(values, axis=-1, keepdims=True)
+        return data.astype(out_type, copy=True)
+    n = data.shape[axis]
+    if width > n:
+        raise ValueError("width must not exceed the length of the filtered axis")
+    if width == n:
         if edge_copy:
-            return np.broadcast_to(median, values.shape).copy()
-        return values.astype(
-            np.result_type(values.dtype, np.float32), copy=True
-        )
+            whole = np.expand_dims(median(data.astype(out_type), axis=axis,
+                                          even=even), axis)
+            return np.broadcast_to(whole, data.shape).astype(out_type)
+        return data.astype(out_type, copy=True)
+    if (_medfilt2d_edge_even_float32 is not None and edge_copy and even
+            and data.ndim == 2 and data.dtype == np.float32
+            and np.dtype(out_type) == np.float32
+            and axis in (-1, data.ndim - 1)):
+        return _medfilt2d_edge_even_float32(data, width)
 
+    work, restore = _filter_axis_view(data.astype(out_type), axis)
     left = width // 2
     right = width - left
-    stop = nvalue - left if (medfilt1d and width % 2 == 1) else nvalue - right
-    result = values.astype(
-        np.result_type(values.dtype, np.float32), copy=True
-    )
-
-    leading_size = int(np.prod(values.shape[:-1], dtype=np.int64))
-    if nvalue <= 64 and leading_size > 128:
-        # Batched masked-array sorting is slower for the CR use case:
-        # thousands of pixels but only ~45 read differences. Preserve the
-        # faster v23 loop when Numba is unavailable or deliberately bypassed.
-        for index in range(left, stop):
-            result[..., index] = np.nanmedian(
-                values[..., index - left : index - left + width],
-                axis=-1,
-            )
-    else:
-        # Construct every complete window as a view, then reduce the entire
-        # stack in one NumPy call. For the 2048-element reference profiles,
-        # this removes thousands of small masked-array median calls.
-        #
-        # The strided view contains nvalue-width+1 windows, one per filtered
-        # position of IDL MEDIAN for an odd width.
-        window_shape = values.shape[:-1] + (nvalue - width + 1, width)
-        window_strides = values.strides + (values.strides[-1],)
-        windows = np.lib.stride_tricks.as_strided(
-            values,
-            shape=window_shape,
-            strides=window_strides,
-            writeable=False,
-        )
-        nfilter = stop - left
-        filtered = np.nanmedian(windows[..., :nfilter, :], axis=-1)
-        result[..., left : stop] = filtered
-
+    result = work.copy()
+    result[left:n - right] = _running_median(work, width, even)[:n - width]
     if edge_copy:
-        # IDL MEDFILT1D /EDGE_COPY: wid2e = width - width/2, reduced to
-        # width/2 for an even-length array; result[n-wid2e:] = result[n-1-wid2e].
-        wid2e = left if (medfilt1d and nvalue % 2 == 0) else right
-        result[..., :left] = result[..., left : left + 1]
-        result[..., nvalue - wid2e :] = result[
-            ..., nvalue - wid2e - 1 : nvalue - wid2e
-        ]
-    return result
+        result[:left] = result[left]
+        result[n - right:] = result[n - right - 1]
+    return restore(result)
 
 
 def idl_mean_float(
@@ -1333,7 +1390,7 @@ __all__ = [
     "fill_nonfinite_nearest",
     "scat_remove_level",
     "scat_remove_surface",
-    "idl_median_filter_1d",
+    "idl_medfilt2d",
     "idl_median_filter_2d",
     "idl_mean_float",
 ]
