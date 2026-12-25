@@ -13,7 +13,7 @@ from scipy.signal import argrelextrema
 from scipy.optimize import curve_fit
 from astropy.table import Table
 import statsmodels.api as sm
-from ..utils import peakfit, mmm, apload, utils, plan
+from ..utils import peakfit, numerics, apload, utils, plan
 from numba import njit
 import copy
 import matplotlib
@@ -1521,8 +1521,12 @@ def loadepsf(filename):
 #    return epsf
 
 def scat_remove(a,scat=None,mask=None):
-    """
-    remove scattered light
+    """Remove scattered light from a transposed [x, y] chip image.
+
+    ``scat=1``: subtract one level, the mean of the median of rows 5-10 and
+    2038-2042 (columns 100-1947), ignoring masked pixels.  Otherwise
+    subtract the MMM surface of IDL ``scat_remove, scat=2``
+    (:func:`apogee_drp.utils.numerics.scat_remove_surface`).
     """
 
     if scat==1:
@@ -1540,61 +1544,11 @@ def scat_remove(a,scat=None,mask=None):
         flux -= scatlevel
 
     else:
-        # variable scattered light, but only works for sparse exposures
-        sz = a.ndim
-        t = np.copy(a)
-        bad = (~np.isfinite(t) | (t < -10))
-        t[bad] = 1e10
-        nbox = 51
-        grid = np.zeros((41,41),float)
-        ii = 0
-        for i in range(4,2045,nbox):
-            print(i)
-            jj = 0
-            for j in range(4,2045,nbox):
-                i1 = i-nbox//2
-                i2 = i+nbox//2
-                j1 = j-nbox//2
-                j2 = j+nbox//2
-                i1 = np.max([4,i1])
-                i2 = np.min([2044,i2])
-                j1 = np.max([4,j1])
-                j2 = np.min([2044,j2])
-                sky = t[i1:i2+1,j1:j2+1]
-                val,sig,skew = mmm.mmm(sky.ravel(),highbad=1e5)
-                if sig > 0: grid[ii,jj]=val
-                jj += 1
-            ii += 1
-  
-        vec1 = np.arange(nbox).astype(int)
-        vec2 = np.ones(nbox,float)
-        xramp = vec1.reshape(-1,1)*vec2.reshape(1,-1)
-        yramp = vec1.reshape(1,-1)*vec2.reshape(-1,1)
-        
-        w1 = (nbox-xramp)/nbox*(nbox-yramp)/nbox
-        w2 = xramp/nbox*(nbox-yramp)/nbox
-        w3 = (nbox-xramp)/nbox*yramp/nbox
-        w4 = xramp/nbox*yramp/nbox
-        
-        out = np.zeros((2048,2048),float)
-        ii = 0
-
-        for i in range(4+nbox//2,2045-nbox//2,nbox):
-            jj = 0
-            for j in range(4+nbox//2,2045-nbox//2,nbox):            
-                v1 = grid[ii,jj]
-                v2 = grid[ii+1,jj]
-                v3 = grid[ii,jj+1]
-                v4 = grid[ii+1,jj+1]
-                if v1 > 1e9: v1=v2
-                if v2 > 1e9: v2=v1
-                out[i-nbox//2:i+nbox//2+1,j-nbox//2:j+nbox//2+1] = v1*w1+v2*w2+v3*w3+v4*w4
-                jj += 1
-            ii += 1
-
+        # IDL scat=2: variable scattered light, only for sparse exposures.
+        # ``a`` is the transposed [x, y] image; numerics works in [y, x].
         flux = np.copy(a)
-        flux -= out
-        
+        flux -= numerics.scat_remove_surface(np.asarray(a).T).T
+
     return flux
 
 
