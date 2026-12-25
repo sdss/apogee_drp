@@ -63,7 +63,8 @@ def test_sparse_dependency_closure_has_no_fiber_sparse_cycle():
     fiber = CalibrationNode("fiber", "15001")
     assert fiber in graph.dependencies[sparse]
     assert sparse not in graph.dependencies[fiber]
-    assert CalibrationNode("detector", "10001") in graph.nodes
+    # The dark build uses no other calibration, so no detector is needed
+    assert CalibrationNode("detector", "10001") not in graph.nodes
 
 
 def test_modelpsf_tree_includes_old_sparse_and_psf_dependencies():
@@ -138,7 +139,7 @@ def test_public_function_plans_range(monkeypatch, tmp_path):
 
     assert graph.roots == {CalibrationNode("sparse", "16001")}
     assert CalibrationNode("fiber", "15001") in graph.nodes
-    assert CalibrationNode("detector", "10001") in graph.nodes
+    assert CalibrationNode("bpm", "14001") in graph.nodes
 
 
 def test_dailywave_dependencies_include_psf_model_by_default():
@@ -179,7 +180,11 @@ def test_flux_dependencies_honor_explicit_psf():
 
     dependencies = resolver.direct_dependencies(CalibrationNode("flux", "12001"))
 
+    # process() reduces it with the dark, flat and BPM (no persist row here)
     assert dependencies == {
+        CalibrationNode("dark", "12001"),
+        CalibrationNode("flat", "13001"),
+        CalibrationNode("bpm", "14001"),
         CalibrationNode("littrow", "17001"),
         CalibrationNode("wave", "19001"),
         CalibrationNode("psf", "18002"),
