@@ -39,7 +39,9 @@ from .calibration_lsf import (
     evaluate_held_out,
     edge_profile,
 )
-from .lsf_parameters import pack_parameters
+from .lsf_parameters import (
+    check_wing_type, keep_widths_positive, pack_parameters, unpack_parameters,
+)
 from .apstar_lsf import evaluate_apogee_gh
 from .pixel_lsf import NativePixelLSF, fit_native_pixel
 
@@ -146,8 +148,11 @@ def _fit_fiber_worker(task):
                 line_catalog=line_catalog,
             )
             if s["coordinate"] == "pixel":
+                # Same profile convention as the joint fit, if it set one.
+                shape = {k: v for k, v in (s["fpi_options"] or {}).items()
+                         if k in ("fixed_wing", "centred", "wing_type")}
                 model, lines = fit_native_pixel(
-                    lines, files, fiber, degree=fiber_degree, horder=horder
+                    lines, files, fiber, degree=fiber_degree, horder=horder, **shape
                 )
             else:
                 model = fit_native_polynomial(
@@ -164,14 +169,21 @@ def _fit_fiber_worker(task):
         return fiber, None, str(exc), exc
 
 
-def default_line_catalog():
+def default_line_catalog(clean=False):
     """Find the airglow line list used to fit the LSF.
+
+    Parameters
+    ----------
+    clean : bool, optional
+        Use ``airglow_lsf_clean.txt`` instead: the same list without the 22
+        lines whose stacked profiles show blends or neighbours inside the
+        fit window.  Default False.
 
     Returns
     -------
     path : Path
-        ``data/skylines/airglow.txt`` under ``$APOGEE_DRP_DIR`` if set,
-        else under this package's checkout.
+        ``data/skylines/airglow.txt`` (or the clean list) under
+        ``$APOGEE_DRP_DIR`` if set, else under this package's checkout.
 
     Raises
     ------
@@ -182,12 +194,54 @@ def default_line_catalog():
     if os.environ.get("APOGEE_DRP_DIR"):
         roots.insert(0, Path(os.environ["APOGEE_DRP_DIR"]))
     for root in roots:
-        path = root / "data/skylines/airglow.txt"
+        path = root / "data/skylines" / ("airglow_lsf_clean.txt" if clean else "airglow.txt")
         if path.is_file():
             return path
     raise FileNotFoundError(
         "Supply line_catalog, or set APOGEE_DRP_DIR to the DRP checkout"
     )
+
+
+def shared_wing(observatory, mjd, with_type=False):
+    """The fixed per-chip wing of the LSF era containing mjd.
+
+    Parameters
+    ----------
+    observatory : {"apo", "lco"}
+    mjd : int
+        MJD of the LSF exposure.
+
+    Returns
+    -------
+    wing : ndarray, shape (3, 2)
+        (fraction, width in native pixels) for chips a, b, c, from
+        ``data/lsf/shared_wing.json``.
+    wing_type : int
+        Only with ``with_type``: the era's wing profile (``"wing_type"`` in the
+        file; 1 Gaussian, the default, or 2 Lorentzian, whose width is the half
+        width at half maximum).
+
+    Raises
+    ------
+    ValueError
+        If no measured era contains mjd.
+    """
+    roots = [Path(__file__).resolve().parents[3]]
+    if os.environ.get("APOGEE_DRP_DIR"):
+        roots.insert(0, Path(os.environ["APOGEE_DRP_DIR"]))
+    path = next((r / "data/lsf/shared_wing.json" for r in roots
+                 if (r / "data/lsf/shared_wing.json").is_file()), None)
+    if path is None:
+        raise FileNotFoundError("data/lsf/shared_wing.json not found")
+    eras = json.loads(path.read_text()).get(str(observatory).lower(), {})
+    for era in eras.values():
+        lo, hi = era["mjd"]
+        if lo <= int(mjd) <= hi:
+            wing = np.array(era["wing"], float)
+            if with_type:
+                return wing, check_wing_type(era.get("wing_type", 1))
+            return wing
+    raise ValueError(f"No measured shared wing for {observatory} MJD {mjd}")
 
 
 def _atomic_fits(hdul, filename, overwrite):
@@ -227,6 +281,7 @@ def _native_profiles(model, wavelength, centers, offsets):
         q,
         model.fields(q),
         model.horder,
+        wing_type=getattr(model, "wing_type", 1),
     )
 
 
@@ -295,7 +350,7 @@ def project_native_parameters(model, wavelength, degree=3, halfwidth=16):
             Horder=model.horder,
             Porder=orders[:-2],
             GHcoefs=power[:-2],
-            Wproftype=1,
+            Wproftype=int(getattr(model, "wing_type", 1)),
             nWpar=2,
             WPorder=orders[-2:],
             Wcoefs=power[-2:],
@@ -307,6 +362,25 @@ def project_native_parameters(model, wavelength, degree=3, halfwidth=16):
     approximation = evaluate_apogee_gh(offsets, test, packed)
     rel = np.max(abs(approximation - reference), axis=1) / np.max(reference, axis=1)
     return packed, float(rel.max())
+
+
+def _doppler_safe(packed, error, npix, offsets):
+    """Keep a packed LSF's widths positive just past the chip ends.
+
+    Applies :func:`~apogee_drp.utils.lsf_parameters.keep_widths_positive`;
+    an unchanged vector is returned as it is. If a width is refitted, the
+    returned error includes the largest relative change of the on-chip
+    profile, so the projection tolerance also bounds the refit.
+    """
+    safe, change = keep_widths_positive(unpack_parameters(packed), npix)
+    if change == 0.0:
+        return packed, error
+    safe = pack_parameters(safe)
+    centers = np.linspace(0.37, npix - 1 - 0.37, 257)
+    before = evaluate_apogee_gh(offsets, centers, packed)
+    after = evaluate_apogee_gh(offsets, centers, safe)
+    rel = np.max(np.abs(after - before), axis=1) / np.max(np.abs(before), axis=1)
+    return safe, max(error, float(rel.max()))
 
 
 @dataclass
@@ -1153,6 +1227,19 @@ class NativeLSFCalibration:
                 [self.model(f).chip_offsets for f in selected]
             )
             table["NPIX"] = np.array([self.model(f).npix for f in selected])
+            # Option-A centring and a fixed per-chip wing are model-wide choices.
+            centred = {bool(getattr(self.model(f), "centred", False)) for f in selected}
+            if len(centred) != 1:
+                raise ValueError("All fibers must use the same LSF centring")
+            wings = [getattr(self.model(f), "fixed_wing", None) for f in selected]
+            if any(w is not None for w in wings):
+                if any(w is None for w in wings):
+                    raise ValueError("Either every fiber or none has a fixed wing")
+                table["FIXED_WING"] = np.array([np.asarray(w, float) for w in wings])
+            wtypes = {int(getattr(self.model(f), "wing_type", 1)) for f in selected}
+            if len(wtypes) != 1:
+                raise ValueError("All fibers must use the same wing profile type")
+            wing_type = wtypes.pop()
         # Daily width updates (ChipAdjustedLSF): COEFFICIENTS hold the
         # reference model and CHIP_SIGMA_OFFSETS the per-chip sigma correction
         # [a_k, b_k] (native pixels) added to it; see joint_lsf.adjusted_width_lsf.
@@ -1181,6 +1268,13 @@ class NativeLSFCalibration:
         if wing_follow is not None:
             hdu.header["WINGFOLW"] = (wing_follow, "Wing sigma follows core change")
         hdu.header["LSFVER"] = 2 if pixel else 1
+        if pixel:
+            hdu.header["LSFCENT"] = (
+                "GAUSSIAN" if centred.pop() else "H1ZERO",
+                "Profile centre convention",
+            )
+            hdu.header["FIXWING"] = ("FIXED_WING" in table.colnames, "Wing fixed per chip")
+            hdu.header["WINGTYPE"] = (wing_type, "Wing profile: 1 Gaussian, 2 Lorentzian")
         hdu.header["FPIWARN"] = any(
             m.diagnostics.get("joint_fpi", {}).get("quality", "OK") != "OK"
             for m in (self.model(f) for f in selected)
@@ -1255,7 +1349,11 @@ class NativeLSFCalibration:
                 ):
                     raise ValueError("Invalid native pixel coordinate mapping")
                 models[fiber] = NativePixelLSF(
-                    *args, chip_offsets=offsets, npix=int(r["NPIX"])
+                    *args, chip_offsets=offsets, npix=int(r["NPIX"]),
+                    centred=h.header.get("LSFCENT", "H1ZERO") == "GAUSSIAN",
+                    fixed_wing=np.array(r["FIXED_WING"], float).reshape(3, 2)
+                    if "FIXED_WING" in h.columns.names else None,
+                    wing_type=check_wing_type(h.header.get("WINGTYPE", 1)),
                 )
                 if h.header.get("LSFUPD", "NONE") == "CHIP_ADDITIVE":
                     from .joint_lsf import ChipAdjustedLSF
@@ -1438,6 +1536,8 @@ class NativeLSFCalibration:
                         packed, error = project_native_parameters(
                             m, wave, projection_degree, halfwidth
                         )
+                    # Doppler evaluates these polynomials past the chip ends.
+                    packed, error = _doppler_safe(packed, error, npix, offsets)
                     if error > max_projection_error:
                         raise ValueError(
                             f"Native compatibility projection chip {chip}, fiber {fiber}: {error:.3%} exceeds {max_projection_error:.3%}"

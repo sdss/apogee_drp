@@ -35,7 +35,7 @@ from scipy.special import ndtr, eval_hermitenorm
 from scipy import sparse
 from scipy.sparse.linalg import lsqr
 
-from ...utils.lsf_parameters import unpack_parameters
+from ...utils.lsf_parameters import check_wing_type, integrated_wing, unpack_parameters
 
 BADMASK = 16639
 
@@ -81,8 +81,9 @@ class ChipLSF:
 
     def _unpacked_exact(self, row):
         p = unpack_parameters(self.lsfpars[:, row])
-        if p["Wproftype"] != 1 or p["nWpar"] != 2:
-            raise NotImplementedError("only Gaussian wings are supported")
+        if p["nWpar"] != 2:
+            raise NotImplementedError("only two-parameter wings are supported")
+        check_wing_type(p["Wproftype"])  # 1 Gaussian, 2 Lorentzian
         return p
 
     def _unpacked(self, row):
@@ -114,7 +115,8 @@ class ChipLSF:
         start : ndarray of int, shape (n,)
             First pixel of each profile.
         values : ndarray, shape (n, 2*halfwidth+1)
-            Pixel-integrated profile, unit area.
+            Pixel-integrated profile, normalized to unit sum over the window
+            (a Lorentzian wing extends beyond it).
         """
         p = self._unpacked(row)
         centers = np.atleast_1d(np.asarray(centers, dtype=np.float64))
@@ -131,9 +133,9 @@ class ChipLSF:
         for m in range(1, p["Horder"] + 1):
             core += gh[m][:, None] * basis[m]
         wsig = np.maximum(wings[1] * width_scale, 0.3)[:, None]
-        wing = _integrated_basis(offsets, wsig, 0, p["binsize"])[0]
+        wing = integrated_wing(offsets, wsig, p["Wproftype"], p["binsize"])
         values = (1 - wings[0][:, None]) * core + wings[0][:, None] * wing
-        return start, values
+        return start, values / values.sum(axis=1, keepdims=True)
 
 
 @dataclass

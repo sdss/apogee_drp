@@ -159,6 +159,15 @@ def interpolate_fiber_model(
         npix=selected[0].npix,
         condition="Estimated from measured fiber solutions; not fitted to this fiber",
     )
+    if len({bool(getattr(m, "centred", False)) for m in selected}) != 1:
+        raise ValueError("Donor centring conventions must agree")
+    wings = [getattr(m, "fixed_wing", None) for m in selected]
+    if any(w is not None for w in wings) and not all(
+        w is not None and np.array_equal(w, wings[0]) for w in wings
+    ):
+        raise ValueError("Donors must share the same fixed wing")
+    if len({int(getattr(m, "wing_type", 1)) for m in selected}) != 1:
+        raise ValueError("Donors must share the same wing profile type")
     result = NativePixelLSF(
         coefficients,
         origin,
@@ -167,6 +176,9 @@ def interpolate_fiber_model(
         diagnostics,
         chip_offsets.copy(),
         selected[0].npix,
+        bool(getattr(selected[0], "centred", False)),
+        None if wings[0] is None else np.array(wings[0], float),
+        int(getattr(selected[0], "wing_type", 1)),
     )
     x = np.concatenate(
         [np.linspace(offset, offset + result.npix - 1, 128) for offset in chip_offsets]

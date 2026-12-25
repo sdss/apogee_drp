@@ -315,7 +315,7 @@ def lsf_gh(x: Any, center: float, parameters: Any) -> np.ndarray:
     parameters : array-like
         LSF coefficients of the fiber in the apLSF layout (binning, offset,
         Hermite order, polynomial orders, coefficients, wing parameters).
-        Only Gaussian wings are supported.
+        Gaussian (type 1) and Lorentzian (type 2) wings are supported.
 
     Returns
     -------
@@ -355,16 +355,19 @@ def lsf_gh(x: Any, center: float, parameters: Any) -> np.ndarray:
             factorial(order) * 2 * np.pi
         )
     if wing_values.size:
-        if wing_type != 1 or wing_values.size < 2:
+        if wing_type not in (1, 2) or wing_values.size < 2:
             raise NotImplementedError(
                 f"LSF wing profile type {wing_type} is not implemented"
             )
         wing_sigma = wing_values[1]
         ww1 = (x - 0.5 * binsize - center) / wing_sigma
         ww2 = (x + 0.5 * binsize - center) / wing_sigma
-        profile += 0.5 * wing_norm * (
-            erf(ww2 / np.sqrt(2)) - erf(ww1 / np.sqrt(2))
-        )
+        if wing_type == 1:
+            profile += 0.5 * wing_norm * (
+                erf(ww2 / np.sqrt(2)) - erf(ww1 / np.sqrt(2))
+            )
+        else:  # Lorentzian, as IDL profwingsbin
+            profile += wing_norm * (np.arctan(ww2) - np.arctan(ww1)) / np.pi
     return profile
 
 

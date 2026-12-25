@@ -1,11 +1,55 @@
 """Lightweight APOGEE/Doppler packed-LSF format adapter.
 
 The layout follows Doppler's unpack_ghlsf_params/repack_ghlsf_params, originally
-based on the APOGEE IDL routines. This adapter requires only NumPy; importing a
+based on the APOGEE IDL routines. This adapter requires only NumPy and SciPy; importing a
 spectral fitting package and loading its model libraries is unnecessary for I/O.
 """
 
 import numpy as np
+from scipy.special import ndtr
+
+# Wing profile types of the packed format (IDL profwingsbin, Doppler
+# ghwingsbin). Both are unit-area profiles with parameters (fraction, width).
+GAUSSIAN_WING = 1
+LORENTZIAN_WING = 2
+WING_TYPES = {GAUSSIAN_WING: "gaussian", LORENTZIAN_WING: "lorentzian"}
+
+
+def check_wing_type(wing_type):
+    """A supported wing profile type as int: 1 Gaussian (width = sigma),
+    2 Lorentzian (width = half width at half maximum)."""
+    t = int(wing_type)
+    if t != wing_type or t not in WING_TYPES:
+        raise NotImplementedError(
+            f"Wing profile type {wing_type} is not supported (1 Gaussian, 2 Lorentzian)"
+        )
+    return t
+
+
+def wing_cdf_pdf(z, wing_type):
+    """Cumulative distribution and density of the unit-width wing profile.
+
+    ``z`` is (x - center) / width. The pixel-integrated wing between edges
+    ``l`` and ``r`` (standardized) is ``cdf(r) - cdf(l)``; its derivatives are
+    ``(pdf(l) - pdf(r)) / width`` with respect to the center and
+    ``(l pdf(l) - r pdf(r)) / width`` with respect to the width, for either
+    type. The Lorentzian falls as 1/(pi z^2) far from the line, the
+    grating-scatter wing measured on bright arc lines.
+    """
+    t = check_wing_type(wing_type)
+    z = np.asarray(z, float)
+    if t == GAUSSIAN_WING:
+        return ndtr(z), np.exp(-0.5 * z * z) / np.sqrt(2 * np.pi)
+    return 0.5 + np.arctan(z) / np.pi, 1.0 / (np.pi * (1.0 + z * z))
+
+
+def integrated_wing(offset, width, wing_type, binsize=1.0):
+    """Unit-area wing integrated over pixels of size ``binsize`` centred at
+    ``offset`` from the line (same units as ``width``)."""
+    offset, width = np.broadcast_arrays(np.asarray(offset, float), np.asarray(width, float))
+    lo = (offset - 0.5 * binsize) / width
+    hi = (offset + 0.5 * binsize) / width
+    return wing_cdf_pdf(hi, wing_type)[0] - wing_cdf_pdf(lo, wing_type)[0]
 
 
 def unpack_parameters(values):
@@ -132,3 +176,108 @@ def pack_parameters(p):
     result = np.asarray(values, float)
     unpack_parameters(result)
     return result
+
+
+def keep_widths_positive(p, npix, margin=0.3, floor_fraction=0.25, samples=257):
+    """Keep the packed core and wing widths positive just outside the chip.
+
+    Doppler evaluates the LSF a little beyond each end of a chip (it pads the
+    model by 25% of the chip), using the packed polynomials there unchanged.
+    A width polynomial fitted only on the chip, or across all three chips,
+    can cross zero in that region; Doppler's kernel is then NaN there and the
+    convolved model is NaN on the whole chip.
+
+    The core sigma (GH term 0) and the wing sigma (wing parameter 1) are
+    checked on the chip extended by ``margin`` of its length at each end. A
+    polynomial that is already positive there, at least ``floor_fraction`` of
+    its smallest on-chip value, is left exactly as it is. Otherwise it is
+    refitted, at the order (up to 7) and outside weight that change it least on
+    the chip, to follow its own values on
+    the chip and outside it, floored at twice the minimum, with the outside
+    weight raised until the width stays above that floor.
+
+    Parameters
+    ----------
+    p : dict
+        Unpacked parameters (:func:`unpack_parameters`).
+    npix : int
+        Pixels in the chip, in the packed X coordinate; Doppler evaluates
+        the polynomials at ``pixel + Xoffset`` for pixel 0..npix-1.
+    margin : float, optional
+        Extension at each end, as a fraction of npix.
+    floor_fraction : float, optional
+        Smallest allowed width outside the chip, as a fraction of the
+        smallest on-chip width.
+    samples : int, optional
+        On-chip sample count; the margins are sampled at the same spacing.
+
+    Returns
+    -------
+    p : dict
+        The parameters, a copy with refitted rows if any changed.
+    change : float
+        Largest relative change of a refitted width on the chip (0 if none).
+
+    Raises
+    ------
+    ValueError
+        If a width is non-positive on the chip itself, or no refit up to
+        order 7 keeps it positive outside.
+    """
+    offset = float(p["Xoffset"])
+    n = float(npix)
+    inside = np.linspace(0.0, n - 1, samples)
+    step = inside[1] - inside[0]
+    left = np.arange(-margin * n, 0.0, step)
+    right = np.arange(n - 1 + step, (1 + margin) * n, step)
+    x = np.concatenate([left, inside, right])
+    on = np.zeros(len(x), bool)
+    on[len(left) : len(left) + samples] = True
+    centre, half = (n - 1) / 2, max((n - 1) / 2, 1.0)
+    u = (x - centre) / half
+    out = None
+    change = 0.0
+    for key, row in (("GHcoefs", 0), ("Wcoefs", 1)):
+        if p[key].shape[0] <= row:
+            continue
+        coefficients = p[key][row]
+        width = np.polynomial.polynomial.polyval(x + offset, coefficients)
+        if not np.all(width[on] > 0):
+            raise ValueError(f"Packed LSF {key}[{row}] width is non-positive on the chip")
+        floor = floor_fraction * width[on].min()
+        if width.min() > floor:
+            continue
+        # Outside the chip follow the polynomial itself, floored at twice the
+        # allowed minimum, so the refit bends it only where it would dip.
+        target = np.where(on, width, np.maximum(width, 2 * floor))
+        order = max(int(np.flatnonzero(coefficients)[-1]) if np.any(coefficients) else 0, 1)
+        fitted = None
+        for degree in range(order, 8):
+            for weight in (1e-4, 1e-3, 1e-2, 1e-1, 1.0):
+                w = np.where(on, 1.0, weight)
+                fit_u = np.polynomial.polynomial.polyfit(u, target, degree, w=w)
+                trial = np.polynomial.polynomial.polyval(u, fit_u)
+                if trial.min() <= floor:
+                    continue
+                error = float(np.max(np.abs(trial[on] - width[on]) / width[on]))
+                if fitted is None or error < fitted[0]:
+                    fitted = (error, degree, fit_u, trial)
+        if fitted is None:
+            raise ValueError(f"Cannot keep packed LSF {key}[{row}] width positive off the chip")
+        error, degree, fit_u, trial = fitted
+        # Re-express in the packed coordinate X = pixel + Xoffset.
+        to_u = np.polynomial.Polynomial([-(offset + centre) / half, 1.0 / half])
+        power = np.polynomial.Polynomial(fit_u)(to_u).coef
+        if out is None:
+            out = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in p.items()}
+        size = max(out[key].shape[1], len(power))
+        grown = np.zeros((out[key].shape[0], size))
+        grown[:, : out[key].shape[1]] = out[key]
+        grown[row] = 0.0
+        grown[row, : len(power)] = power
+        out[key] = grown
+        orders = "Porder" if key == "GHcoefs" else "WPorder"
+        out[orders] = np.array(out[orders], int)
+        out[orders][row] = len(power) - 1
+        change = max(change, float(np.max(np.abs(trial[on] - width[on]) / width[on])))
+    return (p if out is None else out), change

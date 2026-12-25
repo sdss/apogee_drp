@@ -1058,7 +1058,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
               native_fill_neighbors=5, native_check_filled_peaks=True,
               native_sigma_options=None, fpiid=None, fpi_files=None,
               fpi_catalog=None, fpi_options=None, fpi_fallback="airglow",
-              fpi_shared=False, native_nproc=1):
+              fpi_shared=False, native_nproc=1, shared_wing=False):
     """Build an APOGEE LSF calibration (apLSF) from sky or lamp exposures.
 
     Python replacement for IDL ``mklsf.pro``.  ``makecal("lsf", lsfid)``
@@ -1193,6 +1193,12 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
     native_nproc : int, optional, keyword-only
         Global fit: processes for the independent per-fiber fits.  Same
         result as serial.  Default 1.
+    shared_wing : bool, optional, keyword-only
+        Global fit: hold the wing at the measured per-chip constants and
+        profile type of the LSF era (``data/lsf/shared_wing.json``; a
+        Lorentzian wing is the measured 1/x^2 grating scatter), centre the profile on
+        its Gaussian fit (H1 from H3 and H5) and, unless ``line_catalog``
+        is given, use the clean airglow list.  Default False.
 
     Returns
     -------
@@ -1375,6 +1381,16 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 joint_options.setdefault(
                     "observatory", "lco" if telescope.startswith("lco") else "apo"
                 )
+                if shared_wing:
+                    from ...utils.native_lsf import default_line_catalog, shared_wing as wing_of
+                    wing, wing_type = wing_of(
+                        joint_options["observatory"], load.cmjd(frames[0]),
+                        with_type=True)
+                    joint_options.setdefault("fixed_wing", wing)
+                    joint_options.setdefault("wing_type", wing_type)
+                    joint_options.setdefault("centred", True)
+                    if line_catalog is None:
+                        line_catalog = default_line_catalog(clean=True)
                 calibration = NativeLSFCalibration.fit(
                     inputs, fibers=fibers, degree=native_degree,
                     horder=native_horder, line_catalog=line_catalog,
