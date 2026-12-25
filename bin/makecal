@@ -61,7 +61,7 @@ if __name__ == '__main__' :
     parser.add_argument('--clobber', type=str, nargs='*', help='Overwrite files')
     parser.add_argument('--unlock', type=str, nargs='*', help='Remove lock file and start fresh')
     parser.add_argument('--librarypsf', type=str, nargs='*', help='Use PSF library')
-    parser.add_argument('--pbskey', type=int, help='pbs/slurm key identifier')
+    parser.add_argument('--pbskey', type=str, help='Slurm key of the job (stored with the status rows)')
     parser.add_argument('--nocheck', action='store_true', help='Do not check the products afterwards')
     parser.add_argument('--nodb', action='store_true', help='Check the products but do not load the status into the database')
     parser.add_argument('--idl', action='store_true', help='Force the IDL makecal')

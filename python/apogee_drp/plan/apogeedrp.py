@@ -758,6 +758,110 @@ def check_makecal(option,names,apred,telescope,pbskey='',logfile='',dbload=True,
     return chk['success']
 
 
+
+def submit_makecal(tasks,label,**kwargs):
+    """slurm.submit() for makecal tasks, with the Slurm key on each command.
+
+    Each command gets ``--pbskey <key>``, so the status row that makecal
+    writes for its products carries the key, and check_mastercals_missing /
+    check_calib_missing can find it.  Takes and returns what slurm.submit
+    does.
+    """
+    key = kwargs.pop('key',None) or slrm.genkey()
+    for i in range(len(tasks)):
+        cmd = str(tasks['cmd'][i])
+        if cmd.strip().startswith('makecal') and '--pbskey' not in cmd:
+            tasks['cmd'][i] = cmd+' --pbskey '+key
+    return slrm.submit(tasks,label,key=key,**kwargs)
+
+
+def _canonical_calname(value):
+    """Calibration name as text, with numeric names normalized (no leading
+    zeros), for matching status rows."""
+    text = str(value).strip()
+    return str(int(text)) if text.isdigit() else text
+
+
+def _status_rows(table,pbskey,namecol,dtype,logger):
+    """Rows of a status table written with ``pbskey``, as a dict of
+    canonical name -> numpy.void of ``dtype``.  Empty if the query fails."""
+    try:
+        db = apogeedb.DBSession()
+        rows = db.query(table,cols='*',where="pbskey='%s'" % str(pbskey))
+        db.close()
+    except Exception as e:
+        logger.info('Could not query %s: %s' % (table,e))
+        return {}
+    out = {}
+    if rows is None or len(rows)==0:
+        return out
+    for row in rows:
+        new = np.zeros(1,dtype=dtype)[0]
+        for name in dtype.names:
+            if name in rows.dtype.names and row[name] is not None:
+                value = row[name]
+                new[name] = str(value) if dtype[name].kind in 'US' else value
+        out[_canonical_calname(row[namecol])] = new    # the last row wins
+    return out
+
+
+def check_mastercals_missing(names,caltype,logfiles,pbskey,apred,telescope,verbose=False,logger=None):
+    """check_mastercals() for only the products whose makecal job did not
+    record its own status.
+
+    Each makecal job (bin/makecal, run with --pbskey by submit_makecal)
+    checks its products and writes them to mastercal_status.  This reads
+    those rows back and runs check_mastercals (which loads its rows) for
+    the names that have none, e.g. because the job crashed or was killed.
+    The result has one row per name, in the input order, as
+    check_mastercals.
+    """
+    if logger is None:
+        logger = dln.basiclogger()
+    names = [str(n).strip() for n in np.atleast_1d(names)]
+    if type(caltype) is str:
+        caltype = len(names)*[caltype]
+    dtype = check_mastercals([],'',[],pbskey,apred,telescope,dbload=False,logger=logger).dtype
+    found = _status_rows('mastercal_status',pbskey,'name',dtype,logger)
+    missing = [i for i,n in enumerate(names) if _canonical_calname(n) not in found]
+    logger.info('%d/%d master calibrations have a status from their job; checking %d'
+                % (len(names)-len(missing),len(names),len(missing)))
+    chk = np.zeros(len(names),dtype=dtype)
+    for i,n in enumerate(names):
+        if i not in missing:
+            chk[i] = found[_canonical_calname(n)]
+    if missing:
+        chk1 = check_mastercals([names[i] for i in missing],[caltype[i] for i in missing],
+                                [logfiles[i] for i in missing],pbskey,apred,telescope,
+                                verbose=verbose,logger=logger)
+        chk[missing] = chk1
+    return chk
+
+
+def check_calib_missing(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
+    """check_calib() for only the calibrations whose makecal job did not
+    record its own status (see check_mastercals_missing).  The result has
+    one row per expinfo entry, in order, as check_calib."""
+    if logger is None:
+        logger = dln.basiclogger()
+    expinfo = np.atleast_1d(expinfo)
+    nums = [str(n).strip() for n in expinfo['num']]
+    dtype = check_calib(expinfo[:0],[],pbskey,apred,dbload=False,logger=logger).dtype
+    found = _status_rows('calib_status',pbskey,'num',dtype,logger)
+    missing = [i for i,n in enumerate(nums) if _canonical_calname(n) not in found]
+    logger.info('%d/%d calibrations have a status from their job; checking %d'
+                % (len(nums)-len(missing),len(nums),len(missing)))
+    chk = np.zeros(len(nums),dtype=dtype)
+    for i,n in enumerate(nums):
+        if i not in missing:
+            chk[i] = found[_canonical_calname(n)]
+    if missing:
+        chk1 = check_calib(expinfo[missing],[logfiles[i] for i in missing],pbskey,apred,
+                           verbose=verbose,logger=logger)
+        chk[missing] = chk1
+    return chk
+
+
 def check_plan(mjds,load,pbskey,dbload=False,verbose=False,logger=None):
     """ Check that the plan files got created correctly. """
 
@@ -2133,10 +2237,10 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' Detector files to run')        
-            key,jobid = slrm.submit(tasks,label='mkdet',verbose=True,logger=logger,**slurmpars1)
+            key,jobid = submit_makecal(tasks,label='mkdet',verbose=True,logger=logger,**slurmpars1)
             slrm.queue_wait('mkdet',key,jobid,sleeptime=60,verbose=True,logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database            
-            chkmaster1 = check_mastercals(tasks['name'],'Detector',logfiles,key,apred,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'Detector',logfiles,key,apred,
                                           telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2207,12 +2311,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' Dark files to run')        
-            key,jobid = slrm.submit(tasks,label='mkdark',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mkdark',verbose=True,
                                     logger=logger,**slurmpars1)
             slrm.queue_wait('mkdark',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database            
-            chkmaster1 = check_mastercals(tasks['name'],'Dark',logfiles,key,apred,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'Dark',logfiles,key,apred,
                                           telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2283,10 +2387,10 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' Flat files to run')        
-            key,jobid = slrm.submit(tasks,label='mkflat',verbose=True,logger=logger,**slurmpars)
+            key,jobid = submit_makecal(tasks,label='mkflat',verbose=True,logger=logger,**slurmpars)
             slrm.queue_wait('mkflat',key,jobid,sleeptime=120,verbose=True,logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database            
-            chkmaster1 = check_mastercals(tasks['name'],'Flat',logfiles,key,apred,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'Flat',logfiles,key,apred,
                                           telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2359,12 +2463,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' BPM files to run')        
-            key,jobid = slrm.submit(tasks,label='mkbpm',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mkbpm',verbose=True,
                                     logger=logger,**slurmpars1)
             slrm.queue_wait('mkbpm',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database            
-            chkmaster1 = check_mastercals(tasks['name'],'BPM',logfiles,key,apred,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'BPM',logfiles,key,apred,
                                           telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2430,12 +2534,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' Fiber files to run')        
-            key,jobid = slrm.submit(tasks,label='mkfiber',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mkfiber',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('mkfiber',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database            
-            chkmaster1 = check_mastercals(tasks['name'],'Fiber',logfiles,key,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'Fiber',logfiles,key,
                                           apred,telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2498,12 +2602,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' Sparse files to run')        
-            key,jobid = slrm.submit(tasks,label='mksparse',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mksparse',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('mksparse',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database            
-            chkmaster1 = check_mastercals(tasks['name'],'Sparse',logfiles,key,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'Sparse',logfiles,key,
                                           apred,telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2567,12 +2671,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' Littrow files to run')        
-            key,jobid = slrm.submit(tasks,label='mklittrow',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mklittrow',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('mklittrow',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database
-            chkmaster1 = check_mastercals(tasks['name'],'Littrow',logfiles,key,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'Littrow',logfiles,key,
                                           apred,telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2635,12 +2739,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' Response files to run')        
-            key,jobid = slrm.submit(tasks,label='mkresponse',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mkresponse',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('mkresponse',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database            
-            chkmaster1 = check_mastercals(tasks['name'],'Response',logfiles,key,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'Response',logfiles,key,
                                           apred,telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2703,12 +2807,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' PSFModel files to run')        
-            key,jobid = slrm.submit(tasks,label='mkpsfmodel',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mkpsfmodel',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('mkpsfmodel',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database
-            chkmaster1 = check_mastercals(tasks['name'],'PSFModel',logfiles,key,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'PSFModel',logfiles,key,
                                           apred,telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -2832,13 +2936,13 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' PSF files to run')
-            key,jobid = slrm.submit(tasks,label='makecal-psf',verbose=True,
+            key,jobid = submit_makecal(tasks,label='makecal-psf',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('makecal-psf',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if it ran okay and puts the status in the database
             #  'tasks' doubles as 'expinfo' for check_calib()
-            chkcal = check_calib(tasks,logfiles,key,apred,verbose=True,logger=logger)
+            chkcal = check_calib_missing(tasks,logfiles,key,apred,verbose=True,logger=logger)
             # Summary
             indcal, = np.where(chkcal['success']==True)
             logger.info('%d/%d apPSF successfully processed' % (len(indcal),len(chkcal)))
@@ -2911,13 +3015,13 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' wave files to run')
-            key,jobid = slrm.submit(tasks,label='makecal-wave',verbose=True,
+            key,jobid = submit_makecal(tasks,label='makecal-wave',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('makecal-wave',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if it ran okay and puts the status in the database
             #  'tasks' doubles as 'expinfo' for check_calib()
-            chkcal = check_calib(tasks,logfiles,key,apred,verbose=True,logger=logger)
+            chkcal = check_calib_missing(tasks,logfiles,key,apred,verbose=True,logger=logger)
             # Summary
             indcal, = np.where(chkcal['success']==True)
             logger.info('%d/%d apWave successfully processed' % (len(indcal),len(chkcal)))
@@ -2967,12 +3071,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' multiwave files to run')        
-            key,jobid = slrm.submit(tasks,label='mkmultiwave',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mkmultiwave',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('mkmultiwave',key,jobid,sleeptime=120,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database
-            chkmaster1 = check_mastercals(tasks['name'],'Wave',logfiles,key,apred,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'Wave',logfiles,key,apred,
                                           telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -3035,12 +3139,12 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
             gd, = np.where(tasks['cmd'] != '')
             tasks = tasks[gd]
             logger.info(str(len(tasks))+' LSF files to run')        
-            key,jobid = slrm.submit(tasks,label='mklsf',verbose=True,
+            key,jobid = submit_makecal(tasks,label='mklsf',verbose=True,
                                     logger=logger,**slurmpars)
             slrm.queue_wait('mklsf',key,jobid,sleeptime=60,verbose=True,
                             logger=logger) # wait for jobs to complete
             # This should check if the ran okay and puts the status in the database
-            chkmaster1 = check_mastercals(tasks['name'],'LSF',logfiles,key,
+            chkmaster1 = check_mastercals_missing(tasks['name'],'LSF',logfiles,key,
                                           apred,telescope,verbose=True,logger=logger)
             if chkmaster is None:
                 chkmaster = chkmaster1
@@ -3724,14 +3828,14 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
                     tasks['dir'][j] = os.path.dirname(logfile1)
                 logger.info('Creating '+str(ntorun)+' '+calnames[i]+' files')
                 label = 'makecal-'+calnames[i]
-                key,jobid = slrm.submit(tasks,label=label,verbose=True,logger=logger,**slurmpars1)
+                key,jobid = submit_makecal(tasks,label=label,verbose=True,logger=logger,**slurmpars1)
                 slrm.queue_wait(label,key,jobid,sleeptime=60,verbose=True,logger=logger) # wait for jobs to complete   
             else:
                 logger.info('No '+str(calnames[i])+' calibration files need/can to be run')
 
             # Step 4) Checks the status and update the database
             if ntorun>0:
-                chkcal1 = check_calib(calinfo[torun],logfiles,key,apred,verbose=True,logger=logger)
+                chkcal1 = check_calib_missing(calinfo[torun],logfiles,key,apred,verbose=True,logger=logger)
                 # Summary
                 indcal, = np.where(chkcal1['success']==True)
                 logger.info('%d/%d calibrations successfully processed' % (len(indcal),len(chkcal1)))
