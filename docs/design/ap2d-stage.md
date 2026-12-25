@@ -1,25 +1,45 @@
-# Design: a separate 2D stage (extraction, spectral calibration, wavelengths)
+# Design: a separate 2D stage (recipes, extraction, 1D calibration)
 
-Status: design only, nothing implemented (2026-12-24). The user's answers to the first round of questions are in section 10. The analysis of current behaviour is of `origin/daily` at `ea700436`. Line numbers below are from that commit. The new stage uses the `datamodel` layer (`dm.read`/`dm.write`, [datamodel.md](datamodel.md)).
+Status: design only, nothing implemented. Third version (2026-12-24), after the user's review; section 10 lists the decisions. The analysis of current behaviour is of `origin/daily` at `ea700436`, and line numbers are from that commit. The new code uses the `datamodel` layer (`dm.read`/`dm.write`, [datamodel.md](datamodel.md)).
 
-## 1. Goal and scope
+## 1. Goal and summary
 
-Today an exposure is extracted inside `ap2d.ap2d()`, once per *plan file*. Each kind of plan (visit, sky, cal, extra) takes a different branch, and the wavelength shift is done afterwards for the whole plan. The calibration builders (`makecal`) extract their own exposures again, through `process()`, to the same ap1D paths. The goal is one per-exposure stage that is generic (one rule table says how each exposure is processed), reliable (each exposure's processing is recorded and checked), and restartable at the sub-step level.
+Today an exposure is extracted inside `ap2d.ap2d()`, once per *plan file*. Each kind of plan (visit, sky, cal, extra) takes a different branch, `ap2d` builds missing calibrations on the fly, and the wavelength shift is done afterwards for the whole plan. The calibration builders (`makecal`) extract their own exposures again, to the same ap1D paths and with other settings. An ap1D may or may not have wavelengths, and nothing in the file says which.
 
-**The user's decision (2026-12-24).** The night runs in this order:
+The goal: every exposure with light in the fibers is extracted once, right after its PSF exists, and the calibration products are built from those extractions. Then every exposure is fully calibrated in a separate, cheap, per-exposure step. What each exposure uses is decided once per night, in one place, and recorded.
 
-| # | Step | Where |
-|---|---|---|
-| 1 | ap3d | `3d` step (unchanged) |
-| 2 | PSF calibrations (apPSF; model PSF from the library) | `cal` step, narrowed to PSF |
-| 3 | extraction of all relevant exposures | **new `2d` stage, sub-step `extract`** |
-| 4 | wavelength, flux and LSF calibrations, reusing step 3's arc/FPI/dome extractions where the settings match | **`2d`, sub-step `calib`** |
-| 5 | wavelength attach + FPI/sky shift, per exposure | **`2d`, sub-step `wave`** |
-| 6 | ap1dvisit | `visit` step (renamed from `apred`) |
+**The night:**
 
-Steps 3, 4 and 5 are one stage with internal sub-steps.
+```
+3d → psf → 2d → cal → calib1d → plan → visit
+```
 
-**Out of scope:** darks and internal flats (3D only, as today); the Littrow, wavecal `process`, `cal/lsf.py` and flux-cal special extractions, which keep their own paths at first (section 4.9); any change to the wavelength zero point, which the arcs set with the Gaussian line centres; the LSF (option A, Gaussian-fit centre zero), which this stage only passes through.
+| Step | Does | Reads | Writes | Parallel |
+|---|---|---|---|---|
+| `3d` | ap3d on every exposure, then that exposure's QA check (section 4.12) | apR, master cals | ap2D with QA header cards; QA in the DB through the streaming gather | per exposure |
+| `psf` | apPSF/apEPSF from the night's quartz/dome flats | ap2D | apPSF, apEPSF | per flat |
+| `2d` | the driver first resolves the extraction part of the recipes (section 4.2); then each task extracts one exposure with light (all but darks and internal flats), PSF and model PSF only, unfluxed, no wavelengths | DB exposure list and QA, master cal file, apPSFs; ap2D, model PSF | `exposure_recipe` rows, the night's cal build list; **ap1X** | recipes: in the driver (seconds per night); extraction: per exposure |
+| `cal` | apFlux → apWave → DailyWave → apWaveFPI → DailyLSF → telluric, the driver chooses the build list with the same rules | ap1X, DB exposures and QA | cal products | per product |
+| `calib1d` (new) | the driver resolves the calibration part from the products that were built; each task divides by apFlux, attaches wavelengths, FPI or sky shift | ap1X, cal products, `calib_status`, recipe | **ap1D** | per exposure |
+| `plan` | visit plans, built from what each visit's exposures actually used (a visit-level record, kept for backwards compatibility) | recipes | apPlan files | per night |
+| `visit` (renamed from `apred`) | ap1dvisit | ap1D, plans | apCframe, apPlate, apVisit | per visit |
+
+The 2D stage is the `ap2d` program with two sub-steps, `2d` and `calib1d`. They are separate driver steps because `cal` runs between them. Resolving recipes takes seconds per night once the QA is in the DB (section 4.2), so it is part of the `2d` driver rather than a step of its own.
+
+**Properties:**
+- Each step depends only on earlier steps, and nothing waits partway through a step.
+- Nothing is extracted twice, except the two special calibration extractions (section 4.4).
+- No step except `master`, `psf` and `cal` builds a calibration product.
+- **Reruns:**
+  - A new or fixed apFlux or wavelength solution needs `calib1d` and `visit` (seconds per exposure for `calib1d`): the `calib1d` driver re-resolves the calibration part.
+  - A new PSF needs `2d` (which re-resolves the recipes), `cal`, `calib1d` and `visit`.
+- **An ap1D exists only when it is fully calibrated.**
+
+**Out of scope:**
+- Darks and internal flats: ap2D only, as today.
+- The wavelength zero point, which the arcs set with Gaussian line centres. It is never changed.
+- The LSF model (option A, Gaussian-fit centre zero), which this design only passes through.
+- The planned physical FPI wavelength model and per-era PCA (`wavepca`). These enter later as new kinds of wavelength calibration in `cal` and `calib1d`.
 
 ## 2. How it works today
 
@@ -70,282 +90,352 @@ Pure extraction needs only the ap2D, the trace PSF and the model PSF. The flux c
 
 | # | Bug | Lines | Effect | How the design removes it |
 |---|---|---|---|---|
-| B1 | The FPI-flux check after the frame loop reads only `framenum`, i.e. the **last** frame of the loop, and sets `fpiid=0` for the whole plan. | `ap2d.py:1347-1366` (`outfile1 = load.filename('1D',num=framenum,chip='b')`) | If the FPI lamp was off for part of a visit, every frame gets the last frame's choice: some get an FPI "shift" from unlit fibers, or all get sky lines when most could have used FPI. | The FPI-vs-sky decision is made per exposure, from that exposure's own FPI-fiber flux (section 4.6). |
-| B2 | Inside the `j` frame loop, the PSF is looked up as `planstr['APEXP']['psfid'][i]`, where `i` is the **plan** index. | `ap2d.py:1276-1284` | `ap2d` is called with one plan, so `i=0`, and every frame is extracted with frame 0's PSF. That is harmless when all psfids are equal. It is wrong when the PSF library gives each frame its own PSF (`:1068-1069`), which is exactly the case it exists for. With several plans and fewer frames than `i`, it is an IndexError. The modelpsf fallback also writes to element `i`. | The recipe holds one `psfid` per exposure, and extraction takes only the recipe. |
-| B3 | The missing-model-PSF branch runs `makecal --modelpsf str(planstr['responseid'])`. | `ap2d.py:1204` | `responseid` is 0 by default (`:1179`), so it asks for model PSF 0 instead of `planstr['modelpsf']`. The check that follows then halts. | The stage never builds calibrations as a side effect; a missing input fails that exposure's recipe (section 4.3). |
+| B1 | The FPI-flux check after the frame loop reads only `framenum`, i.e. the **last** frame of the loop, and sets `fpiid=0` for the whole plan. | `ap2d.py:1347-1366` (`outfile1 = load.filename('1D',num=framenum,chip='b')`) | If the FPI lamp was off for part of a visit, every frame gets the last frame's choice: some get an FPI "shift" from unlit fibers, or all get sky lines when most could have used FPI. | The FPI-vs-sky decision is made per exposure, from that exposure's own FPI-fiber flux (section 4.7). |
+| B2 | Inside the `j` frame loop, the PSF is looked up as `planstr['APEXP']['psfid'][i]`, where `i` is the **plan** index. | `ap2d.py:1276-1284` | `ap2d` is called with one plan, so `i=0`, and every frame is extracted with frame 0's PSF. That is harmless when all psfids are equal. It is wrong when the PSF library gives each frame its own PSF (`:1068-1069`), which is exactly the case it exists for. With several plans and fewer frames than `i`, it is an IndexError. The modelpsf fallback also writes to element `i`. | The recipe holds one `psfid` per exposure, and extraction takes only the recipe; the PSF library is gone. |
+| B3 | The missing-model-PSF branch runs `makecal --modelpsf str(planstr['responseid'])`. | `ap2d.py:1204` | `responseid` is 0 by default (`:1179`), so it asks for model PSF 0 instead of `planstr['modelpsf']`. The check that follows then halts. | No calibration building in ap2d or ap3d (section 4.9); a missing input is a `missing_input` status. |
 | B4 | `fixfiberid` and `badfiberid` are only assigned if their keys are in the plan. Otherwise the next line reads an unbound name. | `ap2d.py:1247-1256` | NameError for a sky-wave plan without those keys. | The plugmap source is in the recipe; there are no plan-key lookups. |
 | B5 | `file_mkdir,outdir` (IDL leftover) is a no-op tuple. | `ap2d.py:1325` | The output directory is not created; `ap2dproc` happens to work only because `outdir` normally exists. | Use `os.makedirs(..., exist_ok=True)`. |
-| B6 | The PSF-library per-exposure psfids are never built: the `makecal --psf` check uses only `planstr['psfid']`. | `ap2d.py:1097-1117` vs `:1068` | If one of those PSFs is missing, extraction halts. | PSFs are made in step 2. The recipe check fails that exposure only. |
-| B7 | The log line uses the total time `t0`, not the plan's `t1`. | `ap2d.py:1391` | Wrong timing in apDiag. | – |
+| B6 | The PSF-library per-exposure psfids are never built: the `makecal --psf` check uses only `planstr['psfid']`. | `ap2d.py:1097-1117` vs `:1068` | If one of those PSFs is missing, extraction halts. | PSFs are made in the `psf` step; no PSF library. |
+| B7 | The log line uses the total time `t0`, not the plan's `t1`. | `ap2d.py:1391` | Wrong timing in apDiag. | Fixed in M0; the code is then replaced. |
 
-Two inherited behaviours that are not clearly bugs (open questions, section 10):
+Two inherited behaviours that are not clearly bugs; both go away in the new design:
 
-- **The `flavor=='flux'` test never matches.** `ap2d.py:1326` skips flux division for `flavor=='flux'` exposures, but `mkplan` writes only `object` and `psf` (`mkplan.py:808-819`). So arcs and quartz flats in the cal plan are flux-divided. The IDL code does the same (`ap2d.pro:278`).
-- **ARCLAMP ap1Ds are overwritten** by the cal plan after apWave was built from them (section 2.1).
+- **The `flavor=='flux'` test never matches.** `ap2d.py:1326` skips flux division for `flavor=='flux'` exposures, but `mkplan` writes only `object` and `psf` (`mkplan.py:808-819`). So arcs and quartz flats in the cal plan are flux-divided. The IDL code does the same (`ap2d.pro:278`). In the new design every exposure is flux-calibrated in its ap1D, and the builders read the unfluxed ap1X.
+- **ARCLAMP ap1Ds are overwritten** by the cal plan after apWave was built from them (section 2.1). In the new design the builders read ap1X, which nothing overwrites.
 
-Found in passing, outside `ap2d` (follow-ups, not part of this design): `check_ap3d` sets the whole `exposure_pk` column on each loop pass, so every row gets the last exposure's pk (`apogeedrp.py:496`). Also, `run()` logs the steps as 5), 6), 7) while the comments number them 4), 5), 6) (`:4717`).
+Found in passing, outside `ap2d`: `check_ap3d` sets the whole `exposure_pk` column on each loop pass, so every row gets the last exposure's pk (`apogeedrp.py:496`). Also, `run()` logs the steps as 5), 6), 7) while the comments number them 4), 5), 6) (`:4717`). Both are fixed when `apogeedrp.py` is changed (M6).
+
 
 ## 4. Design
 
-### 4.1 Sub-steps
+### 4.1 Two files per exposure: ap1X and ap1D
 
-```
-2d stage, for one night (or a list of MJDs)
-  recipe   resolve one Recipe per exposure (serial, seconds)
-  extract  ap2D -> ap1D, per exposure (Slurm, parallel)        [user step 3]
-  calib    apWave, DailyWave, apWaveFPI, apFlux, DailyLSF       [user step 4]
-           (per product, parallel within a type, as rundailycals)
-  wave     wavelengths + FPI/sky shift into the ap1D,            [user step 5]
-           per exposure (Slurm, parallel)
-  check    status rows into the DB, summary for the e-mail
-```
+| | **ap1X** (new): the extraction | **ap1D**: the calibrated spectrum |
+|---|---|---|
+| File | `ap1X-[abc]-NNNNNNNN.fits.fz` | `ap1D-[abc]-NNNNNNNN.fits.fz` |
+| Written by | `2d` | `calib1d` |
+| Read by | `cal` builders, `calib1d`, QA of calibration exposures | `visit`, QA, monitor, everything downstream today |
+| HDU 0 | header: `FILETYPE = 'APOGEE 1D extraction, uncalibrated'`, `PSFFILE`, model PSF, `EXTRTYPE`, χ² of the 2D model, the extraction part of the recipe | header: `RAWFILE` (its ap1X), `FLUXFILE`, `WAVEFILE`, `FPIFILE`, shift method and result, the full recipe |
+| HDUs 1–3 | FLUX, ERROR, MASK: unfluxed, no wavelengths | FLUX, ERROR, MASK: divided by apFlux (as today) |
+| HDUs 4–6 | – | WAVELENGTH, WAVECOEF, FPITABLE (as today; FPITABLE empty when sky lines were used) |
+| HDU 7 | – | **FLUXCAL**: the apFlux array that was divided in |
+| Size, uncompressed | ~18 MB per exposure | ~36 MB per exposure (ap2D: ~126 MB) |
 
-**Dependencies.** Each exposure's tasks depend only on what its recipe names. The stage schedules in waves:
+The ap1D keeps today's HDUs 0–6 in the same order. FLUXCAL is added at the end, so readers that go by HDU number still work. The name `ap1X` doesn't begin with `ap1D`, so a pattern like `ap1D*` or `*1D*` can't pick up an uncalibrated extraction. There is one such pattern in the pipeline now (`cal/mklittrow.py:121`), and users' scripts will have more.
 
-1. `recipe` for all exposures.
-2. `extract` for the **calibration-type** exposures (DOMEFLAT, ARCLAMP, FPI, QUARTZFLAT). Their recipes need only the PSF and model PSF.
-3. `calib`: apFlux (from the dome extractions); apWave per arc, then DailyWave; apWaveFPI (needs DailyWave); DailyLSF (needs DailyWave and the arc/FPI ap1Ds). Telluric (needs DailyWave and LSF) is proposed as the last item here (open question 2).
-4. `extract` for the **science-type** exposures (OBJECT, sky, extra). These recipes name an apFlux, so they wait for wave 3's flux products but not for wave or LSF. In practice they can be submitted as soon as apFlux is done.
-5. `wave` for every exposure whose recipe has a waveid or fpiid.
+**Rules for ap1D:**
+1. **An ap1D exists only when it is fully calibrated**, i.e. flux-calibrated and with wavelengths. An exposure that can't be calibrated has only its ap1X, and its status row says why. The `calib1d` driver picks among the products that were actually built, with today's `mkplan` fallbacks (the nearest apFlux of another plug group, the nearest night's wavelength solution), so this happens only when no usable calibration exists.
+2. **A failed shift is still calibrated, but flagged.** If the FPI or sky shift fails, `calib1d` writes the ap1D with the unshifted wavelengths and `WSHIFTOK = F`. The visit summary and the e-mail count these exposures.
+3. **Re-extraction removes the ap1D.** When `2d` re-extracts an exposure (for a new PSF), it deletes that exposure's ap1D. The ap1D would otherwise disagree with its own ap1X. `calib1d` remakes it.
+4. **A failed rerun keeps the old ap1D.** If a `calib1d` rerun fails for an exposure (a broken new calibration, say), the previous ap1D stays and is marked `stale` in the DB. Its header still says which calibrations it used. On a new night there is no old ap1D.
+5. **Every type gets an ap1D**: objects, sky, extras, quartz flats, dome flats, arcs and FPIs. A dome flat divided by its own apFlux is close to 1, which makes a useful QA check.
+6. **Legacy files.** ap1Ds from earlier reductions (`.fits`, no `RAWFILE` card, sometimes without wavelengths) are still read as today. Readers look for `.fits.fz` first, then `.fits`.
+7. **Atomic writes.** Each file is written to a temporary name and then moved into place with `os.replace`, so a crash never leaves a half-written file.
 
-**Why science extraction waits for apFlux.** The flux division happens in memory inside `ap2dproc` (float64 arrays, divided, then cast to float32 when written: `ap2d.py:751-773`, `:892-894`). If the division moved to a later pass over the float32 file, the ap1D flux could differ from today's by an ulp. That would break the identical-output checks (section 7), and it would need a second, unfluxed copy of every science ap1D. Ordering the extraction after apFlux keeps a single write and today's arithmetic. The cost is a short wait: a dome flat's apFlux takes minutes, while the night's extraction takes hours. This is the one place where the stage interleaves the user's steps 3 and 4. For every other exposure the order is exactly 3 → 4 → 5.
+**Compression.** Both files are tile-compressed with fpack's scheme, losslessly:
+- float images (FLUX, ERROR, WAVELENGTH, FLUXCAL) with `GZIP_2` (byte-shuffled gzip) and no quantization;
+- integer masks with `RICE_1`;
+- the FPITABLE binary table uncompressed (it is small).
 
-### 4.2 The per-exposure recipe
+The files are written in-process by the datamodel writer, as astropy `CompImageHDU`s; no `fpack` program is needed. The data come back bit for bit, headers stay uncompressed (fast header reads), and single HDUs can be read without decompressing the rest. astropy and fitsio read these files directly. Command-line and IDL users need `funpack` (from cfitsio). The `.fits.fz` name follows the ap2Dmodel precedent (`ap2d.py:1385`; ApLoad adds the suffix, `apload.py:1225`).
 
-One module, `apred/stage2d/recipe.py`, with one rule table in code, replaces the extraction settings now spread across `mkplan` (`:711-800`, `:1118-1340`) and `ap2d`'s branches (`:1014-1264`).
+Lossy quantization would save more, but it changes every pixel by a fraction of the noise, and on arc and FPI ap1X spectra that could move the line centres that set the wavelength zero point. The real compression ratios are not measured yet (open question 1). The estimate is about 2× overall: the mask and the smooth WAVELENGTH and FLUXCAL arrays compress well, and noisy flux and errors only about 1.2–1.5×. WAVELENGTH stays float64. float32 spacing at 16000 Å is ~0.002 Å, ~0.04 km/s, too coarse for RVs.
 
-```python
-@dataclass(frozen=True)
-class Recipe:
-    num: int
-    exptype: str              # OBJECT, SKY, ARCLAMP, FPI, DOMEFLAT, QUARTZFLAT, EXTRA
-    psfid: int                # trace PSF (apPSF/apEPSF)
-    modelpsf: str | None      # "sparseid-psfid", or None -> exttype 4
-    exttype: int              # 4 or 5
-    fluxid: int | None        # apFlux used in extraction, None = no division
-    waveid: int | None        # dailywave MJD or apWave id, None = no wavelengths
-    fpiid: int | None         # apWaveFPI exposure, None = no FPI
-    shift: str                # "fpi_or_sky", "sky", "none"
-    skyrows: str              # "plugmap", "all", "none"   (sky-line fibers)
-    plugmap: str | None       # confSummary-<configid>.par / plPlugMapM-... / None
-    lsfid: int | None         # recorded only; for ap1dvisit and the LSF cal
-    reason: dict              # rule name and inputs, for the log and header
-    def extraction_key(self) -> str: ...   # hash of (psfid, modelpsf, exttype, fluxid, code version)
-    def wave_key(self) -> str: ...         # hash of (waveid, fpiid, shift, skyrows)
-```
+### 4.2 Recipes: resolved in the `2d` driver
 
-**Rule table.** These rules reproduce today's choices exactly; changing a rule is a separate, reviewed step (section 7).
+One module, `apred/stage2d/recipe.py`, holds one rule table in code and the visit-grouping function (which `mkplan` also imports). It replaces the extraction and calibration choices now spread across `mkplan` (`:711-800`, `:1118-1340`), `ap2d`'s branches (`:1014-1264`) and `rundailycals`' per-type product selection (`apogeedrp.py:3295-3541`).
 
-| Exposure type | psfid | modelpsf | fluxid | waveid | fpiid | shift | plugmap |
+**Each driver resolves the part of the recipe it needs, once per night, before it submits any task.** All three use the same module and the same DB, so they can't disagree:
+
+| Driver | Resolves | When |
+|---|---|---|
+| `2d` | the extraction part: psfid, modelpsf, exttype | after `psf`; the PSFs exist, so this is final |
+| `cal` | the night's build list: which dome flat becomes the apFlux for each plug group, which arcs go into apWave/DailyWave, which FPI exposure becomes the apWaveFPI, plus DailyLSF and telluric (`rundailycals` makes this choice today) | before submitting the builders |
+| `calib1d` | the calibration part: fluxid, waveid, fpiid, lsfid, the shift method and plugmap source, chosen among the products whose `calib_status` says success, with today's fallback order | after all of `cal` has finished, so the set of good products is fixed |
+
+Resolution happens in the drivers, centrally, for three reasons. The rules need the whole night ("nearest apPSF", "apFlux of the same plug group", "FPI nearest the visit"). Per-exposure tasks running in parallel could each see a different set of finished products, so two exposures of a visit could end up with different calibrations. And it is cheap (below), so it needs no step of its own: a step pays for itself only when the work is slow enough to parallelise. The tasks only read their exposure's record; a task with no record stops with an error.
+
+The calibration choice is made after the products exist, as today's late `plan` does, so it uses the calibrations that actually finished. If a product failed, the next one in the fallback order is used, and the record says so (`reason = 'fallback: apFlux NNNNNNNN failed'`).
+
+Each record gives the rule that chose each value, and keys over the extraction and calibration parts.
+
+**Inputs:**
+- the night's exposures from the DB (exptype, nread, configid/plate, design, field, gang state / plug group);
+- the QA result for each exposure, from the DB (section 4.12), so no image is read;
+- the master calibration file (`data/cal/apogee-n.par`: model PSF, LSF, ...);
+- the apPSFs that exist after `psf` (for `2d`), and the `calib_status` rows of the products (for `calib1d`).
+
+**Cost.** With the QA in the DB, resolving a night is DB queries, file-existence checks and the rules: about 1–2 s per night.
+- **Nightly:** a couple of seconds, serially in the driver.
+- **Full rerun** (all APO data since 2011 and LCO since 2017, roughly 6,000 nights and 600,000 exposures): the driver queries the DB once for the whole MJD range (exposures, QA, existing products), then resolves the nights in memory, in parallel across a node's cores. Minutes, against tens of thousands of CPU-hours for the extraction.
+- For comparison: computing the QA check here instead, as `mkplan` does today, would read each object's chip-b ap2D (~16 MB, 0.5–1 s each, `check.py:217-226`), about 5–6 TB and 50–100 CPU-hours for a full rerun. Today `makeplanfiles` also runs `mkplan` only 2 at a time "so we don't overload the database" (`apogeedrp.py:3690-3691`), which makes planning a full rerun take days. The bulk query avoids that.
+
+**Rule table.** The first version reproduces today's choices; every change after that is reviewed on its own. Lists in brackets are in fallback order, best first; `calib1d` uses the first that was built.
+
+| Type | psfid | modelpsf | fluxid | waveid | fpiid | shift | sky fibers |
 |---|---|---|---|---|---|---|---|
-| OBJECT | nearest existing quartz apPSF, else dome, else nearest quartz/dome exposure (`mkplan.py:1129-1148`) | FPS: library `caldata['modelpsf']` (`mkplan.py:775-779`); plate era: none | dome apFlux of the same plug group, else nearest (`:1149-1179`) | DailyWave of the MJD if it exists, else none (`:1053-1060`) | FPS and MJD≥59604: apWaveFPI nearest the **visit's mean exposure number** (`:1188-1194`) | `fpi_or_sky` if fpiid, else `sky` | confSummary (FPS) / plPlugMap (plates) |
-| SKY | as the visit it belongs to | same | same | same | none | `sky` | `all` rows |
-| ARCLAMP | as `makecal --wave` uses (`cal/wavecal.py:232`): the night's PSF/modelpsf | same | **none** (so `makecal --wave` can reuse it; section 4.9) | none | none | none | none |
-| FPI | as `makecal --fpi` (`cal/fpi.py:90`) | same | none | none | none | none | none |
-| DOMEFLAT | as `makecal --flux` (`cal/fluxcal.py:491`) | same | none | none | none | none | none |
-| QUARTZFLAT | `calpsfid` (last quartz of the night, `mkplan.py:1083`) | library | `calfluxid` (`:1280-1287`) | none | none | none | none |
-| EXTRA | as the extra plan (`:1304-1337`) | library | `calfluxid` | none | none | none | none |
-| DARK, INTERNALFLAT | – no recipe, not extracted – | | | | | | |
+| OBJECT | nearest existing quartz apPSF, else dome (`mkplan.py:1129-1148`) | from the master cal file (`mkplan.py:775-779`) | [its plug group's dome flats, nearest first; then the other plug groups', nearest first] (`:1149-1179`) | [the night's DailyWave; then the nearest nights', nearest first] | FPS, MJD ≥ 59604: [the night's FPI exposures, nearest the visit's mean exposure number first (`:1188-1194`); then none, i.e. sky] | FPI if its fibers are lit, else sky (section 4.7) | plugmap: confSummary (FPS) / plPlugMap (plates) |
+| SKY | as its visit | same | same | same | none | sky | all 300 rows |
+| EXTRA | as the extra plan (`:1304-1337`) | same | `calfluxid` (`:1279-1287`) | as OBJECT | none | sky if the plugmap has sky fibers, else none | plugmap |
+| QUARTZFLAT | `calpsfid` (`:1083`) | same | `calfluxid` | as OBJECT | none | none | – |
+| DOMEFLAT | as `makecal --flux` today | same | its plug group's apFlux (often itself) | as OBJECT | none | none | – |
+| ARCLAMP | as `makecal --wave` today (`cal/wavecal.py:232`) | same | as QUARTZFLAT | as OBJECT | none | none | – |
+| FPI | as `makecal --fpi` today (`cal/fpi.py:90`) | same | as QUARTZFLAT | as OBJECT | none | none | – |
+| DARK, INTERNALFLAT | – not extracted – | | | | | | |
 
-**Inputs to the resolver:** the night's `expinfo` (exptype, nread, configid, designid, plug group, QA `check.check` mask), the calibration inventory (`mkcal.getcal` plus which products exist), and the visit grouping. The grouping (consecutive OBJECT exposures of one plate/config, `mkplan.py:1115-1118`) moves into a small function that `mkplan` also calls, so both always agree. It is needed for the "nearest FPI to the visit mean" rule and for SKY. The PSF-library path (`psflibrary`, `ap2d.py:1036-1072`) is dropped (decision 4): the model PSF covers every case. It is meant for all data, but model PSFs exist today only for the FPS era (`data/cal/apogee-n.par:70-71` from MJD 59549, `apogee-s.par:19` from 59810). Until plate-era model PSFs are built (yearly master cals, a separate project), the plate-era rule stays as today: trace PSF only, exttype 4.
+There is no PSF library any more (`psflibrary`, `ap2d.py:1036-1072`): the model PSF covers every case. It is meant for all data, but model PSFs exist today only for the FPS era (`data/cal/apogee-n.par:70-71` from MJD 59549, `apogee-s.par:19` from 59810). Until per-era model PSFs are built for the plate era, which is a separate project (they are yearly master cals), the plate-era rule stays as today: trace PSF only, exttype 4.
 
-**Where the recipe is recorded:**
-- in the ap1D primary header, new cards `R2DVERS` (rule-table version), `R2DPSF`, `R2DMPSF`, `R2DFLUX`, `R2DWAVE`, `R2DFPI`, `R2DSHIFT`, `R2DXKEY` and `R2DWKEY`, beside the existing `PSFFILE`, `FLUXFILE`, `WAVEFILE` and `FPIFILE`;
-- in a per-night recipe file `apRecipe-<mjd>.yaml` (open question 3, section 10): one block per exposure listing the calibrations chosen for it, the per-exposure counterpart of today's plan files, for review, reruns and the harness;
-- in the DB status rows (section 4.7).
+**Reruns.** Each driver re-resolves its part and compares it with the stored record. `2d` re-extracts only where the extraction key changed, and `calib1d` recalibrates only where the calibration key changed. After a calibration product is remade or fixed, only `calib1d` (and `visit`) need to run.
 
-The rule table is the only place that says "an arc is extracted without flux". Visit plan files keep only what `Visit.from_planfile` reads (`visit/visit.py:149-176`: mjd, plateid, APEXP, waveid, lsfid, fluxid, field, platetype, force, designid, ...). `psfid`, `modelpsf`, `psflibrary`, `fpi`, `sparseid`, `fiberid` and `responseid` leave the visit plans once the stage is live (section 7, step M7).
+**No override file.** Manual overrides aren't used in practice, so there is none. A one-off case can still be handled by editing the table rows before `2d`/`calib1d`.
 
-### 4.3 Extraction (`extract`)
+### 4.3 The `2d` step
 
-`stage2d.extract.run(recipe, load, clobber=False)`:
+`stage2d.extract.run(num, load, clobber=False)` runs as one task per exposure:
 
-1. Checks the inputs the recipe names exist (ap2D, apPSF/apEPSF with 300 traces, model PSF, apFlux). If one is missing, the status is `missing_input` with the file name. It **never** runs `makecal` (B3, B6).
-2. If the ap1D exists and its header `R2DXKEY` equals `recipe.extraction_key()`, skips the extraction (status `reused`) unless `clobber`. This is how step 4 reuses step 3's work, and how a rerun skips finished exposures.
-3. Otherwise it calls `ap2dproc(inpfile, psffile, recipe.exttype, modelpsffile=..., fluxcalfile=..., wavefile=None, ...)`. `ap2dproc` stays the extraction kernel. The `skywave`/`plugmap`/`wavefile` arguments and the response branch become unused by the stage (kept for the cal code), and the write stays the `dm` "1D" layout.
-4. Writes the recipe cards and `AP2DSTAT = 'EXTRACTED'`.
-5. Compresses the ap2Dmodel (today `ap2d.py:1377-1389`), per exposure.
+1. Reads the exposure's recipe from the table (the driver resolved it before submitting).
+2. Checks the inputs exist: ap2D, apPSF/apEPSF with 300 traces, model PSF. If one is missing, the status is `missing_input` with the file name. It **never** builds a calibration (B3, B6).
+3. If the ap1X exists and its `R2DXKEY` matches the recipe, the exposure is skipped (unless `clobber`).
+4. Calls `ap2dproc(inpfile, psffile, exttype, modelpsffile=..., fluxcalfile=None, wavefile=None, ...)`. `ap2dproc` stays the extraction kernel; its flux-division and wavelength code moves to `calib1d`. It writes the ap1X through `dm.write` (new `1X` layout).
+5. Deletes the exposure's ap1D if one exists (rule 3).
+6. Compresses the ap2Dmodel (today `ap2d.py:1377-1389`).
 
-Uses the existing per-file lock (`utils.lock`, `ap2d.py:309-340`).
+It uses the existing per-file lock (`utils.lock`, `ap2d.py:309-340`).
 
-### 4.4 Calibration (`calib`)
+### 4.4 The `cal` step
 
-The stage calls the existing builders, `makecal --flux/--wave/--dailywave/--fpi/--dailylsf`, through the same Slurm submission and `check_calib` that `rundailycals` uses today (`apogeedrp.py:3295-3640`). Those blocks move into `run2d`. Two changes:
+The `cal` step runs the nightly builders in today's order (`rundailycals`, `apogeedrp.py:3295`): flux → arcs (apWave) → DailyWave → FPI (apWaveFPI) → DailyLSF → telluric. Its driver chooses the night's build list with the shared rules (section 4.2) and builds it through the same Slurm submission and `check_calib` as today. Apart from PSF, which has moved to its own step before `2d`, all the calibration products are made here. The model PSF is a yearly master cal and stays in `master`.
 
-- **Reuse.** `process()` (`apred/process.py`), which every builder calls to get its ap1Ds, checks `R2DXKEY` against the builder's own extraction key. If they match, it reads the stage's ap1D (status `reused`). If not, it extracts with its own settings **into the builder's work directory** (section 4.9), never into the exposures directory. The rule table copies the builders' settings for arcs, FPIs and domes, so their keys match; M3 checks that.
-- **Order.** flux → arcs (apWave) → dailywave → fpi → dailylsf, as in `rundailycals` today (`:3295`).
-
-The wavelength zero point is unchanged: apWave and DailyWave still come from the arc Gaussian centres. The FPI model and per-era `wavepca` (tentative) are future inputs here. Each enters as a new `waveid` kind that the `wave` sub-step understands; the rest of the stage is untouched.
-
-### 4.5 Wavelength attach and shift (`wave`)
-
-`stage2d.wave.run(recipe, load)` works on one exposure:
-
-1. Reads the ap1D through `dm.read("1D", ...)`.
-2. Decides the shift method (section 4.6).
-3. Computes the wavelengths **from the base calibration only** (DailyWave/apWave for sky, apWaveFPI for FPI), never from the wavelengths already in the ap1D. The result then doesn't depend on how often `wave` has run, so it can be rerun safely. Today's code already does this when `waveid>0` (`wave.py:2172-2188`, `fpi.py:771-778`). The `waveid==0` "delta from existing ap1D" path of `skycal` (`wave.py:2208-2212`) is not used by the stage.
-4. Writes WAVELENGTH, WAVECOEF, FPITABLE (FPI) and the header cards (`WAVEFILE`, `FPIFILE`, `FPIPAR*`, sky shift parameters, `R2DWKEY`, `AP2DSTAT='WAVECAL'`, `WSHIFT` = fpi/sky/none, `WSHIFTOK`) through `dm.write`, keeping FLUX/ERROR/MASK as read.
-5. If the shift fails (too few sky lines, FPI fit fails), it writes the unshifted base wavelengths, sets `WSHIFTOK=F` and records status `wave_noshift`. This replaces today's silent skip (`wave.py:2242`) with a recorded, visible result.
-
-To get there, `wave.skycal` and `fpi.fpi1dwavecal` are each split into a per-exposure function that computes and returns the solution (`skyshift(frame, waves, skyrows, skylines)` and `fpishift(frame, fpiwave, fpirows)`) and the plan-level loops and plots that call it. The plan-level QA (`skydithershift-*.png`, the shift of each frame relative to the first, `wave.py:2353-2390`, and `html/skywavecal.html`) moves to a per-visit QA function. It needs the whole visit, not one exposure.
-
-**Rerun after a new wavelength cal:** `ap2d --mjd M --substeps wave --clobber` (or automatically: `wave` redoes any exposure whose `R2DWKEY` differs from the new recipe's). Extraction and flux are not touched. Then ap1dvisit is rerun for the affected visits.
-
-### 4.6 FPI or sky, per exposure
-
-For a recipe with `shift == 'fpi_or_sky'`, `wave` measures that exposure's own FPI-fiber flux on chip b, with today's test (`ap2d.py:1352-1366`): fibers 75,225 (apo25m) or 87,218 (lco25m), 13-pixel means over the first 157×13 pixels, `median/nread < 20` means "no FPI". It uses FPI if lit, else sky lines on the plugmap sky fibers. The measured value and decision go in the header (`FPIFLUX`, `WSHIFT`). This fixes B1.
-
-For identical output during migration (M5), the stage can run in a "plan-compatible" mode that applies the last-frame decision to the whole visit. That mode is used only to show the per-exposure code reproduces today's output, then removed. Only visits where the FPI was lit for some frames and not others change.
-
-### 4.7 Restart, rerun and status
-
-- **Granularity:** per exposure × sub-step, plus per product for `calib`.
-- **Idempotence:** `extract` is keyed by `R2DXKEY`, `wave` by `R2DWKEY`. A sub-step skips when its key matches and the status is good, unless `--clobber`. A changed recipe (a new apFlux, a new DailyWave) changes the key, so only the dependent sub-steps rerun.
-- **CLI:** `ap2d --mjd M [--num N ...] [--substeps recipe,extract,calib,wave] [--types OBJECT,SKY,...] [--clobber]`, and `ap2d --planfile P` as a compatibility shim until M8 (it resolves recipes for the plan's exposures and runs `extract,wave`).
-- **DB.** `exposure_status` (existing table, same columns: `apogeedrp.py:857-861`) gets proctypes `AP2D` (extract, success = files written with the expected `R2DXKEY`; the name is kept so `visit_status.ap2d_success` and existing queries keep their meaning) and `AP2DWAVE` (success = `AP2DSTAT=='WAVECAL'`). The `planfile` column holds the recipe file. The calibrations keep `calib_status` (`check_calib`, `:652`). Exposures with `WSHIFTOK=F` are `success=True` but counted separately in the summary. No schema change is needed. A recipe table (`exposure_recipe`: num, mjd, telescope, apred_vers, psfid, modelpsf, fluxid, waveid, fpiid, shift, keys) is optional (open question 1).
-
-### 4.8 Wavelengths: keep them in the ap1D
-
-**Decision: the wavelengths stay in the ap1D**, updated in place by `wave`.
-
-- **No downstream reader changes.** `ap1dvisit` (`visit/read.py`), `qa.makePlateSum`, `dailylsf`, `fpi`, `cal/lsf.py`, `ApLoad.ap1D/spectrum` and `astra` all read the wavelengths from the ap1D (HDUs 4-6). A separate product would need each of them changed, and every old ap1D in every release would still need the old path.
-- **Reruns don't need a separate file.** Because `wave` starts from the base cal (4.5, point 3), rewriting HDUs 4-6 can be repeated. Flux and extraction are kept as they are.
-- **The ap1D says what it is.** `AP2DSTAT`, `R2DWKEY`, `WSHIFT` and `WSHIFTOK` say whether the wavelengths are final and how they were made. That is what a separate product would have added.
-- **Against:** an update rewrites a ~30 MB file per exposure, and a crash in the middle of a write could leave an ap1D that is half updated. The mitigation is to write to a temporary file and `os.replace` it, which is atomic on one filesystem.
-
-The alternative, `apWave1D-<num>` (WAVELENGTH, WAVECOEF, FPITABLE per exposure) with the ap1D holding only the extraction, is cleaner, but it would change seven readers and the data model of a released product. It could come later, once readers go through `ApLoad.read`.
-
-`ap1dvisit` changes in one way: `attach_calibration`'s fallback (`visit/read.py:276-281`) logs a warning and records the exposure in the visit summary when it uses it. Once the stage is live, it refuses an ap1D with `AP2DSTAT != 'WAVECAL'` unless asked (`--allow-nowave`). That ends the silent fallback (section 2.5).
-
-### 4.9 Calibration code with special extractions
-
-**Rule (decision 1):** the exposures directory holds only the 2D stage's ap1D of each exposure, made from its recipe. A calibration builder that needs an extraction with other settings writes it to its own work directory, `cal/<instrument>/<product>/work/<id>/` (e.g. `cal/apogee-n/lsf/work/53780015/`), and deletes it when the product is written (kept with `--keep-work` for debugging). Two builders can then no longer overwrite each other's files or the science ones, and the arc case of section 2.1 disappears.
-
-How each builder fits:
+**The builders read ap1X instead of extracting:**
 
 | Builder | Today | New |
 |---|---|---|
-| `makecal --wave` (`cal/wavecal.py:232`), `mkwave`, `mkmultiwave` | Extracts arcs (no flux) into the exposures directory | Same settings as the ARCLAMP recipe, so it reuses the stage's ap1D. |
-| `makecal --fpi` (`cal/fpi.py:90`), `mkfpi` | Extracts FPIs (no flux) into the exposures directory | Same settings as the FPI recipe: reuse. |
-| `makecal --flux` (`cal/fluxcal.py:487-491`), `mkflux` | Deletes the dome ap1D and re-extracts it (`nocr`, `nfs=1`) | `nocr`/`nfs` are ap3d options and `process()` doesn't redo an existing ap2D, so the extraction matches the DOMEFLAT recipe: reuse, no delete. |
-| `cal/lsf.py` (`:1263`, `:1285`), `mklsf` | Extracts arcs with `waveid` and `skywave=True`, and FPIs with `waveid`, into the exposures directory | Settings differ: extracts into `cal/<instrument>/lsf/work/`, deleted afterwards (decision 3). |
-| Littrow (`cal/littrow.py:186-200`, `cal/mklittrow.py:78-128`) | Chip b only, own empirical PSF; `mklittrow` already moves its files to the Littrow directory | Same pattern, in the work directory. |
-| `dailylsf` (`cal/dailylsf.py:187-207`) | Reads the night's arc and FPI ap1Ds | Reads the stage's ap1Ds, which now always have the recipe settings. |
+| `makecal --flux` (`cal/fluxcal.py:487-500`), `mkflux` | deletes the dome ap1D and re-extracts it through `process()` (with `nocr`, `nfs=1`, which are ap3d options and have no effect on an existing ap2D) | reads the dome's ap1X |
+| `makecal --wave` (`cal/wavecal.py:232`), `mkwave`, `mkmultiwave` | extracts the arcs (no flux) into the exposures directory | reads the arcs' ap1X |
+| `makecal --fpi` (`cal/fpi.py:90`), `mkfpi`, `fpi.py` frame reads (`:90`, `:233`) | extracts the FPIs (no flux) | reads the FPIs' ap1X |
+| `dailylsf` (`cal/dailylsf.py:187-207`) | reads the night's arc and FPI ap1Ds (`_triplet(load, "1D", ...)`) | reads ap1X (`"1X"`) |
+| `cal/lsf.py` (`:1263`, `:1285`), `mklsf` | extracts arcs with `waveid` and `skywave=True`, and FPIs with `waveid`, into the exposures directory | settings differ: extracts into `cal/<instrument>/lsf/work/<id>/` and deletes the files afterwards. It could later read ap1X plus DailyWave instead. |
+| Littrow (`cal/littrow.py:186-200`, `cal/mklittrow.py:78-128`) | chip b only, with its own empirical PSF; `mklittrow` already moves its files to the Littrow directory | the same pattern, in `cal/<instrument>/littrow/work/`, deleted afterwards |
 
-Today only the Littrow code keeps its special files apart (and `cal/lsf.py` uses a temporary directory, `:1303-1307`, but only for copies). The flux, wave, FPI and LSF builders all write through `process()` into the exposures directory.
+The rule (decision 1): the exposures directory holds only the stage's own ap1X and ap1D. Any extraction with other settings is a builder's private file in its own work directory under `cal/`, and is deleted after use. The builders then no longer extract through `process()`. `process()` is still used for ap3d by the master-cal builders.
 
-Later, the builders call `stage2d.extract` with their own recipe and output directory, so there is one extraction entry point.
+These cal products are built from the same unfluxed spectra as today, so they don't change (checked in M5). The arc line centres, and so the wavelength zero point, come from the same data as today.
 
-### 4.10 Parallelism
+### 4.5 The `calib1d` step
 
-- `extract` and `wave` each submit one Slurm task per exposure, like `runap3d` (`apogeedrp.py:3083-3105`: `slrm.submit`, `numpy_num_threads=2`, `queue_wait`). The command is `ap2d --num N --mjd M --substeps extract` (or `wave`). The calibration-type wave and the science-type wave are two submissions.
-- `calib` keeps `rundailycals`' one submission per product type.
-- `wave` is cheap (seconds per exposure). For a single night it can run as one task over all exposures, to avoid queue overhead; this is a setting.
+`stage2d.calib1d.run(num, load)` runs as one task per exposure; it takes seconds:
+
+1. Reads the recipe and the ap1X (`dm.read("1X", ...)`).
+2. Uses the calibrations its driver chose (section 4.2). If there was none for a calibration, the exposure gets no ap1D and its status says which calibration is missing (rule 1).
+3. Divides FLUX and ERROR by the chosen apFlux, with today's arithmetic (`ap2d.py:751-773`: bad errors kept at BADERR, non-finite flux set to 0 with mask 1). Keeps the apFlux array for FLUXCAL.
+4. Computes the wavelengths **from the base calibration only** (DailyWave or apWave, or apWaveFPI for FPI), never from an earlier ap1D. A rerun therefore gives exactly what a fresh run would. Today's code already does this when `waveid>0` (`wave.py:2172-2188`, `fpi.py:771-778`); the "delta from the existing ap1D" path of `skycal` (`wave.py:2208-2212`) is not used.
+5. Fits the shift (section 4.7) on the flux-divided spectra in memory, as today, since `skycal` and `fpi1dwavecal` read the flux-divided ap1D now.
+6. Writes the ap1D through `dm.write` (`1D` layout plus FLUXCAL), atomically, with the header cards of section 4.1, and writes the DB status row.
+
+To do this, `wave.skycal` and `fpi.fpi1dwavecal` are split into two parts:
+- per-exposure functions that compute and return the solution, `skyshift(...)` and `fpishift(...)`;
+- the plan-level loops and plots that call them.
+
+The plan-level QA moves to a per-visit QA function, since it needs the whole visit: the shift of each frame relative to the first (`skydithershift-*.png`, `wave.py:2353-2390`) and `html/skywavecal.html`. The silent skip of a frame with too few sky lines (`wave.py:2242`) becomes rule 2.
+
+**Precision.** Today the division happens in memory, in float64, before the float32 write (`ap2d.py:892-894`). `calib1d` divides the stored float32 extraction, so science ap1D flux and errors differ from today's by about 1e-7 relative. The cutover is checked against a 1e-6 relative tolerance on FLUX and ERROR; everything else must be identical. Storing ap1X in float64 would make it bit-identical, at about 33 MB instead of 18 MB per exposure. The tolerance is the choice made here.
+
+### 4.6 What each exposure ends up with
+
+`ap1dvisit` reads only ap1D. The fallback in `visit/read.attach_calibration` (`visit/read.py:276-281`), which silently fills missing wavelengths from the plan's `waveid`, goes away: an ap1D always has wavelengths. A visit with a missing ap1D is reduced from its other exposures, and the missing one is listed in the visit summary (`ap1dvisit` already tracks failed frames).
+
+### 4.7 FPI or sky, per exposure
+
+For an OBJECT recipe with an fpiid, `calib1d` measures that exposure's own FPI-fiber flux on chip b with today's test (`ap2d.py:1352-1366`): fibers 75 and 225 (apo25m) or 87 and 218 (lco25m), 13-pixel means over the first 157×13 pixels, and `median/nread < 20` means unlit.
+
+- **FPI lit: the FPI shift is used.** FPI is the better reference, so one dark frame doesn't take it away from the others. This fixes B1, where the last frame decides for the whole visit.
+- **FPI unlit: sky lines are used.**
+- **For every FPI exposure the sky shift is fitted too, as a check.** Object exposures always have sky fibers. The difference FPI − sky goes in the header (`FPISKY`) and the recipe row.
+- **A visit that mixes FPI and sky exposures** is flagged in the visit summary when the FPI − sky difference exceeds a threshold, to be set from real data (open question 2). Both methods tie back to the same arc zero point, so mixing should be fine if the differences are small. If they turn out to be systematically large, mixed visits can be switched to "all sky" later; that is a one-line rule change.
+
+The measured flux and the decision go in the header (`FPIFLUX`, `WSHIFT`).
+
+### 4.8 Status and DB
+
+**New table `exposure_recipe`:** one row per exposure per reduction version (unique on `num`, `telescope`, `apred_vers`). Columns: `exposure_pk`, `num`, `mjd`, `telescope`, `apred_vers`, `v_apred`, `exptype`, `psfid`, `modelpsf`, `exttype`, `fluxid`, `waveid`, `fpiid`, `shift_method` (planned: fpi/sky/none), `shift_used` (actual), `shift_ok`, `fpiflux`, `fpisky`, `lsfid`, `extraction_key`, `calibration_key`, `rule`, `reason`, `resolved_time`, `calibrated_time`, `stale`.
+- The `2d` driver writes the extraction part.
+- The `calib1d` driver writes the calibration part with its reasons; the tasks then add what happened (`shift_used`, `shift_ok`, `fpiflux`, `fpisky`). It writes them into the ap1D header; the streaming gather (section 4.12) loads them into the table.
+
+This turns questions like "which exposures used DailyWave 61381?" or "how many used sky lines last month?" into queries. It needs a schema change on the DB server and an `apogeedb` ingest. A table is used rather than new columns in `exposure_status` because that table has one row per exposure *per processing step*, so the recipe would repeat on every row.
+
+**`exposure_status`** (unchanged columns, `apogeedrp.py:857-861`):
+- proctype `AP3D` gains the QA columns (section 4.12);
+- proctype `AP2D` now means "ap1X written with the recipe's extraction key";
+- new proctype `CALIB1D` means "ap1D written".
+
+`visit_status` is unchanged; its `ap2d_success` now uses `CALIB1D`. The e-mail (`summary_email`) gets a 2D section: extracted, missing input, calibrated, no shift, FPI vs sky counts, flagged mixed visits.
+
+### 4.9 No calibration building in ap2d or ap3d
+
+- `ap2d` today runs `makecal` as a subprocess for any missing product (`ap2d.py:1085-1221`).
+- The Python `ap3d` can too, but only with `make_calibrations=True` (`ap3d.py:1975`, `:2037`). The default is off, and nothing in the code base turns it on.
+
+Both are removed (decision): all calibrations are made ahead of time in `master`, `psf` and `cal`, where they run in parallel and are easy to trace. A missing calibration is a `missing_input` status for that exposure.
+
+### 4.10 Plan files
+
+Plan files stay as a visit-level record of what the code used, and for backwards compatibility. `plan` runs after `calib1d` and builds them from what each visit's exposures actually used (the `fluxid`, `waveid`, `fpiid` columns), so they can't disagree:
+- waveid, lsfid, fluxid, field, platetype, ... are what `Visit.from_planfile` reads (`visit/visit.py:149-176`);
+- `fpi` and `psfid`/`modelpsf` are kept as a record.
+
+The per-exposure detail lives in `exposure_recipe` and the ap1D headers. The cal, extra and dark plans are no longer needed to drive anything; whether to keep writing them is open question 4.
+
+### 4.11 Parallelism and command line
+
+- `2d` and `calib1d` submit one Slurm task per exposure, like `runap3d` (`apogeedrp.py:3083-3105`: `slrm.submit`, `numpy_num_threads=2`, `queue_wait`). `calib1d` is fast, so for one night it can run as a few tasks covering many exposures each (a setting).
+- Recipes are resolved in the `2d`, `cal` and `calib1d` drivers, serially for a night, in parallel across nights for long reruns. `cal` keeps one submission per product type.
+- Command line: `ap2d --mjd M --substeps recipe|2d|calib1d [--num N ...] [--types OBJECT,...] [--clobber]`. `recipe` here only resolves and stores the recipes (for checks and the harness); the `2d` and `calib1d` drivers resolve their parts themselves. `ap2d --planfile P` stays during migration as a shim.
+
+### 4.12 QA at the end of ap3d, and the streaming gather
+
+**Today.** The exposure QA check (`plan/check.py:663`, `check()`) is not stored anywhere. It returns a per-exposure bitmask that is used in memory and logged, and it is recomputed in four places: `rundailycals` (`apogeedrp.py:3275`), `mkplan` (`mkplan.py:918`), `run_daily` (`runapogee.py:343`, only to log it) and `wave.py` (`check_arclamp`, `:441`). The object check reads the chip-b ap2D again for its sky-line flux (`check.py:217-226`). The DB `exposure` table has raw-header information only.
+
+**New: each ap3d task runs the QA check for its exposure's type** (dark, object, dome, quartz, arc, FPI, internal flat, sky flat) at its end, while the image is still in memory. It writes the result into the ap2D header: `QAMASK`, and the measured values behind it (`QAFLUX`, the sky-line peak flux per read, and so on). The measured values matter because the thresholds change: the object flux threshold went from 200 to 100 in August 2022 (`check.py:224`). With the values stored, a new threshold is a query, not a rerun. The task touches no DB and no shared file.
+
+**The streaming gather.** The driver loads the results into the DB while the tasks run:
+- `slrm.queue_wait` (`utils/slurm.py:154`) gets two optional arguments, `on_progress` (a function) and `progress_interval` (seconds). It already finds the completed tasks on each poll (`taskstatus`, `:79`, from the "Completed" lines of the job's `.out` logs). It keeps a set of the task IDs already passed on. When the interval has passed, it calls `on_progress(new_task_ids)` with the ones completed since the last call. After the loop it calls it once more with every task not yet passed on, including tasks that never logged "Completed" (node killed, timed out, out of memory). If the callback raises an error, `queue_wait` logs it and carries on. Callers that don't pass a function get today's behaviour, and `queue_wait` knows nothing about exposures or the DB.
+- **The ap3d driver's callback** maps the task IDs to exposures through the task table it gave `slrm.submit`. It reads those ap2D headers with a thread pool (`concurrent.futures.ThreadPoolExecutor`, ~32 threads, `fitsio.read_header`). It writes a `success` or `failed` row for each exposure into `exposure_status` (proctype AP3D) in **one batch upsert per call**, over one connection: `db.ingest` already sends all rows in one `INSERT ... ON CONFLICT` with `execute_values` (`apogeedb.py:583`).
+- **"Completed" means the task ended, not that it succeeded,** so the callback checks each output. An exposure with no ap2D, or without the QA cards, gets a `failed` row. Being an upsert, handling an exposure twice is harmless.
+- **The same hook serves the other per-exposure steps.** The `2d` callback writes AP2D rows from the ap1X headers. The `calib1d` callback writes CALIB1D rows and the used columns of `exposure_recipe` from the ap1D headers. The cal builders and `visit` can use it too.
+- **This replaces `check_ap3d`'s loop** over every exposure's headers (`apogeedrp.py:495-524`). That loop also has the `exposure_pk` bug (`:496`), which goes away with it.
+
+**Why this way.**
+- **Per-task DB writes** would open one connection per task. 500 tasks starting together can exhaust the server's connection limit. The DB is shared with BOSS and targeting, so that would block them too.
+- **A shared nightly file** is unsafe: appends from several nodes are not atomic on NFS, and file locks on network filesystems are unreliable.
+- **A SQLite file per night** is unsafe for the same reason (SQLite's documentation advises against network filesystems; WAL mode doesn't work there) and allows only one writer at a time.
+- **The pattern used here** is the standard scatter-gather of workflow tools: each task writes its own output atomically (the ap2D, written and renamed into place), and one gatherer loads the outputs in batches.
+
+**Cost.** Reading a header is a file open plus parsing, about 10–50 ms on the shared filesystem. With 32 threads:
+- **A night:** about 100 headers, a second or so.
+- **A full rerun:** 600,000 headers, roughly 6–20 minutes in total, spread over the hours the tasks run.
+
+Sidecar files (small JSON per exposure) would cost about the same to read, so the header is used. It needs no extra files and keeps the result with the ap2D.
+
+**Older reductions** whose ap2Ds have no QA cards get the check computed once, by the gatherer or by the first `2d` driver that needs it, and stored.
 
 ## 5. Every place that changes
 
-From a grep of `origin/daily` (`ap2d`, `ap2dproc`, `ap1dwavecal`, `skycal`, `fpi1dwavecal`, `process(`, `'1D'`, `exposure_status`, steps lists).
+From a grep of `origin/daily` (`ap2d`, `ap2dproc`, `ap1dwavecal`, `skycal`, `fpi1dwavecal`, `process(`, `'1D'`, `makecal`, `exposure_status`, the step lists).
 
 | File | Change |
 |---|---|
-| **New** `python/apogee_drp/apred/stage2d/{__init__,recipe,extract,wave,calib,status}.py` | The stage: rule table and resolver, per-exposure extract and wave, calib orchestration (moved from `rundailycals`), status and DB rows. |
-| `python/apogee_drp/apred/ap2d.py` | `ap2d()` (`:938-1400`) becomes a shim over `stage2d` (plan → recipes → extract, wave), deleted in M8. `ap2dproc` stays the kernel: write the recipe cards; fix B5. The `skywave` path (`:920-925`) and response branch stay for the cal code. |
-| `python/apogee_drp/apred/wave.py` | Split `skycal` (`:2091`) into a per-exposure `skyshift` and the plan loop. Write the ap1D through `dm` (`:2284-2311`). Recorded result instead of `continue` on too few lines (`:2242`). Move the plan-level dithershift plots to QA. `getskywave` (`:2394`) calls the per-exposure function. |
-| `python/apogee_drp/apred/fpi.py` | Same split for `fpi1dwavecal` (`:725`), with the ap1D write through `dm` (`:901-924`). |
-| `python/apogee_drp/apred/process.py` | Skip-if-exists becomes skip-if-`R2DXKEY`-matches (for the 2d stage of `process`). Expose an `extraction_key` for the builders. |
-| `python/apogee_drp/apred/cal/{fluxcal,wavecal,fpi,lsf,mkflux,mkwave,mkfpi,mklsf,littrow,mklittrow}.py` | Use the `process()` reuse. `fluxcal` stops deleting a matching ap1D (`:486-489`). Extractions with other settings (`lsf`, Littrow) go to the builder's work directory and are deleted afterwards (section 4.9). `process()` gains an output-directory argument for this. |
-| `python/apogee_drp/apred/cal/dailylsf.py` | No code change; its inputs become deterministic (section 2.1). Check in M3. |
-| `python/apogee_drp/apred/ap1dvisit.py`, `apred/visit/read.py` | Warn and record on the wavelength fallback (`read.py:276`); later require `AP2DSTAT=='WAVECAL'`. The `ap1dwavecal`/`newwave` options (`ap1dvisit.py:351-415`) stay. |
-| `python/apogee_drp/apred/qa.py` | Host the per-visit sky-dithershift plots and `skywavecal.html` moved from `skycal`. `makePlateSum` (`:485-500`, `:660-672`) is unchanged. Optional: show `WSHIFT`/`WSHIFTOK` per exposure. |
-| `python/apogee_drp/apred/monitor.py` | Optional: a 2D-stage panel (FPI vs sky counts, no-shift exposures). Not required. |
-| `python/apogee_drp/plan/apogeedrp.py` | `loadsteps` (`:70`): `['setup','master','3d','cal','2d','plan','visit','rv','summary','unified','qa']`, with `apred` accepted as an alias of `visit` for a while. `run()` (`:4481`): new `2d` block calling `run2d`; `cal` runs only `psf` by default (the model PSF is a yearly master cal, not nightly); docstring and log numbering. **New** `run2d(load, mjds, slurmpars, substeps=None, clobber=False, ...)` modelled on `runap3d` (`:2953`). `rundailycals` (`:3117`): the flux/arcs/dailywave/fpi/dailylsf blocks move into `stage2d.calib`; `rundailycals` keeps psf; telluric moves to the end of `stage2d.calib` (open question 2); it stays callable with any caltypes for manual use. `makeplanfiles` (`:3643`): unchanged call; may run before `2d` (plans don't depend on it). `runapred` (`:3743`) becomes `runvisit`: submits `apred <plan> --flag 100` (ap1dvisit only: the `3d` step did ap3d and the `2d` step did ap2d); `dorun` unchanged. `check_apred` (`:793`): AP2D rows come from `stage2d.status` (recipe and keys), not file existence (`:902-916`); add AP2DWAVE. **New** `check_2d`. `summary_email` (`:4388`): a `2d` section (extracted / reused / missing input / wave ok / no shift / FPI vs sky counts). `getexpinfo`, `getplanfiles`: unchanged. |
-| `python/apogee_drp/plan/runapogee.py` | `run_daily` (`:335-409`): insert `run2d` between `rundailycals` and `makeplanfiles`; `rundailycals` with psf only; `runapred` → `runvisit`. `summary_email` (`:95`): 2d counts. |
-| `python/apogee_drp/plan/mkplan.py` | The visit grouping and the cal choices (`:1112-1340`) move to `stage2d.recipe` and are imported back, so plans and recipes agree. `mkplan()` stops writing `psfid`, `modelpsf`, `psflibrary`, `fpi`, `sparseid`, `fiberid` and `responseid` into visit/sky/cal/extra plans (M7). The `ap2d=True` single-exposure 2DPlan mode (`:485-488`) goes away (M8). |
+| **New** `python/apogee_drp/apred/stage2d/{__init__,recipe,extract,calib1d,status}.py` | The rule table, resolver and visit grouping; the `2d` and `calib1d` tasks; the gather callbacks. |
+| `python/apogee_drp/apred/ap2d.py` | `ap2d()` (`:938-1400`): a shim over `stage2d` during migration, then deleted; this also removes its `makecal` calls and the PSF-library path. `ap2dproc` stays the extraction kernel and writes ap1X; its flux and wavelength code (`:751-811`, `:856-925`) moves to `calib1d`; B5 fixed. |
+| `python/apogee_drp/apred/ap3d.py` | Remove `make_calibrations` and the builder hook (`:1975`, `:2037-2040`, `:2074`). At the end, run the exposure's QA check on the in-memory image and write `QAMASK` and the measured values to the ap2D header. |
+| `python/apogee_drp/plan/check.py` | Split each check into "measure" (from an image already in memory, or from a file) and "threshold" (from the measured values), so ap3d and the gatherer can both use it. |
+| `python/apogee_drp/utils/slurm.py` | `queue_wait` (`:154`): optional `on_progress` and `progress_interval`, with the set of tasks already passed on and the final call. |
+| `python/apogee_drp/apred/wave.py` | Split `skycal` (`:2091`) into a per-exposure `skyshift` and the plan loop; `getskywave` (`:2394`) uses it; the ap1D write (`:2284-2311`) goes, since `calib1d` writes; the dithershift plots move to QA. |
+| `python/apogee_drp/apred/fpi.py` | Split `fpi1dwavecal` (`:725`) the same way; the ap1D write (`:901-924`) goes; frame reads (`:90`, `:233`) use ap1X. |
+| `python/apogee_drp/apred/process.py` | The 2d part is no longer used by the cal builders; keep the 3d part. The 2d part either goes or calls `stage2d.extract` with an output directory (for the builders' work directories). |
+| `python/apogee_drp/apred/cal/{fluxcal,mkflux,wavecal,mkwave,mkmultiwave,fpi,mkfpi,dailylsf}.py` | Read ap1X instead of extracting (section 4.4). `fluxcal` stops deleting the dome ap1D (`:486-489`). |
+| `python/apogee_drp/apred/cal/{lsf,mklsf,littrow,mklittrow}.py` | Extract into their work directories and delete afterwards; fix the `*1D*` pattern (`mklittrow.py:121`). |
+| `python/apogee_drp/apred/ap1dvisit.py`, `apred/visit/read.py` | Read ap1D `.fits.fz` (legacy `.fits` too). Remove the wavelength fallback (`read.py:276-281`). List missing exposures in the visit summary. |
+| `python/apogee_drp/apred/qa.py` | Dome-flat QA (`:1465`, `load.ap1D(fluxid)`) reads ap1X. Host the per-visit sky-dithershift plots and `skywavecal.html`. Optional: show `WSHIFT`/`WSHIFTOK`/`FPISKY`. |
+| `python/apogee_drp/apred/monitor.py` | Optional: a 2D panel (FPI vs sky, no-shift counts, FPI − sky). |
+| `python/apogee_drp/plan/apogeedrp.py` | `loadsteps` (`:70`): `['setup','master','3d','psf','2d','cal','calib1d','plan','visit','rv','summary','unified','qa']`; `cal` keeps working as a name for the old all-in-one daily cals for manual use, and `apred` is accepted as an alias of `visit` for a while. `run()` (`:4481`): the new blocks, log numbering and docstring. New `runpsf`, `run2d` (resolves the recipes, then submits), `runcalib1d` (modelled on `runap3d`, `:2953`). `rundailycals` (`:3117`) takes the build list from `recipe`; psf goes to `runpsf`. `makeplanfiles` (`:3643`) after `calib1d`, from recipes. `runapred` (`:3743`) → `runvisit`, submitting `apred <plan> --flag 100` (ap1dvisit only). `check_ap3d` (`:459`) becomes the ap3d gather callback; `check_apred` (`:793`): AP2D rows from ap1X and the recipe; new CALIB1D rows; `ap2d_success` from CALIB1D. The `2d` and `calib1d` gather callbacks. `rundailycals` and the QA calls in it (`:3275`) read the QA from the DB. `summary_email` (`:4388`): psf, recipe, 2d, calib1d sections. Fix `check_ap3d`'s `exposure_pk` (`:496`) while there. |
+| `python/apogee_drp/plan/runapogee.py` | `run_daily` (`:335-447`): the same sequence; its QA call (`:343`) reads the DB; `summary_email` (`:95`). |
+| `python/apogee_drp/plan/mkplan.py` | The visit grouping and the calibration choices (`:1064-1340`) move to `stage2d.recipe`; its QA call (`:918`) reads the DB. `make_mjd5_yaml` and `mkplan()` write visit plans from the recipes. The `ap2d=True` single-exposure 2DPlan mode (`:485-488`) is removed. |
 | `python/apogee_drp/utils/plan.py` | Tolerate plans without the removed keys. |
-| `python/apogee_drp/plan/check.py` | None. Its QA mask is a resolver input. |
-| `python/apogee_drp/datamodel/layouts.py` | 1D layout: the new header cards are written by the stage, so no layout change is needed for the HDUs. Document the cards. |
-| `python/apogee_drp/utils/apload.py` | None, if the recipe file lives in the cal plan directory under an existing template. Otherwise one `filename` entry (open question 3). |
-| `python/apogee_drp/database/apogeedb.py` | None for the new proctypes. A new table only if open question 1 says yes (DB schema change on the server). |
-| `python/apogee_drp/astra/` (whole subpackage) | Deleted (decision 8). Nothing in the repo imports it; `astra/ap2d.py` runs IDL `ap2d` on yanny `.par` plans. Can be its own small PR at any time. |
-| `bin/ap2d` | New CLI (section 4.7); `--planfile` as a shim; the `--num` path stops making a 2DPlan through `mkplan` (`bin/ap2d:68-109`) and resolves a recipe. |
-| `bin/ap1dwavecal`, `bin/apskywavecal` | Thin wrappers over `stage2d.wave` for `--frameid`; the planfile mode loops over the plan's exposures. Kept for manual use. |
-| `bin/apred` | Script name kept (it is the per-plan driver). Default flag `'11111'` keeps running ap2d for manual single-plan reprocessing (now through the shim). `runvisit` passes `--flag 100`. Docstring. |
-| `bin/makecal`, `apred/cal/makecal.py` | No CLI change. |
-| `bin/apogeedrp` | `--steps` help text (`:20`): `2d`, and `visit` in place of `apred`. |
-| `bin/runapogee`, `bin/runapogeeapo/lco/currentapo/currentlco` | None: they call `runapogee.run_daily`. |
-| `pro/apogeereduce/*` (IDL) | None. The IDL path (`bin/apred --idl`) is legacy. |
-| `docs/fpi.rst`, `docs/fluxcal.rst` | Update: they describe the IDL `ap2dproc.pro`/`ap1dwavecal` flow. |
-| `docs/design/datamodel.md` | Note the ap1D header cards; link this doc. |
-| `tests/test_ap2d.py`, `tests/test_process.py` | Keep the `ap2dproc` tests; add the reuse test. **New** `tests/stage2d/`: rule-table tests (each exptype → recipe), "resolver equals plan" on stored real plan files, key changes, the per-exposure FPI decision (lit/unlit/mixed visit), `wave` run twice gives the same result, no-shift status. |
-| Validation harness (`pyidl_test/apogee_drp_validation`) | `stages.py`: new stages `ap2d-extract`, `ap2d-calib`, `ap2d-wave` (and `ap2d` running all three), `ORDER` (`:422`) updated; the `ap2d` stage (`:213-220`) keeps `--planfile` for the shim comparison. New cases in `night61381-apo`: `visit-2d-extract-28742`, `visit-2d-wave-28742`, `night-2d-61381` (whole night), `rerun-wave-61381` (wave only after DailyWave remade: ap1D flux bit-identical, wavelengths equal to a fresh run). `23-visit-apred-28742` with `--flag 100` after the 2d stage. |
+| `python/apogee_drp/utils/apload.py` | `1X` as a file type; `.fz` for 1D and 1X (as `2Dmodel`, `:1225`); look for `.fits.fz` then `.fits`. |
+| SDSS `tree` (external repo) | New species `ap1X`; `ap1D` path with `.fz`. A tree PR and release; until then ApLoad carries the templates locally. |
+| `python/apogee_drp/datamodel/{layouts,fitsio,products}.py` | New `1X` layout; `1D` gains optional FLUXCAL; a per-type `compress` setting; the engine writes and reads `CompImageHDU` (its image test, `fitsio.py:205`, must accept them); `products.py` entry for 1X. |
+| `python/apogee_drp/database/apogeedb.py` + DB server | `exposure_recipe` table; QA columns on `exposure_status` (schema on the server); ingest. |
+| `python/apogee_drp/astra/` (whole subpackage) | Deleted. Nothing imports it; `astra/ap2d.py` runs IDL on yanny plans. Can be its own small PR at any time. |
+| `bin/ap2d` | New command line (section 4.11); `--planfile` shim; `--num` no longer makes a 2DPlan through `mkplan` (`bin/ap2d:68-109`). |
+| `bin/ap1dwavecal`, `bin/apskywavecal` | Wrappers over `stage2d.calib1d` for manual use, or removed. |
+| `bin/apred` | Kept as the per-plan driver (`--flag 100` from `runvisit`); the ap2d bit runs the 2D stage on the plan's exposures (`2d`, `calib1d`). |
+| `bin/psflibrary`, `python/apogee_drp/apred/psfFlatTrace.py` (the PSF library) | Removed once nothing calls them. |
+| `bin/apogeedrp` | `--steps` help (`:20`). |
+| `bin/makecal`, `apred/cal/makecal.py` | No CLI change; the builders change as above. |
+| `bin/runapogee*` | None (they call `run_daily`). |
+| `pro/apogeereduce/*` (IDL) | None. The IDL path (`bin/apred --idl`) can't read `.fits.fz` ap1Ds; it is legacy. |
+| `docs/fpi.rst`, `docs/fluxcal.rst`, `docs/design/datamodel.md` | Update the flow; document ap1X, the FLUXCAL HDU, the header cards and compression. |
+| `tests/` | Keep the `ap2dproc` tests. New `tests/stage2d/`: the rule table per type; resolver vs stored real plan files; keys and the rerun diff; a fallback after a failed build; `calib1d` run twice gives the same result; the per-exposure FPI decision (lit, unlit, mixed visit); the no-shift flag; ap1D-only-when-calibrated; a compressed round trip in `tests/datamodel/`; `calib1d`'s driver falls back when a product failed; `queue_wait`'s callback gets each task once, including tasks that never completed; the QA measure/threshold split gives today's masks. |
+| Validation harness (`pyidl_test/apogee_drp_validation`) | `stages.py`: stages `psf`, `recipe` (resolve only), `2d`, `cal` (from the build list), `calib1d`, `visit`; `ORDER` (`:422`); comparisons read `.fits.fz` and compare ap1X as well as ap1D; a relative-tolerance check for FLUX/ERROR at the cutover. Cases in `night61381-apo`: `night-recipe-61381` (vs the plan files), `visit-2d-28742`, `visit-calib1d-28742`, `night-2d-61381` (whole night), `rerun-calib1d-61381` (after DailyWave is remade: identical to a fresh run). |
 
-Not touched: `ap3d`, `rv`, `apStar`, summary files, `unified`.
+Not touched: `ap3d` processing itself, `rv`, `apStar`, the summary files, `unified`.
 
 ## 6. Products
 
 | Product | Change |
 |---|---|
-| ap1D | Same HDUs and data. New primary-header cards: `AP2DSTAT`, `R2DVERS`, `R2DPSF`, `R2DMPSF`, `R2DFLUX`, `R2DWAVE`, `R2DFPI`, `R2DSHIFT`, `R2DXKEY`, `R2DWKEY`, `FPIFLUX`, `WSHIFT`, `WSHIFTOK`. Written with an atomic replace. |
-| `apRecipe-<mjd>.yaml` (new) | One block per exposure: the recipe and the rule that made it. |
-| ARCLAMP ap1D | Unfluxed (the ARCLAMP recipe), i.e. the file apWave is built from, instead of the flux-divided copy the cal plan leaves today. One of the two planned data changes (M6b); the other is the B1 fix (M5). |
+| ap1X (new) | Per exposure and chip, `.fits.fz`. |
+| ap1D | `.fits.fz`; HDUs 0–6 as today plus FLUXCAL; new header cards; exists only when calibrated; now also for arcs, FPIs, dome and quartz flats, and extras with wavelengths. Science FLUX/ERROR differ from today's by ≤ ~1e-7 relative. |
+| apFlux, apWave, DailyWave, apWaveFPI, DailyLSF, apTelluric | Unchanged (built from the same unfluxed spectra). |
 | Builder work directories (new) | `cal/<instrument>/<product>/work/<id>/`, deleted after each build. |
-| apDiag log, `skywavecal.html` | Per-exposure lines; the plan-level plots move to QA. |
-| `exposure_status` | New proctype `AP2DWAVE`; AP2D rows now carry the recipe file. |
+| `exposure_recipe` (new DB table) | One row per exposure: what was used and why. |
+| `exposure_status` | AP3D rows gain QA columns; AP2D now means ap1X; new CALIB1D. |
+| Plan files | Built from what the exposures used; visit-level record. |
+| ap2D | New QA header cards. |
+| apCframe, apPlate, apVisit | Differ only through the ~1e-7 flux change, and for visits changed by the FPI rule. |
 
 ## 7. Migration, in small steps
 
-Each step merges on its own after a check. Every comparison is HDU by HDU, including card comments and order, as in [datamodel.md section 9](datamodel.md#9-step-3-results-2026-12-15). The new header cards are excluded from the comparison. Old and new runs go in **the same Slurm job**, because the model-PSF extraction differs at ~1e-9 between nodes and isn't bit-reproducible between runs (DRP_TODO). Everything runs in scratch; nothing writes to production `APOGEE_REDUX`.
+Each step merges on its own after a check. Comparisons are HDU by HDU, including card comments and order, as in [datamodel.md section 9](datamodel.md#9-step-3-results-2026-12-15). New header cards are excluded. Old and new run in **the same Slurm job**, because the model-PSF extraction isn't bit-reproducible between nodes and runs. Everything runs in scratch; nothing writes to production `APOGEE_REDUX`.
 
-| Step | What | Check (old = `daily` before the step) |
+| Step | What | Check |
 |---|---|---|
-| M0 | Fix B2, B3, B4, B5, B7 in today's `ap2d()`. B1 is left for M5. | Harness `visit-ap2d-28742` and `visit-apred-28742`: identical (28742 has one PSF and a model PSF, so B2 doesn't fire). Unit test with per-frame psfids. |
-| M1 | `stage2d.recipe` with the rule table; `mkplan` imports the grouping from it. No pipeline change. | Pure, no compute: resolve recipes for MJD 61381 (apo) and a sample of nights (plate era, FPS before and after 59604, LCO, a night without dome flats) and compare to the values in those nights' existing plan files and to the settings each `makecal` builder used (from the apWave/apFlux/apWaveFPI headers). All must agree; every difference gets a reason or a rule fix. |
-| M2 | Per-exposure `skyshift`/`fpishift` split out of `skycal`/`fpi1dwavecal`; ap1D write through `dm`. The plan loops call them. | `visit-ap2d-28742`: ap1D identical. One sky plan (28529/61370) and one FPI plan. |
-| M3 | Reuse in `process()` (key match) and the recipe cards in `ap2dproc`. | The `cal-flux-58190013`, `cal-wave-58190004`, `cal-fpi-58190009`, `cal-dailywave-61381` and `cal-lsf-53780015` cases: products identical; the log shows `reused` where expected. |
-| M4 | `stage2d.extract` and `ap2d --num --substeps extract`; `ap2d --planfile` becomes a shim over it (still calling `ap1dwavecal` per plan). | `visit-ap2d-28742` through the shim vs old: 6 ap1D + 6 ap2Dmodel identical. Same for the cal plan of 61381 (arcs still flux-divided here). |
-| M5 | `stage2d.wave` in plan-compatible mode (last-frame FPI decision). | `visit-ap2d-28742` and `visit-apred-28742`: identical. Then switch to per-exposure mode: identical for 28742 (FPI lit throughout); list the visits that change on a few nights, each with its FPIFLUX. |
-| M6 | `run2d` and the `2d` step in `apogeedrp.run` and `run_daily`; `rundailycals` narrowed; `apred` step renamed `visit` (alias kept), submitting `--flag 100`. | Whole night 61381 (apo) in scratch, old driver vs new driver: every ap1D, apWave, DailyWave, apWaveFPI, apFlux, DailyLSF, apCframe, apPlate, apVisit and apVisitSum identical, except the arc ap1Ds (M6 still writes the flux-divided arc ap1Ds, matching the old final state). DB rows into a test DB. |
-| M6b | ARCLAMP recipe without flux; builders' work directories (`cal/lsf.py`, Littrow). An intended data change. | Arc ap1Ds now equal the ones apWave was built from (compare to a `makecal --wave` run); apWave, DailyWave, DailyLSF and everything downstream identical to M6 (in production DailyLSF already ran before the cal plan overwrote the arcs); LSF and Littrow products identical, with no extra files left in the exposures directory. |
-| M7 | Visit plans without the extraction keys. | `mkplan` on 61381: plan files differ only in the removed keys; `visit-ap1dvisit-28742` identical. |
-| M8 | Remove `ap2d()`'s old body, `mkplan(ap2d=True)` and the `psflibrary` path (`ap2d.py:1036-1072`, `bin/psflibrary`); `ap1dvisit` requires `AP2DSTAT`. | Unit tests; the harness suite passes against its baselines. |
-
-The `rerun-wave` harness case (section 5) is added in M5 and kept.
+| M0 | Fix B2, B3, B4, B5, B7 in today's `ap2d()` (it is what production runs until M6). | `visit-ap2d-28742`, `visit-apred-28742` identical. Unit test with per-frame psfids. |
+| M0b | QA in ap3d headers; `check.py` measure/threshold split; `queue_wait`'s `on_progress`; the ap3d gather callback replaces `check_ap3d`'s loop; QA columns in `exposure_status` (test DB first). Independent of the rest. | QA masks from the headers equal `check.check()` on the same exposures for 61381; ap2D data identical (only new cards); gather test with killed tasks. |
+| M1 | `stage2d.recipe`: rule table, resolver, build list; `mkplan` imports the grouping. Nothing calls it yet. | No compute: resolve MJD 61381 and a sample of nights (plate era, FPS before/after 59604, LCO, a night without dome flats) and compare to those nights' plan files, to `rundailycals`' selections, and to the settings in the existing apFlux/apWave/apWaveFPI headers. Every difference gets a reason or a rule fix. |
+| M2 | Datamodel: `1X` layout, FLUXCAL, compressed read/write, ApLoad `.fz` and `1X`, the `tree` entry. Measure compression on production files. | Round-trip tests (compressed and back, bit-identical) on the newest production ap1D of each era; the measured ratios recorded here. |
+| M3 | `skyshift`/`fpishift` split out of `skycal`/`fpi1dwavecal`. | `visit-ap2d-28742`, a sky plan (28529/61370) and an FPI plan: ap1D identical. |
+| M4 | `2d` and `calib1d` as functions (`ap2d --substeps`), with `ap2d --planfile` as a shim over them; the FPI decision in "plan-compatible" mode (last frame decides). | `visit-ap2d-28742` through the shim vs old: ap1D WAVELENGTH, WAVECOEF, FPITABLE and MASK identical, FLUX/ERROR within 1e-6 relative; ap2Dmodel identical. `rerun-calib1d` case added. |
+| M5 | Cal builders read ap1X; `cal/lsf.py` and Littrow use work directories. | `cal-flux-58190013`, `cal-wave-58190004`, `cal-dailywave-61381`, `cal-fpi-58190009`, `cal-lsf-53780015`, `cal-littrow-13400052`: products identical; no extra files left in the exposures directory. |
+| M6 | The driver: `psf`, `2d` (with recipes), `cal`, `calib1d`, `plan`, `visit` steps in `apogeedrp.run` and `run_daily`; `exposure_recipe` table (test DB first); `.fits.fz` output on. | Whole night 61381 (apo) in scratch, old vs new driver: all cal products identical; science ap1D as in M4; apCframe/apPlate/apVisit within tolerance (propagated ~1e-7); ap1Ds of the other types reviewed (new content). DB rows in a test DB. |
+| M7 | The FPI decision per exposure (section 4.7), with the FPI − sky check. | 28742 identical (FPI lit throughout). List the visits that change on a sample of FPS nights, with FPIFLUX and FPISKY, for your review; set the threshold. |
+| M8 | Plan files from what the exposures used. | Plans for 61381 match the old ones except removed or reworded keys; `visit-ap1dvisit-28742` identical. |
+| M9 | Remove: the recomputed QA calls (`rundailycals`, `mkplan`, `run_daily`, `wave.py`), `ap2d()`'s old body and the shim, the PSF library, `ap3d`'s `make_calibrations`, `mkplan(ap2d=True)`, the `visit/read.py` wavelength fallback, `astra/` (if not done earlier). | Unit tests; the harness suite against its baselines. |
 
 ## 8. Risks
 
 | Risk | Mitigation |
 |---|---|
-| The resolver silently differs from `mkplan` on an edge case (no dome flats, plug-group logic that "does not work for LCO", `mkplan.py:938`, apo1m, plate-era sky frames). | M1's no-compute comparison over many nights before any run; `mkplan` imports the same grouping code. |
-| Model-PSF extraction isn't bit-reproducible, so "identical" checks are noisy. | Old and new in one Slurm job, as already done for the datamodel; tolerance only where the harness already allows it (`ap2dmodel-psfmodel-image-rel-p99`). |
-| Shared ap1D paths: until M6b, `cal/lsf.py` re-extracts into the exposures directory with different settings (`waveid`, `skywave`). | Work directories (M6b); until then, `run2d` runs the LSF build before the stage's ARCLAMP/FPI extraction, so the stage's version is the one left on disk. |
-| Science extraction waits for apFlux; a dome flat failing blocks the night's science. | Same as today, since `ap2d` halts too (`ap2d.py:1171`). The rule falls back to the nearest apFlux of another plug group, as `mkplan` does. If none exists: `missing_input` for those exposures, reported in the e-mail. |
-| A crash during `wave`'s in-place rewrite. | Write to a temp file and `os.replace`; `AP2DSTAT` is only set after the write. |
-| Per-exposure FPI decisions change some visits' wavelengths (B1 fix). | Planned; the affected visits are listed in M5 with their FPI flux; the user approves. |
-| Slurm overhead of many small `wave` tasks. | One task per night for `wave` (setting). |
-| The `daily` branch moves while this is built (another session on LSF, `visit-refactor`). | Steps M0-M3 touch few files; `cal/lsf.py` changes wait for `joint-fpi-lsf` as in the datamodel plan. |
-| The DB has no recipe columns; status queries assume AP2D = files exist. | AP2D keeps its name and meaning (stronger: right recipe); AP2DWAVE is new and ignored by old queries. |
+| The resolver differs from `mkplan`/`rundailycals` on an edge case (no dome flats, plug groups at LCO, where the gang-state logic is known not to work, `mkplan.py:938`; apo1m; plate-era sky frames). | M1's no-compute comparison over many nights; `mkplan` imports the same grouping code. |
+| The model-PSF extraction isn't bit-reproducible, so identical-output checks are noisy. | Old and new in one Slurm job; the harness's existing tolerance for ap2Dmodel. |
+| The ~1e-7 flux change hides a real difference. | The tolerance check applies to FLUX/ERROR only; everything else must be identical; the ratio new/old is checked to be ~1 per pixel, not just within tolerance. |
+| The `tree` release lags the code. | ApLoad carries the ap1X and `.fz` templates locally until the release. |
+| Disk: two 1D files per exposure. | Both compressed; ap1X (~15% of the ap2D's size) can be deleted once a night is final. |
+| External readers of `.fits` ap1D paths (`sdss_access` users, scripts) and IDL. | Few users of ap1D outside the pipeline; old reductions unchanged; IDL users can `funpack`. |
+| `calib1d` must wait for all of `cal`; one failed product could hold back the night. | The `calib1d` driver falls back to the next product (section 4.2); exposures with no usable calibration are reported, not blocking. |
+| The gather misses or double-counts an exposure. | `queue_wait` passes each task on once and makes a final call with everything left; rows are upserts; tested with killed tasks (M0b). |
+| ap3d's QA differs from today's `check.check()` (in-memory image vs file). | M0b compares the masks on a whole night. |
+| The per-exposure FPI decision changes some visits' wavelengths. | M7 lists them for review; the FPI − sky check flags large differences. |
+| The `daily` branch moves while this is built (the LSF work, `visit-refactor`). | Small steps; `cal/lsf.py` changes wait for `joint-fpi-lsf`, as in the datamodel plan. |
 
 ## 9. What this design does not change
 
-- The wavelength zero point: the arcs set it, with Gaussian line centres; `wave` only applies apWave/DailyWave/apWaveFPI and the FPI/sky shift, as today.
-- The LSF model (option A); `lsfid` is passed through to ap1dvisit.
-- ap3d, the ap2D files, and which exposures are extracted (darks and internal flats are not).
+- The wavelength zero point: the arcs set it with Gaussian line centres, from the same unfluxed spectra as today.
+- The LSF model (option A); `lsfid` is passed through to `visit`.
+- ap3d processing, the ap2D files, and which exposures are extracted (darks and internal flats are not).
 
 ## 10. Decisions and open questions
 
 ### Decided (2026-12-24)
 
-1. **Special calibration extractions** go in the builder's own directory under `cal/`, not the exposures directory, and are deleted after use (section 4.9). The exposures-directory ap1D is always the stage's recipe version.
-2. **Wavelengths stay in the ap1D**, as they always have been, for backwards compatibility (section 4.8).
-3. **`cal/lsf.py`** writes its extractions to `cal/<instrument>/lsf/work/` and deletes them afterwards.
-4. **No PSF library.** The model PSF is used for all data, historical included. For the plate era that needs model PSFs built per era first (section 4.2).
-5. The **model PSF is a yearly master cal**, not nightly, so it stays in `master`.
-6. **`astra/`** is deleted (nothing imports it).
-7. The **`apred` step is renamed `visit`**.
+1. **Order of the night:** `3d → psf → 2d → cal → calib1d → plan → visit`. Every exposure with light is extracted right after its PSF exists; the cal products are built from those extractions; every exposure is then calibrated.
+2. **Two files:** `ap1X` (extraction) and `ap1D` (calibrated, today's format plus FLUXCAL). An ap1D exists only when fully calibrated. A failed shift is still calibrated, but flagged. Re-extraction removes the ap1D. A failed rerun keeps the old ap1D, marked stale.
+3. **Flux calibration is always applied**, to every exposure type, and the applied apFlux is stored in the ap1D.
+4. **Wavelengths stay in the ap1D**, as they always have.
+5. **Compression:** lossless fpack-style tile compression, `.fits.fz` names.
+6. **Calibration extractions with special settings** go in the builder's own `cal/` work directory and are deleted after use; the exposures directory holds only the stage's files. `cal/lsf.py` uses `cal/<instrument>/lsf/work/`.
+7. **Recipes are resolved by the drivers, not in a step of their own** (seconds per night): `2d` the extraction part, `cal` the build list, `calib1d` the calibration part from the products that were built, all with one shared module. Tasks only read them. Stored in a new `exposure_recipe` DB table and in the file headers; no recipe file, no override file. Full reruns use one bulk DB query.
+8. **No calibration building in ap2d or ap3d.**
+9. **No PSF library.** The model PSF for all data; the plate era needs per-era model PSFs first. The model PSF is a yearly master cal.
+10. **FPI wherever its fibers are lit,** sky otherwise, with the FPI − sky check and flag.
+11. **Names:** steps `2d`, `calib1d`; `apred` renamed `visit`. `astra/` deleted.
+12. **QA at the end of each ap3d task**, written to the ap2D header, measured values included.
+13. **The streaming gather:** `slrm.queue_wait` calls an optional callback with newly completed tasks; the driver reads their headers with a thread pool and does one batch upsert per call. Tasks never touch the DB. Used for every per-exposure step.
 
 ### Still open
 
-1. **DB.** New proctypes in `exposure_status` (`AP2D`, `AP2DWAVE`) need no schema change. They say whether each sub-step succeeded. An `exposure_recipe` table would add which calibrations each exposure used (psfid, modelpsf, fluxid, waveid, fpiid, FPI or sky). That makes questions like "which exposures used DailyWave 61381?" or "how many used sky lines last month?" DB queries instead of header reads. Proposal: proctypes now, and the table later only if that kind of query is wanted.
-2. **Telluric.** The telluric build (apTelluric, `rundailycals` caltype `telluric`) needs that night's DailyWave and LSF. Both are now made inside `2d`, so telluric can no longer run in `cal`, which comes before `2d`. Proposal: make it the last item of the `2d` stage's `calib`. It isn't used by the 2D stage itself, only by `visit`. The alternative is its own small step between `2d` and `visit`.
-3. **Recipe file.** Proposal: `apRecipe-<mjd>.yaml`, a per-night YAML file next to `apCalPlan` in `cal/<instrument>/plan/<mjd>/`. It has one block per exposure, giving the calibrations chosen for it and the rule that chose them, like a plan file but per exposure. Its uses: to see at a glance how each exposure of a night was processed, to rerun one exposure exactly, and to give the harness something to compare. The same information is in each ap1D header, so the file is optional. Keep it, or rely on the headers (and the DB)?
-4. **FPI-vs-sky fix (B1).** Today the choice between FPI lines and sky lines for the wavelength shift is made once per visit, from the last exposure's FPI flux. The new stage makes it per exposure. For most visits nothing changes, because the FPI is lit for all or none of the frames. Visits where it was lit for only some frames get different (better) wavelengths for those frames. Options: (a) per-exposure from the day the stage goes live, after M5 lists the affected visits; or (b) a setting that keeps the old whole-visit choice until you've looked at the affected visits. Proposal: (a).
+1. **Compression ratios.** These need a read-only test on about 10 production ap1D/apCframe files at Utah: write compressed copies to scratch and check they read back bit-identical. It is not run yet and is waiting for your OK.
+2. **The FPI − sky threshold** for flagging mixed visits, to be set from M7's data.
+3. **The ap1X precision**: float32 with a 1e-6 tolerance at the cutover (the choice here), or float64 for bit-identical output at about twice the size.
+4. **The cal, extra and dark plan files.** They no longer drive anything. Keep writing them as a record, or stop?
+5. **Compressing ap2D** (~126 MB per exposure, uncompressed today) with the same mechanism, as a follow-up.
