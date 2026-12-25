@@ -935,6 +935,32 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
     return frame_wave,outmodel
 
 
+def _plan_fiberid(planstr,key):
+    """ Return a plan's fixfiberid/badfiberid value, or None if absent or null/none."""
+    value = planstr.get(key)
+    if isinstance(value,str) and value.strip().lower() in ('null','none'):
+        return None
+    return value
+
+
+def _frame_psfid(planstr,j):
+    """
+    Return the trace PSF id for frame j of a plan (planstr['APEXP'][j]).
+
+    If that frame's psfid is 0 and the plan has a model PSF, the PSF id
+    is taken from the model PSF name (sparseid-psfid); it is stored back
+    into the frame's APEXP row.
+    """
+    apexp = planstr['APEXP']
+    psfid = int(apexp['psfid'][j])
+    if psfid==0 and 'modelpsf' in planstr.keys():
+        # modelpsf name is sparseid-psfid
+        psfid = int(str(planstr['modelpsf']).split('-')[-1])
+        apexp['psfid'][j] = psfid
+        print('psfid=0, using modelpsf='+str(psfid)+' instead')
+    return psfid
+
+
 def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
          calclobber=False,psflibrary=False,unlock=False):  
     """
@@ -1065,7 +1091,7 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
             ims = np.array([int(o[0]) for o in outarr])
             psfflatims = np.array([int(o[1]) for o in outarr])
             # update planstr
-            vals,ind1,ind2 = np.intersect1d(apexp['name'],ims,return_indices=True)
+            vals,ind1,ind2 = np.intersect1d(planstr['APEXP']['name'],ims,return_indices=True)
             planstr['APEXP']['psfid'][ind1] = psfflatims[ind2] 
             planstr['psfid'] = psfflatims[0]
         else: 
@@ -1192,7 +1218,7 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
                 bd1 , = np.where(np.array(responsetest)==False)
                 nbd1 = len(bd1)
                 if nbd1 > 0 : 
-                    print('halt: ',responsefiles[bd1],' not found')
+                    print('halt: '+' '.join(np.array(responsefiles)[bd1])+' not found')
                     #import pdb; pdb.set_trace()
                     return
                     
@@ -1201,7 +1227,7 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
             if load.product_exists('modelpsf', planstr['modelpsf']):
                 print(load.filename('PSFModel',num=planstr['modelpsf'])+' exists already')
             else:
-                sout = subprocess.run(['makecal','--modelpsf',str(planstr['responseid']),
+                sout = subprocess.run(['makecal','--modelpsf',str(planstr['modelpsf']),
                                        '--vers',load.apred,'--telescope',str(planstr['telescope'])],shell=False)
             print('Using Model PSF: '+str(modelpsf))
             modelpsffiles = list(load.filename('PSFModel',num=planstr['modelpsf'],
@@ -1213,7 +1239,7 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
                 bd1, = np.where(np.array(modelpsftest)==False)
                 nbd1 = len(bd1)
                 if nbd1 > 0: 
-                    print('halt: ',modelpsffiles[bd1],' not found')
+                    print('halt: '+' '.join(np.array(modelpsffiles)[bd1])+' not found')
                     return
         else:
             modelpsffile = None
@@ -1244,16 +1270,8 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
                 print('')
                 print('plug map file information:')
                 plugfile = planstr['plugmap']
-                if 'fixfiberid' in planstr.keys():
-                    fixfiberid = planstr['fixfiberid']
-                if type(fixfiberid) is str and np.array(fixfiberid).size == 1: # null/none 
-                    if (str(fixfiberid) == 'null' or str(fixfiberid).lower() == 'none'): 
-                        fixfiberid = None
-                if 'badfiberid' in planstr.keys():
-                    badfiberid = planstr['badfiberid']
-                if type(badfiberid) is str and np.array(badfiberid).size == 1: # null/none 
-                    if (str(badfiberid) == 'null' or str(badfiberid).lower() == 'none'): 
-                        badfiberid = None  # null/none 
+                fixfiberid = _plan_fiberid(planstr,'fixfiberid')
+                badfiberid = _plan_fiberid(planstr,'badfiberid')
                 # we only need the information on sky fibers
                 plugmap = platedata.getdata(planstr['plateid'],planstr['mjd'],load.apred,load.telescope,
                                             plugid=planstr['plugmap'],fixfiberid=fixfiberid,badfiberid=badfiberid,
@@ -1272,16 +1290,12 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
         # Process each frame
         #-------------------
         for j in range(nframes):
-            # If psfid=0 and using modelpsf, then use modelpsf apEPSF/ETrace files
-            if planstr['APEXP']['psfid'][i]==0 and 'modelpsf' in planstr.keys():
-                # modepsf name is sparseid-psfid
-                planstr['APEXP']['psfid'][i] = planstr['modelpsf'].split('-')[-1]
-                print('psfid=0, using modelpsf='+str(planstr['APEXP']['psfid'][i])+' instead')
+            # The PSF of frame j (each frame can have its own, e.g. from the PSF library)
+            psfid = _frame_psfid(planstr,j)
             
             # Get trace files
-            tracefiles = list(load.filename('PSF',num=planstr['APEXP']['psfid'][i],
-                                            chip=chiptag).values())
-            tracefile = os.path.dirname(tracefiles[0])+'/%08d' % planstr['APEXP']['psfid'][i]
+            tracefiles = list(load.filename('PSF',num=psfid,chip=chiptag).values())
+            tracefile = os.path.dirname(tracefiles[0])+'/%08d' % psfid
             tracetest = [os.path.exists(t) for t in tracefiles]
             if np.sum(tracetest) != 3:
                 bd1, = np.where(np.array(tracetest)==False)
@@ -1321,8 +1335,7 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
             
             # Run AP2DPROC
             outdir = os.path.dirname(load.filename('1D',num=framenum))
-            if os.path.exists(outdir)==False:
-                file_mkdir,outdir 
+            os.makedirs(outdir,exist_ok=True)
             if fluxtest==False or planstr['APEXP']['flavor'][j]=='flux': 
                 ap2dproc(inpfile,tracefile,exttype,load=load,outdir=outdir,unlock=unlock,modelpsffile=modelpsffile,
                          wavefile=wavefile,skywave=skywave,plugmap=plugmap,clobber=clobber,compress=True)
@@ -1388,7 +1401,7 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
                     if os.path.exists(modfiles[jj]+'.fz'): os.remove(modfiles[jj]+'.fz')
                     sout = subprocess.run(['fpack','-D','-Y',modfiles[jj]],shell=False)
                               
-        utils.writelog(logfile,'AP2D: '+os.path.basename(planfile)+('%.1f' % (time.time()-t0)))
+        utils.writelog(logfile,'AP2D: '+os.path.basename(planfile)+(' %.1f' % (time.time()-t1)))
  
     del epsfchip 
 
