@@ -1,29 +1,54 @@
-"""Build APOGEE calibration products, optionally including dependencies (v9).
+"""Build APOGEE calibration products: the Python version of IDL ``makecal``.
 
-``makecal`` is the orchestration layer. Dependency discovery lives in
-``dependencies.py`` and each registered builder below creates exactly one
-product, assuming that its prerequisites have already been built.
+This is the calibration entry point of the pipeline, next to ``ap3d``,
+``ap2d`` and ``ap1dvisit``.  The command-line ``makecal`` script (and so
+every makecal Slurm job of mkmastercals/runcals) calls :func:`makecal` or
+:func:`makecal_batch` here; ``ap3d`` calls it to make missing calibrations.
+The code that actually builds each product lives in
+:mod:`apogee_drp.apred.cal` (see that package for the list of modules).
 
-1) the builder registry (BuilderSpec)
-2) calibration context (CalibrationContext)
-     this object contains everything the builders need
-     use this instead of **kw
-3) context initialization
-4) existing product handling
-5) executing one node
-6) requested-product-only execution
-7) dependency execution
-8) the public makecal() function and the ID=1 batch mode
-9) the individual builders
-    det,dark,flat,bpm,fiber,sparse,littrow,psf,modelpsf,
-    fpi,persist,persistmodel,flux,response,wave,multiwave,
-    dailywave,dailylsf,telluric,lsf
-10) psf selection
+What :func:`makecal` does
+-------------------------
+1. Reads the master calibration file (``$APOGEE_DRP_DIR/data/cal/
+   apogee-n.par`` or ``apogee-s.par``, with :func:`~.cal.index.readcal`) and
+   bundles it, the :class:`~apogee_drp.utils.apload.ApLoad` and the options
+   into one :class:`CalibrationContext`.
+2. Decides what to build.  By default only the requested product, and
+   nothing if its files all exist (unless ``clobber``), as makecal.pro.
+   With ``dependencies=True`` it first asks
+   :class:`~.cal.dependencies.CalibrationDependencyResolver` for every
+   missing prerequisite and builds those first, level by level.
+3. Builds each product with the *builder* registered for its type (the
+   functions ``dark()``, ``flat()``, ``psf()``, ... at the end of this
+   file).  A builder reads its row of the master file and the calibration
+   IDs valid on the product's MJD (``getcal``), then calls the real
+   ``build_*`` function in :mod:`apogee_drp.apred.cal`, e.g.
+   :func:`~.cal.dark.build_dark`.
 
-The central idea is that makecal() decides what to run,
-dependencies.py decides what is required, and each builder knows only
-how to construct its own calibration product.
+:func:`makecal_batch` is makecal.pro's ID=1 mode: it builds every entry of
+one type in the master file (optionally only one MJD's, every nskip-th).
 
+Layout of this file
+-------------------
+1. The builder registry (:func:`calibration_builder`, :data:`BUILDERS`)
+2. :class:`CalibrationContext`: everything a builder needs
+3. Making the context from makecal's arguments
+4. Running builders: one product, or a dependency graph
+5. :func:`makecal`
+6. The ID=1 batch mode (:func:`batch_names`, :func:`makecal_batch`)
+7. The builders, one per calibration type: master calibrations, then
+   daily ones
+
+The builders import their ``build_*`` function when they run, so importing
+this module stays quick and loads none of the builder modules.
+
+Examples
+--------
+>>> from apogee_drp.apred import makecal
+>>> makecal.makecal("dark", 53540002, apred="daily", telescope="apo25m")   # doctest: +SKIP
+>>> makecal.makecal_batch("wave", apred="daily", telescope="apo25m",      # doctest: +SKIP
+...                       mjd=61398)
+>>> cals = makecal.getcal(calfile, 61398)      # IDs valid on a night  # doctest: +SKIP
 """
 
 from __future__ import annotations
@@ -48,8 +73,17 @@ from .cal.dependencies import (
 
 __all__ = [
     "BUILDERS", "BuilderSpec", "CalibrationContext",
-    "calibration_builder", "makecal",
+    "calibration_builder", "makecal", "makecal_batch", "batch_names",
+    "getcal", "getnums", "readcal",
 ]
+
+
+# ========================================================================
+# 1) The builder registry
+#   Each builder function below is registered with @calibration_builder(type),
+#   which puts it in BUILDERS; makecal() looks the type up there.
+# ========================================================================
+
 
 BuilderFunction = Callable[[str, "CalibrationContext"], None]
 
@@ -83,6 +117,13 @@ def calibration_builder(caltype: str):
 
     return register
 
+
+# ========================================================================
+# 2) CalibrationContext: everything a builder needs
+#   One object instead of many keyword arguments: the loader, the master
+#   file and its tables, and the options.  It also has the lookups builders
+#   share: row(), frames(), mjd(), calibrations() and calid().
+# ========================================================================
 
 @dataclass
 class CalibrationContext:
@@ -181,6 +222,7 @@ class CalibrationContext:
         Purely numeric IDs are returned as ints.
         """
         calibrations = getcal(self.calfile, int(mjd))
+        # Add "darkid" for "dark" etc., and make numeric IDs ints
         for key in list(calibrations.keys()):
             value = calibrations[key]
             if isinstance(value, str) and value.strip().isdigit():
@@ -201,10 +243,15 @@ class CalibrationContext:
         return default
 
 
+# ========================================================================
+# 3) Making the context from makecal's arguments
+# ========================================================================
+
 def _context_from_arguments(apred, telescope, options) -> CalibrationContext:
     """Construct a context while preserving the legacy ``makecal`` API."""
 
     values = dict(options)
+    # The loader: given, or made from apred and telescope
     load = values.pop("load", None)
     if load is None:
         if apred is None or telescope is None:
@@ -213,6 +260,7 @@ def _context_from_arguments(apred, telescope, options) -> CalibrationContext:
 
         load = ApLoad(apred=apred, telescope=telescope)
 
+    # The master calibration file: given, or the instrument's default
     calfile = values.pop("calfile", None)
     if not calfile:
         drp_dir = os.environ.get("APOGEE_DRP_DIR")
@@ -222,10 +270,13 @@ def _context_from_arguments(apred, telescope, options) -> CalibrationContext:
             )
         calfile = os.path.join(drp_dir, "data", "cal", load.instrument + ".par")
 
+    # Its tables: given (to avoid reading the file again), or read now
     allcaldict = values.pop("allcaldict", None)
     if allcaldict is None:
         allcaldict = readcal(calfile)
 
+    # The standard options get their own context fields; anything else
+    #  goes to context.extra (read with context.option())
     standard = {}
     for key, default in (
         ("clobber", False), ("unlock", False), ("verbose", False),
@@ -241,6 +292,14 @@ def _context_from_arguments(apred, telescope, options) -> CalibrationContext:
         extra=values, **standard,
     )
 
+
+# ========================================================================
+# 4) Running builders
+#   _run_requested_calibration builds one product (the default);
+#   _run_calibration_graph builds a product and its missing prerequisites
+#   (dependencies=True).  Both hand each product to _run_node, which calls
+#   its builder.
+# ========================================================================
 
 def _product_exists(context: CalibrationContext, node) -> bool:
     """Return whether the complete logical calibration product exists."""
@@ -270,9 +329,12 @@ def _run_calibration_graph(
                 lambda node: _product_exists(context, node)),
         options=context.dependency_options(),
     )
+    # Every product needed, with the ones already there marked existing
     graph = resolver.resolve([(caltype, name)])
     for node in sorted(graph.existing):
         _report_existing(context, node)
+    # Build the missing ones, prerequisites first: each level only needs
+    #  products from the levels before it
     for level in graph.topological_levels(missing_only=True):
         for node in level:
             _run_node(node, context)
@@ -307,6 +369,10 @@ def _run_requested_calibration(
     _run_node(node, context)
     return graph
 
+
+# ========================================================================
+# 5) makecal()
+# ========================================================================
 
 def makecal(caltype, name, apred=None, telescope=None, **options):
     """Build one APOGEE calibration product, optionally with its prerequisites.
@@ -467,17 +533,23 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
     >>> sorted(graph.existing)          # products that were already there   # doctest: +SKIP
     """
 
+    # 1. Check the type, and make the context (reads the master file)
     kind = caltype.lower()
     if kind not in BUILDERS:
         supported = ", ".join(sorted(BUILDERS))
         raise ValueError(f"Unsupported calibration type {caltype!r}; use {supported}")
     context = _context_from_arguments(apred, telescope, options)
+    # 2-3. Build the product, with or without its missing prerequisites
     if context.dependencies:
         graph = _run_calibration_graph(name, kind, context)
     else:
         graph = _run_requested_calibration(name, kind, context)
     return graph if context.return_graph else None
 
+
+# ========================================================================
+# 6) The ID=1 batch mode
+# ========================================================================
 
 # Calibration types that makecal.pro builds for every entry of the master
 # calibration file when called with ID=1 (e.g. ``makecal,/dark``), and the
@@ -523,12 +595,16 @@ def batch_names(caltype, allcaldict, mjd=None, nskip=1):
         return []
     names = []
     for row in table:
+        # With mjd: keep the entries whose first frame is from that night.
+        #  Exposure numbers start with (MJD - 55562), e.g. 53540002 is
+        #  from MJD 55562 + 5354 = 60916.
         if mjd is not None:
             field_name = "frames" if "frames" in table.dtype.names else "name"
             frames = getnums(str(row[field_name]))
             if not frames or int(frames[0]) // 10000 != int(mjd) - 55562:
                 continue
         names.append(str(row["name"]).strip())
+    # Every nskip-th entry, for the types where makecal.pro honours it
     step = max(int(nskip or 1), 1) if kind in NSKIP_TYPES else 1
     return names[::step]
 
@@ -568,10 +644,13 @@ def makecal_batch(caltype, apred=None, telescope=None, mjd=None, nskip=1,
     """
     import traceback
 
+    # Read the master file once, and pick the entries to build
     context = _context_from_arguments(apred, telescope, options)
     names = batch_names(caltype, context.allcaldict, mjd=mjd, nskip=nskip)
     print(f"makecal {caltype}: {len(names)} entries"
           + (f" for MJD {mjd}" if mjd is not None else ""))
+    # Build each with makecal(), reusing the loader and tables; a failure
+    #  is printed and the others still run
     options = dict(options)
     options.update(load=context.load, calfile=context.calfile,
                    allcaldict=context.allcaldict)
@@ -586,6 +665,21 @@ def makecal_batch(caltype, apred=None, telescope=None, mjd=None, nskip=1,
         raise RuntimeError(f"makecal {caltype} failed for: " + ", ".join(failed))
     return names
 
+
+# ========================================================================
+# 7) The builders
+#   One function per calibration type.  Each gets the product name and the
+#   context, gathers that product's inputs (its master-file row, and the
+#   dark, flat, PSF, ... valid on its MJD) and calls its build_* function.
+#   They assume their prerequisites exist (see dependencies.py), except
+#   modelpsf, multiwave and lsf, which make missing inputs themselves as
+#   makecal.pro does.
+#
+#   Master calibrations: detector, dark, flat, bpm, sparse, littrow,
+#   persist, persistmodel, response, modelpsf, multiwave, lsf.
+#   Daily calibrations: fiber, psf, fpi, flux, wave, dailywave, dailylsf,
+#   telluric.
+# ========================================================================
 
 @calibration_builder("detector")
 def detector(name: str, context: CalibrationContext) -> None:
@@ -619,6 +713,7 @@ def flat(name: str, context: CalibrationContext) -> None:
     from .cal.flat import build_flat
     row = context.row("flat", name)
     frames = context.frames("flat", name)
+    # The calibrations valid on the night of the first flat frame
     calibrations = context.calibrations(context.mjd(frames[0]))
     build_flat(
         frames, apred=context.apred, telescope=context.telescope,
@@ -650,6 +745,8 @@ def fiber(name: str, context: CalibrationContext) -> None:
     from .cal.psfcal import build_fiber
     calibrations = context.calibrations(context.mjd(name))
     row = context.row("fiber", name, required=False)
+    # The row's optional y shift of the traces: one number, or one per
+    #  chip as "[a,b,c]" (no row, an empty or a "#" column: no shift)
     yshift = None
     text = (str(row["yshift"]).strip()
             if row is not None and "yshift" in row.dtype.names else "")
@@ -674,6 +771,7 @@ def sparse(name: str, context: CalibrationContext) -> None:
     row = context.row("sparse", name)
     frames = context.frames("sparse", name)
     calibrations = context.calibrations(context.mjd(frames[0]))
+    # The last read to use for each chip, e.g. "30,30,20"
     maxread = getnums(str(row["maxread"]))
     if len(maxread) != 3:
         raise ValueError(f"sparse:{name} maxread must contain three values")
@@ -695,6 +793,7 @@ def littrow(name: str, context: CalibrationContext) -> None:
     valid at its MJD.
     """
     from .cal.littrow import build_littrow
+    # The Littrow mask is measured on exposure "name"
     cmjd = context.load.cmjd(int(name))
     calibrations = context.calibrations(int(cmjd))
     build_littrow(
@@ -752,6 +851,9 @@ def _selected_psf(context: CalibrationContext, calibrations):
     """Choose the PSF for extraction: (psfid, modelpsf) from the explicit
     option, the library or the calibration list.
     """
+    # An explicit psfid wins; with librarypsf the builder picks a PSF from
+    #  the library itself; otherwise the model PSF (given, or valid on
+    #  this MJD in the master file)
     if context.psfid is not None:
         return context.psfid, None
     if context.librarypsf:
@@ -787,6 +889,9 @@ def persist(name: str, context: CalibrationContext) -> None:
     row = context.row("persist", name)
     cmjd = context.load.cmjd(int(name))
     calibrations = context.calibrations(int(cmjd))
+    # row["darkid"]/row["flatid"] are the dark and flat exposures the mask
+    #  is measured from; darkid=/flatid= are the dark and flat
+    #  calibrations used to reduce them
     build_persist(
         name, row["darkid"], row["flatid"], apred=context.apred,
         telescope=context.telescope, thresh=row["thresh"], cmjd=cmjd,
@@ -865,6 +970,8 @@ def wave(name: str, context: CalibrationContext) -> None:
     frames or the single exposure.
     """
     from .cal.wavecal import build_wave
+    # A master-file wave row lists the arc frames and their PSF; without a
+    #  row, "name" is a single arc exposure
     row = context.row("wave", name, required=False)
     if row is None:
         frames, output_name, row_psfid = [int(name)], str(name), None
@@ -872,6 +979,7 @@ def wave(name: str, context: CalibrationContext) -> None:
         frames = getnums(str(row["frames"]))
         output_name, row_psfid = str(row["name"]), row["psfid"]
     calibrations = context.calibrations(context.mjd(frames[0]))
+    # The row's PSF, if it gives one; otherwise the usual choice
     if row_psfid not in (None, 0, "0", ""):
         psfid, model = row_psfid, None
     else:
@@ -904,6 +1012,8 @@ def multiwave(name: str, context: CalibrationContext) -> None:
         from pathlib import Path
         from .cal.wavecal import _lines_file
         deps = replace(context, clobber=False, psfid=None)
+        # The frames are arc pairs (one per lamp): measure the lines of
+        #  each pair that has no apLines files yet
         for index in range(0, len(frames), 2):
             pair = frames[index:index + 2]
             if all(Path(_lines_file(context.load, f)).is_file() for f in pair):
@@ -960,11 +1070,14 @@ def dailylsf(name: str, context: CalibrationContext) -> None:
     """
     from .cal.dailylsf import build_dailylsf
 
+    # The reference LSF valid on this night, from the master file
     mjd = int(name)
     refid = context.calibrations(mjd).get("lsf")
     if refid in (None, 0, "0", ""):
         raise ValueError(f"No reference LSF in the calibration list for MJD {mjd}")
 
+    # The reference LSF of another night (DailyLSF uses the neighbouring
+    #  nights that share this night's reference)
     def reference_of(night):
         value = context.calibrations(int(night)).get("lsf")
         return int(value) if str(value).strip().isdigit() else None
@@ -1030,6 +1143,7 @@ def lsf(name: str, context: CalibrationContext) -> None:
         multiwave(waveid, deps)
     if row["psfid"] and not context.load.product_exists("psf", int(row["psfid"])):
         psf(int(row["psfid"]), deps)
+    # The FPI exposure for a joint airglow+FPI fit (0 unless DailyLSF is on)
     fpiid = _lsf_fpiid(row)
     build_lsf(
         frames, context.calid(calibrations, "multiwaveid", "waveid"),
