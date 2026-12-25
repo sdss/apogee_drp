@@ -15,11 +15,11 @@ from typing import Sequence
 
 import numpy as np
 from astropy.io import fits
-from scipy.ndimage import distance_transform_edt, median_filter
+from scipy.ndimage import median_filter
 
 from ... import datamodel as dm
 from ...datamodel.calibration import Littrow
-from ...utils import apload
+from ...utils import apload, numerics
 from ...utils.bitmask import PixelBitMask
 from .psfcal import build_psf
 from .utils import product_build_lock
@@ -80,19 +80,6 @@ def subtract_scattered_light(image, *, x_range=(100, 1948),
     if not np.isfinite(level):
         raise ValueError("cannot measure a finite scattered-light level")
     return flux - level, float(level)
-
-
-def _fill_nonfinite_nearest(values):
-    """Replace non-finite pixels by the nearest finite one."""
-    array = np.asarray(values, dtype=float)
-    bad = ~np.isfinite(array)
-    if not np.any(bad):
-        return array
-    if np.all(bad):
-        raise ValueError("Littrow search region contains no finite pixels")
-    indices = distance_transform_edt(bad, return_distances=False,
-                                     return_indices=True)
-    return array[tuple(indices)]
 
 
 def make_littrow_mask(flux, model, pixel_mask=None, *, threshold=10.0,
@@ -173,7 +160,7 @@ def make_littrow_mask(flux, model, pixel_mask=None, *, threshold=10.0,
     if offset < 0 or offset + output_width > search_width:
         raise ValueError("output_columns must map inside search_columns")
 
-    residual = _fill_nonfinite_nearest(
+    residual = numerics.fill_nonfinite_nearest(
         image[:, sx0:sx1 + 1] - model[:, sx0:sx1 + 1])
     smoothed = median_filter(residual, size=int(median_width), mode="nearest")
     detected = smoothed > float(threshold)

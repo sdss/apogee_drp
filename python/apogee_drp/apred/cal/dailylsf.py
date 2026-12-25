@@ -34,6 +34,8 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
+from ...utils import numerics
+
 __all__ = [
     "measure_lsf_night", "read_monitor", "monitor_path", "select_window",
     "combine_window", "build_dailylsf",
@@ -341,24 +343,6 @@ def select_window(target, nights, fractions, *, nwindow=WINDOW_NIGHTS,
     return sorted(int(m) for m in pick), cuts
 
 
-def _weighted_median(values, weights):
-    """Weighted median along axis 0, ignoring NaN values."""
-    out = np.full(values.shape[1:], np.nan)
-    flat_v = values.reshape(values.shape[0], -1)
-    flat_o = out.reshape(-1)
-    for j in range(flat_v.shape[1]):
-        v = flat_v[:, j]
-        good = np.isfinite(v)
-        if not good.any():
-            continue
-        v, w = v[good], np.asarray(weights, float)[good]
-        order = np.argsort(v)
-        v, w = v[order], w[order]
-        c = np.cumsum(w)
-        flat_o[j] = v[np.searchsorted(c, 0.5 * c[-1])]
-    return out
-
-
 def combine_window(relative, sources):
     """Per fiber and chip, the weighted median of the nights' relative offsets.
 
@@ -378,7 +362,7 @@ def combine_window(relative, sources):
     """
     relative = np.asarray(relative, float)
     weights = [SOURCE_WEIGHTS[s] for s in sources]
-    offset = _weighted_median(relative, weights)
+    offset = numerics.weighted_median(relative, weights)
     nnight = np.sum(np.all(np.isfinite(relative), axis=2), axis=0)
     return offset, nnight
 

@@ -29,7 +29,8 @@ from typing import Any, Sequence
 
 import numpy as np
 from numpy.lib.stride_tricks import as_strided
-from scipy.ndimage import median_filter, uniform_filter, uniform_filter1d
+from scipy.ndimage import (distance_transform_edt, median_filter,
+                           uniform_filter, uniform_filter1d)
 
 
 # Factor that turns a median absolute deviation into a Gaussian sigma, as
@@ -369,6 +370,7 @@ def convol(
                              np.zeros(len(kernel) - 1 - half)])
     return np.correlate(padded, kernel, mode="valid")
 
+
 def spline(x: Any, y: Any, t: Any, sigma: float = 1.0) -> np.ndarray:
     """IDL ``SPLINE(X, Y, T [, SIGMA])``: interpolating spline under tension.
 
@@ -618,6 +620,7 @@ def mmm(sky_vector, highbad=None, minsky=20, maxiter=50):
         old = dmod
         if not redo:
             return float(skymod), float(sigma)
+
 
 def median_absolute_deviation(values):
     """Median absolute deviation of the finite values, without scaling.
@@ -1060,6 +1063,89 @@ def interpolate_nonfinite(values, axis=0):
     return np.moveaxis(moved, 0, axis)
 
 
+def weighted_median(values, weights):
+    """Weighted median along axis 0, ignoring NaN values."""
+    out = np.full(values.shape[1:], np.nan)
+    flat_v = values.reshape(values.shape[0], -1)
+    flat_o = out.reshape(-1)
+    for j in range(flat_v.shape[1]):
+        v = flat_v[:, j]
+        good = np.isfinite(v)
+        if not good.any():
+            continue
+        v, w = v[good], np.asarray(weights, float)[good]
+        order = np.argsort(v)
+        v, w = v[order], w[order]
+        c = np.cumsum(w)
+        flat_o[j] = v[np.searchsorted(c, 0.5 * c[-1])]
+    return out
+
+
+def fill_nonfinite_nearest(values):
+    """Replace non-finite pixels by the nearest finite one."""
+    array = np.asarray(values, dtype=float)
+    bad = ~np.isfinite(array)
+    if not np.any(bad):
+        return array
+    if np.all(bad):
+        raise ValueError("array contains no finite values")
+    indices = distance_transform_edt(bad, return_distances=False,
+                                     return_indices=True)
+    return array[tuple(indices)]
+
+
+def scat_remove_level(flux):
+    """Level subtracted by IDL ``scat_remove, a, scat=1`` (no mask).
+
+    The mean of the median of rows 5-10 and of rows 2038-2042 (columns
+    100-1947) of a 2048x2048 APOGEE chip image.
+    """
+    flux = np.asarray(flux, dtype=float)
+    bottom = median(flux[5:11, 100:1948], dtype=np.float64)
+    top = median(flux[2038:2043, 100:1948], dtype=np.float64)
+    return 0.5 * (bottom + top)
+
+
+def scat_remove_surface(flux, nbox=51):
+    """Scattered-light surface of IDL ``scat_remove, a, scat=2``.
+
+    MMM sky values of nbox x nbox boxes on a 41x41 grid, bilinearly
+    interpolated; pixels within 4 of the edges get 0.  Assumes a 2048x2048
+    APOGEE chip image.
+    """
+    t = np.asarray(flux, dtype=float).copy()
+    t[~np.isfinite(t) | (t < -10)] = 1e10
+    half = nbox // 2
+    centers = list(range(4, 2045, nbox))
+    grid = np.zeros((len(centers), len(centers)))      # [ix, iy] as in IDL
+    for ii, i in enumerate(centers):
+        i1, i2 = max(4, i - half), min(2044, i + half)
+        for jj, j in enumerate(centers):
+            j1, j2 = max(4, j - half), min(2044, j + half)
+            value, sigma = mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
+            if sigma > 0:
+                grid[ii, jj] = value
+    ramp = np.arange(nbox, dtype=float)
+    yramp, xramp = np.meshgrid(ramp, ramp, indexing="ij")   # numpy [y, x]
+    w1 = (nbox - xramp) / nbox * (nbox - yramp) / nbox
+    w2 = xramp / nbox * (nbox - yramp) / nbox
+    w3 = (nbox - xramp) / nbox * yramp / nbox
+    w4 = xramp / nbox * yramp / nbox
+    out = np.zeros_like(t)
+    starts = list(range(4 + half, 2044 - half + 1, nbox))
+    for ii, i in enumerate(starts):
+        for jj, j in enumerate(starts):
+            v1, v2 = grid[ii, jj], grid[ii + 1, jj]
+            v3, v4 = grid[ii, jj + 1], grid[ii + 1, jj + 1]
+            if v1 > 1e9:
+                v1 = v2
+            if v2 > 1e9:
+                v2 = v1
+            out[j - half:j + half + 1, i - half:i + half + 1] = (
+                v1 * w1 + v2 * w2 + v3 * w3 + v4 * w4)
+    return out
+
+
 __all__ = [
     "MAD_TO_SIGMA",
     "median",
@@ -1079,4 +1165,8 @@ __all__ = [
     "safe_divide",
     "running_nanmedian",
     "interpolate_nonfinite",
+    "weighted_median",
+    "fill_nonfinite_nearest",
+    "scat_remove_level",
+    "scat_remove_surface",
 ]

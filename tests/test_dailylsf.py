@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from astropy.io import fits
 
-from apogee_drp.apred.cal.dailylsf import select_window, combine_window, _weighted_median
+from apogee_drp.apred.cal.dailylsf import select_window, combine_window
+from apogee_drp.utils.numerics import weighted_median
 from apogee_drp.utils.joint_lsf import ChipAdjustedLSF
 from apogee_drp.utils.native_lsf import NativeLSFCalibration, _visit_global_lsf_hdu
 from apogee_drp.utils.pixel_lsf import NativePixelLSF
@@ -67,10 +68,10 @@ class Combine(unittest.TestCase):
         self.assertTrue(np.all(np.isnan(offset[5])))
         self.assertEqual(nnight[5], 0)
 
-    def test_weighted_median(self):
+    def testweighted_median(self):
         v = np.array([[1.0], [2.0], [10.0]])
-        self.assertEqual(_weighted_median(v, [1, 1, 1])[0], 2.0)
-        self.assertEqual(_weighted_median(v, [1, 0.1, 5])[0], 10.0)
+        self.assertEqual(weighted_median(v, [1, 1, 1])[0], 2.0)
+        self.assertEqual(weighted_median(v, [1, 0.1, 5])[0], 10.0)
 
 
 class DailyLSFFile(unittest.TestCase):

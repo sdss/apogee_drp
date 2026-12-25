@@ -23,7 +23,7 @@ from .. import ap3d
 from ..psf import loadepsf, makeprofilegrid, saveepsf
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
-from ...utils import numerics
+from ...utils import numerics, peakfit
 from .utils import average_calibration_frames, product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -65,22 +65,6 @@ class TraceSolution:
     mean_distance: float
 
 
-def _quadratic_peak(profile, index):
-    """Sub-pixel peak position from a parabola through the maximum and its two
-    neighbours (``index`` itself at an edge or for a flat top).
-    """
-    if index <= 0 or index >= len(profile) - 1:
-        return float(index)
-    values = np.asarray(profile[index - 1:index + 2], float)
-    if not np.all(np.isfinite(values)):
-        return float(index)
-    curvature = values[0] - 2 * values[1] + values[2]
-    if curvature == 0:
-        return float(index)
-    offset = 0.5 * (values[0] - values[2]) / curvature
-    return float(index + np.clip(offset, -1, 1))
-
-
 def _match_peaks(peaks, reference, tolerance=2.0):
     """Match detected peaks to unique reference fibers."""
     candidates = []
@@ -96,21 +80,6 @@ def _match_peaks(peaks, reference, tolerance=2.0):
     positions = np.array([best[fiber][1] for fiber in fibers], dtype=float)
     distances = np.array([best[fiber][0] for fiber in fibers], dtype=float)
     return fibers, positions, distances
-
-
-def _centroid(profile, center, half_width=2):
-    """Flux-weighted centroid of the positive pixels within ``half_width`` of
-    ``center`` (NaN if none).
-    """
-    lo = max(int(round(center)) - half_width, 0)
-    hi = min(int(round(center)) + half_width + 1, profile.size)
-    values = np.asarray(profile[lo:hi], float)
-    coordinates = np.arange(lo, hi, dtype=float)
-    good = np.isfinite(values) & (values > 0)
-    total = np.sum(values[good])
-    if total <= 0:
-        return np.nan
-    return float(np.sum(coordinates[good] * values[good]) / total)
 
 
 def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
@@ -193,7 +162,7 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
     high = float(np.nanmax(profile))
     minimum = max(threshold * high, 5000.0)
     peak_indices, _ = find_peaks(profile, height=minimum, distance=3)
-    refined = np.array([_quadratic_peak(profile, index)
+    refined = np.array([peakfit.quadratic_peak(profile, index)
                         for index in peak_indices])
     fibers, centers, distances = _match_peaks(
         refined, reference, tolerance=match_tolerance)
@@ -207,14 +176,14 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
     previous = centers.copy()
     for column in range(center + 1, nx):
         for index in range(fibers.size):
-            measured = _centroid(smooth[:, column], previous[index])
+            measured = peakfit.centroid(smooth[:, column], previous[index])
             if np.isfinite(measured):
                 trace[index, column] = measured
                 previous[index] = measured
     previous = centers.copy()
     for column in range(center - 1, -1, -1):
         for index in range(fibers.size):
-            measured = _centroid(smooth[:, column], previous[index])
+            measured = peakfit.centroid(smooth[:, column], previous[index])
             if np.isfinite(measured):
                 trace[index, column] = measured
                 previous[index] = measured
@@ -294,53 +263,6 @@ def build_empirical_psf(frame, solution, *, half_width=7,
         })
     return output
 
-
-
-def _idl_scat_level(flux):
-    """Level subtracted by IDL ``scat_remove, a, scat=1`` (no mask)."""
-    flux = np.asarray(flux, dtype=float)
-    bottom = numerics.median(flux[5:11, 100:1948], dtype=np.float64)
-    top = numerics.median(flux[2038:2043, 100:1948], dtype=np.float64)
-    return 0.5 * (bottom + top)
-
-
-def _idl_scat_grid(flux, nbox=51):
-    """Scattered-light surface of IDL ``scat_remove, a, scat=2``.
-
-    MMM sky values of nbox x nbox boxes on a 41x41 grid, bilinearly
-    interpolated; pixels within 4 of the edges get 0.
-    """
-    t = np.asarray(flux, dtype=float).copy()
-    t[~np.isfinite(t) | (t < -10)] = 1e10
-    half = nbox // 2
-    centers = list(range(4, 2045, nbox))
-    grid = np.zeros((len(centers), len(centers)))      # [ix, iy] as in IDL
-    for ii, i in enumerate(centers):
-        i1, i2 = max(4, i - half), min(2044, i + half)
-        for jj, j in enumerate(centers):
-            j1, j2 = max(4, j - half), min(2044, j + half)
-            value, sigma = numerics.mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
-            if sigma > 0:
-                grid[ii, jj] = value
-    ramp = np.arange(nbox, dtype=float)
-    yramp, xramp = np.meshgrid(ramp, ramp, indexing="ij")   # numpy [y, x]
-    w1 = (nbox - xramp) / nbox * (nbox - yramp) / nbox
-    w2 = xramp / nbox * (nbox - yramp) / nbox
-    w3 = (nbox - xramp) / nbox * yramp / nbox
-    w4 = xramp / nbox * yramp / nbox
-    out = np.zeros_like(t)
-    starts = list(range(4 + half, 2044 - half + 1, nbox))
-    for ii, i in enumerate(starts):
-        for jj, j in enumerate(starts):
-            v1, v2 = grid[ii, jj], grid[ii + 1, jj]
-            v3, v4 = grid[ii, jj + 1], grid[ii + 1, jj + 1]
-            if v1 > 1e9:
-                v1 = v2
-            if v2 > 1e9:
-                v2 = v1
-            out[j - half:j + half + 1, i - half:i + half + 1] = (
-                v1 * w1 + v2 * w2 + v3 * w3 + v4 * w4)
-    return out
 
 
 def _idl_fill_bad_x(image, widths=(10, 50, 100, 200, 300)):
@@ -469,9 +391,9 @@ def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
     mask = np.asarray(frame.get("mask", np.zeros(red.shape, int)))
     ny, nx = red.shape
     if scat == 2:
-        red -= _idl_scat_grid(red)
+        red -= numerics.scat_remove_surface(red)
     elif scat:
-        red -= _idl_scat_level(red)
+        red -= numerics.scat_remove_level(red)
     bits = PixelBitMask().badval() if bad_pixel_bits is None else int(bad_pixel_bits)
     red[(mask.astype(np.uint64) & bits) != 0] = np.nan
     psf = numerics.zap(red, (2 * (int(average) // 2), 1))
