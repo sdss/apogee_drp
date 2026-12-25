@@ -668,7 +668,7 @@ MAKECAL_CHECKS = {
     'flat':('mastercal','Flat'), 'bpm':('mastercal','BPM'),
     'fiber':('mastercal','Fiber'), 'sparse':('mastercal','Sparse'),
     'littrow':('mastercal','Littrow'), 'persist':('mastercal','Persist'),
-    'modelpersist':('mastercal','PersistModel'), 'response':('mastercal','Response'),
+    'response':('mastercal','Response'),
     'modelpsf':('mastercal','PSFModel'), 'multiwave':('mastercal','Wave'),
     'lsf':('mastercal','LSF'),
     'psf':('calib','PSF'), 'flux':('calib','Flux'), 'wave':('calib','Wave'),

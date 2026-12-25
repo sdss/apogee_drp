@@ -45,7 +45,6 @@ if __name__ == '__main__' :
     parser.add_argument('--fiber', type=int, help='Fiber ID')
     parser.add_argument('--littrow', type=int, help='apLittrow ID')
     parser.add_argument('--persist', type=int, help='apPersist ID')
-    parser.add_argument('--modelpersist', type=int, help='apModelPersist ID')
     parser.add_argument('--response', type=int, help='apResponse ID')
     parser.add_argument('--modelpsf', type=str, help='apModelPSF ID')    
     parser.add_argument('--fpi', type=int, help='FPI ID')
@@ -55,106 +54,42 @@ if __name__ == '__main__' :
     parser.add_argument('--vers', type=str, default='daily', help='APOGEE Reduction version')
     parser.add_argument('--telescope', type=str, default='apo25m', help='Telescope')
     parser.add_argument('--full', type=str, nargs='*', help='Full processing for MKLSF')
-    parser.add_argument('--newwave', type=str, nargs='*', help='newwave parameter for MKLSF')
-    parser.add_argument('--nofit', type=str, nargs='*', help='/nofit for MKWAVE')
-    parser.add_argument('--pl', type=str, nargs='*', help='Plotting for MKLSF')
     parser.add_argument('--clobber', type=str, nargs='*', help='Overwrite files')
     parser.add_argument('--unlock', type=str, nargs='*', help='Remove lock file and start fresh')
-    parser.add_argument('--librarypsf', type=str, nargs='*', help='Use PSF library')
     parser.add_argument('--pbskey', type=str, help='Slurm key of the job (stored with the status rows)')
     parser.add_argument('--nocheck', action='store_true', help='Do not check the products afterwards')
     parser.add_argument('--nodb', action='store_true', help='Check the products but do not load the status into the database')
     parser.add_argument('--idl', action='store_true', help='Force the IDL makecal')
-    parser.add_argument('--python', action='store_true', help='Force the Python makecal')
-    parser.add_argument('-v','--verbose', action='store_true', help='Verbose output')    
     args = parser.parse_args()
     argsdict = vars(args)
 
-    # Check that we have some inputs 
-    chknames = ['file','det','dark','flat','wave','multiwave','dailywave','lsf','dailylsf','bpm',
-                'psf','flux','sparse','fiber','littrow','persist','modelpersist','response',
-                'modelpsf','fpi','telluric','mjd']
-    inputs = []
-    for n in chknames:
-        if argsdict[n] is not None:
-            inputs.append(n)
-    # No inputs
-    if len(inputs)==0:
-        parser.print_help()
-        sys.exit()
-
-    # Put together the IDL command
-    cmd = "makecal"
-
-    # Add inputs
-    inpnames = ['file','det','dark','flat','wave','multiwave','dailywave','lsf','bpm','psf',
-                'flux','sparse','fiber','littrow','persist','modelpersist','response','modelpsf',
-                'fpi','telluric','mjd','nskip','vers','telescope']
-    for i,key in enumerate(inpnames):
-        val = argsdict[key]
-        if val is not None:
-            inputs.append(val)
-            if type(val) is str:
-                cmd += ","+str(key)+"='"+val+"'"
-            else:
-                cmd += ","+str(key)+"="+str(val)
-                
-    # Add flags
-    flagnames = ['full','newwave','nofit','pl','clobber','unlock','librarypsf']
-    for i,key in enumerate(flagnames):
-        val = argsdict[key]
-        # val=None when the argument was not set
-        if val is not None:
-            # val=[] if the argument was set but with no additional information
-            if len(val)==0:
-                cmd += ','+str(key)+'=1'
-            # val=something if the argument was set to a specific value
-            else:
-                if val[0]=='1' or val[0].lower()=='true' or val[0].lower()=='t':
-                    cmd += ','+str(key)+'=1'
-                elif val[0]=='0' or val[0].lower()=='false' or val[0].lower()=='f':
-                    cmd += ','+str(key)+'=0'
-                else:
-                    cmd += ','+str(key)+'=1'
-
-    now = datetime.datetime.now()
-    start = time.time()
-    print("Start: ",now.strftime("%Y-%m-%d %H:%M:%S"))
-                    
-    # Pick IDL or Python
-    #  Python is used by default for the calibration types that have been
-    #  checked against IDL (see PYTHON_TYPES).  The LSF uses the native
-    #  Gauss-Hermite fit (utils/native_lsf.py), which fits the airglow lines
-    #  about as well as the IDL LSF.  An ID of 1 for dark, flat, bpm, wave,
-    #  multiwave or lsf builds every entry of the master calibration file
-    #  (only those of --mjd, every --nskip-th one), as makecal.pro does.
-    #  --file selects another master calibration file.  Model persistence
-    #  files are made outside the pipeline (in IDL too); makecal only checks
-    #  that they exist.  --idl still runs the IDL makecal.
+    # The calibration types (makecal option -> Python makecal type).  An ID
+    #  of 1 for dark, flat, bpm, wave, multiwave or lsf builds every entry of
+    #  the master calibration file (only those of --mjd, every --nskip-th
+    #  one), as makecal.pro does.  --file selects another master calibration
+    #  file.  --idl still runs the IDL makecal.
     PYTHON_TYPES = {'det':'detector','dark':'dark','flat':'flat','bpm':'bpm',
                     'fiber':'fiber','sparse':'sparse','littrow':'littrow',
                     'persist':'persist','response':'response','psf':'psf',
                     'flux':'flux','wave':'wave','dailywave':'dailywave',
                     'fpi':'fpi','telluric':'telluric','lsf':'lsf','dailylsf':'dailylsf',
-                    'multiwave':'multiwave','modelpsf':'modelpsf',
-                    'modelpersist':'persistmodel'}
+                    'multiwave':'multiwave','modelpsf':'modelpsf'}
     BATCH_TYPES = ['dark','flat','bpm','wave','multiwave','lsf']
-    # --file and --mjd are options (the master file, the ID=1 MJD), not
-    #  products; counting them would send every such run to IDL
-    products = [n for n in chknames if argsdict[n] is not None and n not in ['file','mjd']]
+    products = [n for n in PYTHON_TYPES if argsdict[n] is not None]
     # As in makecal.pro, --psf and --modelpsf are options (the PSF to use)
     #  when building flux, wave or fpi
     psfoption = any(argsdict[n] is not None for n in ['flux','wave','fpi'])
     if psfoption:
         products = [n for n in products if n not in ['psf','modelpsf']]
-    pythonok = (len(products)>0 and all(n in PYTHON_TYPES for n in products))
-    if args.idl and args.python:
-        raise ValueError('Use only one of --idl and --python')
-    usepython = args.python or (pythonok and not args.idl)
-    if args.python and not pythonok:
-        raise ValueError('No Python makecal for: '+', '.join(products))
+    # No calibration to make
+    if len(products)==0:
+        parser.print_help()
+        sys.exit(1)
+    if args.idl and 'dailylsf' in products:
+        parser.error('there is no IDL makecal for --dailylsf')
 
     def flagset(key):
+        """True if a flag (--clobber, --clobber 1, --clobber true) is set."""
         val = argsdict[key]
         if val is None: return False
         if len(val)==0: return True
@@ -165,15 +100,17 @@ if __name__ == '__main__' :
     if calfile is not None and '/' not in calfile:
         calfile = os.path.join(os.environ['APOGEE_DRP_DIR'],'data','cal',calfile)
 
+    now = datetime.datetime.now()
+    start = time.time()
+    print("Start: ",now.strftime("%Y-%m-%d %H:%M:%S"))
+
     # Run the command
     status = 0
     built = {}     # product option -> names that were made (for the checks)
-    if usepython:
+    if not args.idl:
         from apogee_drp.apred.cal import makecal as pymakecal
         opts = dict(apred=args.vers,telescope=args.telescope,clobber=flagset('clobber'),
-                    unlock=flagset('unlock'),verbose=True,librarypsf=flagset('librarypsf'),
-                    nofit=flagset('nofit'),full=flagset('full'),newwave=flagset('newwave'),
-                    doplot=flagset('pl'))
+                    unlock=flagset('unlock'),verbose=True,full=flagset('full'))
         if calfile is not None:
             opts['calfile'] = calfile
         if psfoption:
@@ -193,8 +130,19 @@ if __name__ == '__main__' :
                 traceback.print_exc()
                 status = 1
     else:
+        # The IDL command, e.g. makecal,dark=22,vers='daily',telescope='apo25m',clobber=1
+        cmd = "makecal"
+        for key in ['file','det','dark','flat','wave','multiwave','dailywave','lsf','bpm','psf',
+                    'flux','sparse','fiber','littrow','persist','response','modelpsf',
+                    'fpi','telluric','mjd','nskip','vers','telescope']:
+            val = argsdict[key]
+            if val is not None:
+                cmd += ","+key+("='"+val+"'" if type(val) is str else "="+str(val))
+        for key in ['full','clobber','unlock']:
+            if argsdict[key] is not None:
+                cmd += ','+key+'='+('1' if flagset(key) else '0')
         try:
-            if args.verbose: print(cmd)
+            print(cmd)
             if subprocess.call(["idl","-e",cmd]) != 0:
                 status = 1
         except Exception:
