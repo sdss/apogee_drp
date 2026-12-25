@@ -225,3 +225,25 @@ def test_shared_wing_lookup_and_clean_list():
     clean = Table.read(default_line_catalog(clean=True), format="ascii.commented_header")
     assert len(full) == len(clean) and np.all(full["WAVE"] == clean["WAVE"])
     assert np.sum(clean["USELSF"] == 1) == np.sum(full["USELSF"] == 1) - 22
+
+
+@pytest.mark.parametrize("ratio,kept", [(16.0, False), (0.1, True)])
+def test_unused_catalog_neighbour_is_masked(ratio, kept):
+    """A line left out of the fit (USELSF=0) still masks its neighbours'
+    windows, out to a radius that grows with its brightness."""
+    from apogee_drp.utils.calibration_lsf import load_calibration_windows
+
+    with TemporaryDirectory() as d:
+        centers = [55.13, 150.29, 163.79, 249.41, 350.17, 451.33]
+        _, sky, _, cat, _, _ = synthetic_files(Path(d), sky_centers=centers)
+        cat["EMISSION"] = 1.0
+        neighbour = cat["ID"] == 2          # chip a, the line at 163.79
+        cat["USELSF"][neighbour] = 0
+        cat["EMISSION"][neighbour] = ratio
+        lines = load_calibration_windows(sky, fiber=22, line_catalog=cat, min_lines_per_chip=0)
+        assert 2 not in lines.ids
+        assert (1 in lines.ids) == kept
+        if kept:
+            i = list(lines.ids).index(1)
+            near = np.abs(np.arange(-16, 17) - (163.79 - 150.29)) <= 4
+            assert not lines.valid[i][near].any()

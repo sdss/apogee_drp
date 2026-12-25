@@ -1,5 +1,5 @@
 {
- "description": "Fixed per-chip LSF wing (fraction, sigma in native pixels) for chips a, b, c, by LSF era (reference apLSF frame). Measured on stacked sky-fiber airglow with the clean line list (data/skylines/airglow_lsf_clean.txt): grid of shared wings, core free per fiber and 512-column bin, 2026-12-22. Stacked profiles show no flux beyond +-6 px on clean lines, so the wing only shapes the near core. APO: since 2026-12-23 a Lorentzian (wing_type 2) wing measured on arc lines, which show the 1/x^2 grating-scatter wing to >=40 px (airglow lines are too faint for it). LCO: still the Gaussian airglow wing (no arc measurement yet).",
+ "description": "Fixed per-chip LSF wing (fraction, sigma in native pixels) for chips a, b, c, by LSF era (reference apLSF frame). Measured on stacked sky-fiber airglow with the clean line list (data/skylines/airglow_lsf_clean.txt): grid of shared wings, core free per fiber and 512-column bin, 2026-12-22. Stacked profiles show no flux beyond +-6 px on clean lines, so the wing only shapes the near core. APO: since 2026-12-23 a Lorentzian (wing_type 2) wing; arc lines show its 1/x^2 tail to >=40 px. Fractions are the S/N ~100 values (see wing_source). LCO: still the Gaussian airglow wing (no arc measurement yet).",
  "apo": {
   "53780015": {
    "mjd": [
@@ -8,16 +8,16 @@
    ],
    "wing": [
     [
-     0.115,
-     1.75
+     0.075,
+     1.3
     ],
     [
-     0.12,
-     1.4
+     0.09,
+     1.67
     ],
     [
-     0.15,
-     1.05
+     0.09,
+     1.07
     ]
    ],
    "nights": [
@@ -48,7 +48,21 @@
     ]
    ],
    "wing_type": 2,
-   "wing_source": "Lorentzian (fraction, HWHM px) from per-line fits of an H4 Gauss-Hermite core + Lorentzian wing to ~1100-1460 bright isolated ThArNe arc lines per chip (48 frames, 12 nights 60967-61387), 2026-12-23. f*gamma (far wing) = 0.20/0.17/0.15 px; gamma 16-84%: a 1.4-2.0, b 1.1-1.8, c 0.8-1.3."
+   "wing_source": "Lorentzian (fraction, HWHM px). Widths from per-line fits of an H6 Gauss-Hermite core (H3 free, H1 tied) + Lorentzian wing to ~1150-1470 bright isolated ThArNe arc lines per chip (12 nights 60967-61387), 2026-12-23. Fractions from stacked fits per peak-S/N bin (core free per line, gamma fixed) of arcs, airglow and FPI at S/N ~100, the level of typical science spectra, 2026-12-24 (user decision 2026-12-25). Fitted f rises with line brightness on chip a (about x2 from S/N 80 to 300; arc_wing_bright = bright-arc values, S/N ~300); chip b is flat; chip c has no clean S/N ~100 bin, its 0.09 is from bright airglow and is the least certain.",
+   "arc_wing_bright": [
+    [
+     0.133,
+     1.3
+    ],
+    [
+     0.09,
+     1.67
+    ],
+    [
+     0.161,
+     1.07
+    ]
+   ]
   }
  },
  "lco": {

@@ -37,6 +37,13 @@ CENTRE_H7 = 13.125 / math.sqrt(5040.0)
 CENTRE = {3: CENTRE_H3, 5: CENTRE_H5, 7: CENTRE_H7}
 
 
+
+# A neighbour's far wing is about 0.2 / d**2 of its own peak at distance d
+# (pixels), from the measured APO arc-line wing (A/dl^2 ~ 0.01 A^2).  Masking
+# it out to d = sqrt(NEIGHBOR_WING_PX2 * ratio) keeps a neighbour ``ratio``
+# times brighter below ~1% of the line's peak.
+NEIGHBOR_WING_PX2 = 20.0
+
 def centre_terms(horder):
     """(order, coefficient) pairs of the odd terms H3..Horder in the centring H1."""
     if horder < 3 or horder > 8:
@@ -282,6 +289,8 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
         from astropy.table import Table
         catalog = (Table.read(line_catalog, format="ascii.commented_header")
                    if isinstance(line_catalog, (str, Path)) else line_catalog)
+        # Every catalogued line is a potential neighbour, used for the fit or not.
+        full_catalog = catalog
         catalog = catalog[np.asarray(catalog["USELSF"]) == 1]
     row = 300 - int(fiber)
     all_values = []
@@ -314,16 +323,27 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
             records = np.recarray(len(tab), dtype=[("X", float), ("MODEL_ID", int),
                 ("MODEL_WAVE", float), ("MODEL_DOUBLET", int), ("MODEL_DBL_WSEP", float)])
             records.X = wave_to_pixel(np.asarray(tab["WAVE"]), wave)
+            near = ((np.asarray(full_catalog["WAVE"]) >= wave.min())
+                    & (np.asarray(full_catalog["WAVE"]) <= wave.max()))
+            neighbor_pos = wave_to_pixel(np.asarray(full_catalog["WAVE"])[near], wave)
+            neighbor_flux = (np.asarray(full_catalog["EMISSION"], float)[near]
+                             if "EMISSION" in full_catalog.colnames else np.ones(near.sum()))
+            target_flux = (np.asarray(tab["EMISSION"], float)
+                           if "EMISSION" in tab.colnames else np.ones(len(tab)))
             for key, col in [("MODEL_ID", "ID"), ("MODEL_WAVE", "WAVE"),
                              ("MODEL_DOUBLET", "DOUBLET"), ("MODEL_DBL_WSEP", "DBL_WSEP")]:
                 records[key] = tab[col]
         positions = np.array([r.X for r in records], float)
+        if saved is not None:
+            neighbor_pos, neighbor_flux = positions, np.ones(len(positions))
+            target_flux = np.ones(len(positions))
         candidates = []
-        for r, pos in zip(records, positions):
+        for r, pos, tflux in zip(records, positions, target_flux):
             if pos < halfwidth + 2 or pos > len(wave) - halfwidth - 3:
                 continue
-            # Avoid overlapping line windows and independently tabulated blends.
-            other = np.abs(positions - pos)
+            # Avoid overlapping line windows and independently tabulated blends,
+            # counting every catalogued line (used for the fit or not).
+            other = np.abs(neighbor_pos - pos)
             other[other < 1e-5] = np.inf
             if other.min() < 6:
                 continue
@@ -335,8 +355,13 @@ def load_calibration_windows(files, saved_fit=None, fiber=22, halfwidth=16, min_
                 & (e[pixel] < 1e5)
                 & ((mask[pixel] & BAD_BITS) == 0)
             )
-            for neighbor in positions[other < halfwidth + 5]:
-                valid &= np.abs(pixel - neighbor) > 4.0
+            # Mask each neighbour out to where its 1/x^2 wing falls below ~1% of
+            # this line's peak (at least its core, +-4 px).
+            ratio = neighbor_flux / tflux if tflux > 0 else np.ones(len(other))
+            radius = np.maximum(4.0, np.sqrt(NEIGHBOR_WING_PX2 * np.clip(ratio, 0, None)))
+            for neighbor, rad in zip(neighbor_pos[other < halfwidth + radius],
+                                     radius[other < halfwidth + radius]):
+                valid &= np.abs(pixel - neighbor) > rad
             if valid.sum() < len(pixel) * 0.5 or not np.all(
                 valid[halfwidth - 2 : halfwidth + 3]
             ):
