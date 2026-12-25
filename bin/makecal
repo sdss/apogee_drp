@@ -62,6 +62,8 @@ if __name__ == '__main__' :
     parser.add_argument('--unlock', type=str, nargs='*', help='Remove lock file and start fresh')
     parser.add_argument('--librarypsf', type=str, nargs='*', help='Use PSF library')
     parser.add_argument('--pbskey', type=int, help='pbs/slurm key identifier')
+    parser.add_argument('--nocheck', action='store_true', help='Do not check the products afterwards')
+    parser.add_argument('--nodb', action='store_true', help='Check the products but do not load the status into the database')
     parser.add_argument('--idl', action='store_true', help='Force the IDL makecal')
     parser.add_argument('--python', action='store_true', help='Force the Python makecal')
     parser.add_argument('-v','--verbose', action='store_true', help='Verbose output')    
@@ -158,19 +160,21 @@ if __name__ == '__main__' :
         if len(val)==0: return True
         return val[0].lower() not in ['0','false','f']
 
+    # As makecal.pro: a bare --file name is in the master calibration directory
+    calfile = args.file
+    if calfile is not None and '/' not in calfile:
+        calfile = os.path.join(os.environ['APOGEE_DRP_DIR'],'data','cal',calfile)
+
     # Run the command
     status = 0
+    built = {}     # product option -> names that were made (for the checks)
     if usepython:
         from apogee_drp.apred.cal import makecal as pymakecal
         opts = dict(apred=args.vers,telescope=args.telescope,clobber=flagset('clobber'),
                     unlock=flagset('unlock'),verbose=True,librarypsf=flagset('librarypsf'),
                     nofit=flagset('nofit'),full=flagset('full'),newwave=flagset('newwave'),
                     doplot=flagset('pl'))
-        if args.file is not None:
-            # As makecal.pro: a bare name is in the master calibration directory
-            calfile = args.file
-            if '/' not in calfile:
-                calfile = os.path.join(os.environ['APOGEE_DRP_DIR'],'data','cal',calfile)
+        if calfile is not None:
             opts['calfile'] = calfile
         if psfoption:
             if args.psf is not None: opts['psfid'] = args.psf
@@ -180,38 +184,67 @@ if __name__ == '__main__' :
             try:
                 if n in BATCH_TYPES and str(argsdict[n])=='1':
                     # ID=1: every entry of the master calibration file
-                    pymakecal.makecal_batch(PYTHON_TYPES[n],mjd=args.mjd,
-                                            nskip=args.nskip or 1,**opts)
+                    built[n] = pymakecal.makecal_batch(PYTHON_TYPES[n],mjd=args.mjd,
+                                                       nskip=args.nskip or 1,**opts)
                 else:
+                    built[n] = [argsdict[n]]
                     pymakecal.makecal(PYTHON_TYPES[n],argsdict[n],**opts)
-            except:
+            except Exception:
                 traceback.print_exc()
                 status = 1
     else:
         try:
             if args.verbose: print(cmd)
-            subprocess.call(["idl","-e",cmd])
-        except:
+            if subprocess.call(["idl","-e",cmd]) != 0:
+                status = 1
+        except Exception:
             traceback.print_exc()
+            status = 1
 
-    # Check the results and insert status into the database
-    # mastercal
-    mastercal_types = ['det','dark','flat','bpm','fiber','sparse','littrow',
-                       'persist','response','modelpsf','multiwave','lsf']
-    ismastercal = [True if argsdict[c]!=None else False for c in mastercal_types]
-    #argdict, det,dark,flat,bpm,fiber,sparse,littrow,persist,response,modelpsf,multiwave,lsf
-    #if ismastercal:
-    #    check_mastercals(names,caltype,logfiles,pbskey,vers,telescope,verbose=True)
-    #    # loads into mastercal_status
-    
-    # dailycal
-    #argdict: psf,flux,arcs,dailywave,fpi,telluric
-    dailycal_types = ['psf','flux','wave','dailywave','fpi','telluric']
-    isdailycal = [True if argsdict[c]!=None else False for c in dailycal_types]
-    #if isdailycal:
-    #    check_calib(expinfo,logfiles,pbskey,vers,verbose=True)
-    # check_calib loads it into the database too, in calib_status
-    
+    # Check the products and load their status into the database
+    #  (mastercal_status or calib_status, as mkmastercals/runcals do)
+    if not args.nocheck:
+        # The job's log file, if stdout goes to one (as under Slurm)
+        try:
+            logfile = os.readlink('/proc/self/fd/1')
+            if not os.path.isfile(logfile): logfile = ''
+        except OSError:
+            logfile = ''
+        for n in products:
+            if n not in apogeedrp.MAKECAL_CHECKS:
+                continue
+            names = built.get(n)
+            if names is None and n in BATCH_TYPES and str(argsdict[n])=='1':
+                # IDL ID=1 run (or a failed Python batch): the entries it builds
+                try:
+                    from apogee_drp.apred.cal import makecal as pymakecal
+                    ctx = pymakecal._context_from_arguments(
+                        args.vers,args.telescope,
+                        {'calfile':calfile} if calfile is not None else {})
+                    names = pymakecal.batch_names(PYTHON_TYPES[n],ctx.allcaldict,
+                                                  mjd=args.mjd,nskip=args.nskip or 1)
+                except Exception:
+                    traceback.print_exc()
+                    status = 1
+                    continue
+            elif names is None:
+                names = [argsdict[n]]
+            if len(names)==0:
+                continue
+            success = None
+            for dbload in ([False] if args.nodb else [True,False]):
+                try:
+                    success = apogeedrp.check_makecal(n,names,args.vers,args.telescope,
+                                                      pbskey=args.pbskey,logfile=logfile,
+                                                      dbload=dbload)
+                    break
+                except Exception:
+                    traceback.print_exc()
+                    if dbload:
+                        print('Could not load the status into the database; checking only')
+            if success is None or not all(success):
+                status = 1
+
     now = datetime.datetime.now()
     print("End: ",now.strftime("%Y-%m-%d %H:%M:%S"))
     print("elapsed: ",time.time()-start)

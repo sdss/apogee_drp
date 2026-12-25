@@ -381,8 +381,10 @@ def getplanfiles(load,mjds,exist=False,logger=None):
     return planfiles
 
 
-def check_mastercals(names,caltype,logfiles,pbskey,apred,telescope,verbose=False,logger=None):
-    """ Check that the master calibration files ran okay and load into database."""
+def check_mastercals(names,caltype,logfiles,pbskey,apred,telescope,verbose=False,logger=None,
+                     dbload=True):
+    """ Check that the master calibration files ran okay and load into database
+    (mastercal_status), unless dbload=False."""
 
     if logger is None:
         logger = dln.basiclogger()
@@ -449,9 +451,10 @@ def check_mastercals(names,caltype,logfiles,pbskey,apred,telescope,verbose=False
             logger.info('Master calibration success: %s ' % chkmaster['success'][i])
 
     # Load everything into the database
-    db = apogeedb.DBSession()
-    db.ingest('mastercal_status',chkmaster)
-    db.close()
+    if dbload:
+        db = apogeedb.DBSession()
+        db.ingest('mastercal_status',chkmaster)
+        db.close()
 
     return chkmaster
 
@@ -526,8 +529,20 @@ def check_ap3d(expinfo,pbskey,apred=None,telescope=None,verbose=False,logger=Non
     return chk3d
 
 
-def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
-    """ Check that the calibration files ran okay and load into database."""
+# check_calib caltype (from the log file name) -> datamodel product
+CALIB_PRODUCTS = {'PSF':'psf','Flux':'flux','Wave':'wave','DailyWave':'dailywave',
+                  'DailyLSF':'dailylsf','FPI':'fpi','Telluric':'telluric'}
+
+def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None,
+                caltypes=None,dbload=True):
+    """ Check that the calibration files ran okay and load into database
+    (calib_status), unless dbload=False.
+
+    The calibration type is taken from the log file name
+    (e.g. apWave-49920071_pbs.123232121.log) unless ``caltypes`` (one per
+    entry, e.g. 'PSF', 'DailyWave') is given.  The final product is checked
+    with ApLoad.product_exists, as makecal does.
+    """
 
     if logger is None:
         logger = dln.basiclogger()
@@ -558,20 +573,18 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
         # fpi
         lgfile = logfiles[i]
 
-        # apWave-49920071_pbs.123232121.log
-        caltype = os.path.basename(lgfile)
-        caltype = caltype.split('_pbs')[0]
-        caltype = caltype.split('-')[0]
-        caltype = caltype[2:]  # remove 
-        filecode = caltype
-        if caltype=='DailyWave':
-            filecode = 'Wave'
-        if caltype=='FPI':
-            filecode = 'WaveFPI'
-        if caltype=='DailyLSF':
-            filecode = 'LSF'
+        if caltypes is not None:
+            caltype = caltypes[i]
+        else:
+            # apWave-49920071_pbs.123232121.log
+            caltype = os.path.basename(lgfile)
+            caltype = caltype.split('_pbs')[0]
+            caltype = caltype.split('-')[0]
+            caltype = caltype[2:]  # remove the ap/as prefix
 
         num = expinfo['num'][i]
+        # exposure numbers and MJDs as int, telluric names as str
+        num = int(num) if str(num).strip().isdigit() else str(num).strip()
         mjd = int(expinfo['mjd'][i])
         chkcal['logfile'][i] = lgfile
         chkcal['num'][i] = num
@@ -581,7 +594,7 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
             chkcal['telescope'][i] = 'apo25m'
         else:
             chkcal['instrument'][i] = 'apogee-s'
-            chkcal['telescope'] = 'lco25m'
+            chkcal['telescope'][i] = 'lco25m'
         chkcal['mjd'][i] = mjd
         chkcal['caltype'][i] = caltype
         try:
@@ -597,7 +610,7 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
         load = apload.ApLoad(apred=apred,telescope=chkcal['telescope'][i])
         # AP3D
         #-----
-        if caltype not in ('DailyWave','DailyLSF'):
+        if caltype not in ('DailyWave','DailyLSF','Telluric'):
             base = load.filename('2D',num=num,mjd=mjd)
             chfiles = [base.replace('2D-','2D-'+ch+'-') for ch in ['a','b','c']]
             chinfo3 = info.file_status(chfiles)
@@ -610,7 +623,7 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
             chkcal['success3d'][i] = True
         # AP2D
         #-----
-        if caltype not in ('DailyWave','DailyLSF'):
+        if caltype not in ('DailyWave','DailyLSF','Telluric'):
             base = load.filename('1D',num=num,mjd=mjd)
             chfiles = [base.replace('1D-','1D-'+ch+'-') for ch in ['a','b','c']]
             chinfo2 = info.file_status(chfiles)
@@ -618,26 +631,19 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
                 chkcal['success2d'][i] = True
         else:
             chkcal['success2d'][i] = True
-        # Final calibration file
-        #-----------------------
-        if caltype.lower()=='fpi':
-            # Should really check fpi/apFPILines-EXPNUM8.fits
-            base = load.filename('Wave',num=num).replace('Wave-','WaveFPI-'+str(mjd)+'-')
-        elif caltype.lower()=='dailywave':
-            base = load.filename('Wave',num=num)[0:-13]+str(num)+'.fits'
-        elif caltype.lower()=='dailylsf':
-            base = load.filename('LSF',num=num)[0:-13]+str(num)+'.fits'
-        else:
-            base = load.filename(caltype,num=num)
-        chkcal['calfile'][i] = base
-        chfiles = [base.replace(filecode+'-',filecode+'-'+ch+'-') for ch in ['a','b','c']]
-        chinfo = info.file_status(chfiles)
-        if chinfo['okay'][0] and chinfo['size'][0]>0:   # get V_APRED (git version) from file
-            chead = fits.getheader(chfiles[0])
-            chkcal['v_apred'][i] = chead.get('V_APRED')
+        # Final calibration product
+        #--------------------------
+        product = CALIB_PRODUCTS.get(caltype, caltype.lower())
+        chfiles = load.product_files(product, num)
+        chkcal['calfile'][i] = chfiles[0]
+        fits_files = [f for f in chfiles if str(f).lower().endswith(('.fits','.fits.gz'))]
+        if fits_files:
+            chinfo = info.file_status(fits_files[:1])
+            if chinfo['okay'][0] and chinfo['size'][0]>0:   # get V_APRED (git version) from file
+                chead = fits.getheader(fits_files[0])
+                chkcal['v_apred'][i] = chead.get('V_APRED')
         # Overall success
-        if np.sum(chinfo['okay'])==3:
-            chkcal['success'][i] = True
+        chkcal['success'][i] = load.product_exists(product, num)
 
         if verbose:
             logger.info('')
@@ -648,11 +654,108 @@ def check_calib(expinfo,logfiles,pbskey,apred,verbose=False,logger=None):
             logger.info('Calibration success: %s ' % chkcal['success'][i])
 
     # Load everything into the database
-    db = apogeedb.DBSession()
-    db.ingest('calib_status',chkcal)
-    db.close()
+    if dbload:
+        db = apogeedb.DBSession()
+        db.ingest('calib_status',chkcal)
+        db.close()
 
     return chkcal
+
+
+# makecal option -> (status table, caltype label used by mkmastercals/runcals)
+MAKECAL_CHECKS = {
+    'det':('mastercal','Detector'), 'dark':('mastercal','Dark'),
+    'flat':('mastercal','Flat'), 'bpm':('mastercal','BPM'),
+    'fiber':('mastercal','Fiber'), 'sparse':('mastercal','Sparse'),
+    'littrow':('mastercal','Littrow'), 'persist':('mastercal','Persist'),
+    'modelpersist':('mastercal','PersistModel'), 'response':('mastercal','Response'),
+    'modelpsf':('mastercal','PSFModel'), 'multiwave':('mastercal','Wave'),
+    'lsf':('mastercal','LSF'),
+    'psf':('calib','PSF'), 'flux':('calib','Flux'), 'wave':('calib','Wave'),
+    'dailywave':('calib','DailyWave'), 'dailylsf':('calib','DailyLSF'),
+    'fpi':('calib','FPI'), 'telluric':('calib','Telluric'),
+}
+
+
+def check_makecal(option,names,apred,telescope,pbskey='',logfile='',dbload=True,
+                  verbose=True,logger=None):
+    """Check the products one makecal run built and load their status.
+
+    Called by bin/makecal at the end of each run, so the status of every
+    calibration is recorded by the job that made it.  Master calibrations
+    go into mastercal_status (via check_mastercals) and daily ones into
+    calib_status (via check_calib), with the same caltype labels as
+    mkmastercals and runcals.
+
+    Parameters
+    ----------
+    option : str
+        The makecal option, e.g. 'dark', 'psf', 'dailywave' (a key of
+        MAKECAL_CHECKS).
+    names : list
+        The calibration names (IDs, MJDs or telluric names) that were built.
+    apred, telescope : str
+        Reduction version and telescope.
+    pbskey : str, optional
+        Slurm key of the job.
+    logfile : str, optional
+        The job's log file.
+    dbload : bool, optional
+        Load the results into the database.  Default True.
+
+    Returns
+    -------
+    success : numpy.ndarray of bool
+        One entry per name.
+    """
+    if logger is None:
+        logger = dln.basiclogger()
+    table,label = MAKECAL_CHECKS[option]
+    names = [str(n).strip() for n in np.atleast_1d(names)]
+    logfiles = len(names)*[logfile]
+    pbskey = '' if pbskey is None else str(pbskey)
+    if table=='mastercal':
+        chk = check_mastercals(names,label,logfiles,pbskey,apred,telescope,
+                               verbose=verbose,logger=logger,dbload=dbload)
+        return chk['success']
+    # Daily calibrations: the exposure information that runcals takes from
+    #  the exposure table
+    load = apload.ApLoad(apred=apred,telescope=telescope)
+    expinfo = np.zeros(len(names),dtype=np.dtype([('num',(str,100)),('mjd',int),
+                       ('observatory',(str,3)),('plateid',(str,20)),('configid',(str,20)),
+                       ('designid',(str,20)),('fieldid',(str,20))]))
+    expinfo['observatory'] = load.observatory
+    db = None
+    if dbload:
+        try:
+            db = apogeedb.DBSession()
+        except Exception as e:
+            logger.info('Cannot connect to the database: '+str(e))
+    for i,name in enumerate(names):
+        expinfo['num'][i] = name
+        if label in ('DailyWave','DailyLSF'):
+            expinfo['mjd'][i] = int(name)
+            continue
+        if label=='Telluric':
+            # <waveid>-<lsfid>: an MJD for a daily wave, else an exposure
+            waveid = int(name.split('-')[0])
+            expinfo['mjd'][i] = waveid if waveid<10000000 else int(load.cmjd(waveid))
+            continue
+        expinfo['mjd'][i] = int(load.cmjd(int(name)))
+        if db is not None:
+            try:
+                exp = db.query('exposure',cols='plateid,configid,designid,fieldid',
+                               where="num=%d and observatory='%s'" % (int(name),load.observatory))
+                if len(exp)>0:
+                    for c in ('plateid','configid','designid','fieldid'):
+                        expinfo[c][i] = '' if exp[c][0] is None else str(exp[c][0])
+            except Exception as e:
+                logger.info('exposure query failed for %s: %s' % (name,e))
+    if db is not None:
+        db.close()
+    chk = check_calib(expinfo,logfiles,pbskey,apred,verbose=verbose,logger=logger,
+                      caltypes=len(names)*[label],dbload=dbload)
+    return chk['success']
 
 
 def check_plan(mjds,load,pbskey,dbload=False,verbose=False,logger=None):
