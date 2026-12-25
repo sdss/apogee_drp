@@ -101,563 +101,274 @@ def getinfo(num,apred,telescope):
     return expinfo
 
 
-def check_dark(num,apred,telescope):
+# The QA rules for each exposure type
+#------------------------------------
+# gang:       'podium_bad' (Podium is wrong), 'notpodium_bad' (anything but
+#             Podium is wrong) or None (not checked)
+# shutter:    the APOGEE shutter state that is wrong
+# calshutter: whether the calibration shutter is checked
+# flux:       how bit 4 is measured; the metric divided by NREAD is
+#             compared with the threshold (see flux_metric())
+QA_RULES = {
+    'dark':         {'gang':None,            'shutter':'Open',   'calshutter':False},
+    'object':       {'gang':'podium_bad',    'shutter':'Closed', 'calshutter':False},
+    'domeflat':     {'gang':'podium_bad',    'shutter':'Closed', 'calshutter':False},
+    'quartzflat':   {'gang':'notpodium_bad', 'shutter':'Closed', 'calshutter':True},
+    'arclamp':      {'gang':'notpodium_bad', 'shutter':'Closed', 'calshutter':True},
+    'fpi':          {'gang':'notpodium_bad', 'shutter':'Closed', 'calshutter':True},
+    'internalflat': {'gang':'notpodium_bad', 'shutter':'Closed', 'calshutter':False},
+    'skyflat':      {'gang':'podium_bad',    'shutter':'Closed', 'calshutter':False},
+}
+
+
+def _peakflux(sub):
+    """ Mean over fibers of the peak of a line feature (smoothed, rebinned)."""
+    smsub = medfilt2d(sub,(1,7))  # smooth in spectral axis
+    resmsub = dln.rebin(smsub,(2048//8,200),tot=True) # rebin in spatial axis
+    peakflux = np.nanmax(resmsub,axis=1)  # peak flux feature in spectral dim.
+    return np.nanmean(peakflux)
+
+
+def flux_metric(exptype,im,head=None):
     """
-    Perform quality checks on a DARK exposure.
+    Measure the flux used for the bit-4 (wrong flux) check.
 
     Parameters
     ----------
-    num : int
-       APOGEE 8-digit exposure number.
-    apred : str
-       APOGEE reduction version, e.g. 'daily'.
-    telescope : str
-       Telescope name: 'apo25m' or 'lco25m'.
+    exptype : str
+       Exposure type (dark, object, domeflat, quartzflat, arclamp, fpi,
+         internalflat, skyflat).
+    im : numpy array
+       Chip-b ap2D flux image (as written: float32, non-finite set to 0).
+    head : fits header, optional
+       Chip-b ap2D primary header.  Needed for arclamp (lamp type).
 
     Returns
     -------
-    mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
-
-    Usage
-    -----
-    
-    mask = check_dark(40300010,'daily','apo25m')
-
-    """
-
-    mask = 0
-    load = apload.ApLoad(apred=apred,telescope=telescope)
-    # Get information
-    # exists3d, nread, gangstat, shutter, exists2d
-    expinfo = getinfo(num,apred,telescope)
-
-    # Go over the cases
-    #------------------
-
-    # 0 - 3D file does not exist 
-    if expinfo['exists3d']==False:
-        mask |= 2**0
-        return mask
-    # 1 - Less than 3 reads
-    if expinfo['nread']<3 or expinfo['nread'] is None:
-        mask |= 2**1
-        return mask
-    # 2 - Wrong gang state
-    #   gang state doesn't matter for dark
-    # 3 - Wrong shutter state
-    if expinfo['shutter'] != '' and telescope != 'lco25m':    
-        # shutter must be closed for dark
-        if expinfo['shutter']=='Open':
-            mask |= 2**3
-    # 4 - Wrong flux
-    if expinfo['exists2d']==True:
-        im = fits.getdata(expinfo['filename2d'],1)
-        med = np.median(im[:,900:1100])
-        # Check the flux
-        if med/expinfo['nread']>100:
-            mask |= 2**4
-            
-    return mask
-
-
-def check_object(num,apred,telescope):
-    """
-    Perform quality checks on a OBJECT exposure.
-
-    Parameters
-    ----------
-    num : int
-       APOGEE 8-digit exposure number.
-    apred : str
-       APOGEE reduction version, e.g. 'daily'.
-    telescope : str
-       Telescope name: 'apo25m' or 'lco25m'.
-
-    Returns
-    -------
-    mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
-
-    Usage
-    -----
-    
-    mask = check_object(40300010,'daily','apo25m')
+    flux : float
+       The flux metric (not yet divided by NREAD).
+    thresh : float
+       The threshold for flux/NREAD.
+    toohigh : bool
+       True if flux/NREAD above the threshold is bad (darks), False if
+         below the threshold is bad.
 
     """
-
-    mask = 0
-    load = apload.ApLoad(apred=apred,telescope=telescope)
-    # Get information
-    # exists3d, nread, gangstat, shutter, exists2d
-    expinfo = getinfo(num,apred,telescope)
-
-    # Go over the cases
-    #------------------
-
-    # 0 - 3D file does not exist 
-    if expinfo['exists3d']==False:
-        mask |= 2**0
-        return mask
-    # 1 - Less than 3 reads
-    if expinfo['nread']<3 or expinfo['nread'] is None:
-        mask |= 2**1
-        return mask
-    # 2 - Wrong gang state
-    # gang state not working for LCO FPS commissioning
-    if expinfo['gangstate'] != '' and telescope != 'lco25m':
-        if expinfo['gangstate']=='Podium':
-            mask |= 2**2
-    # 3 - Wrong shutter state
-    if expinfo['shutter'] != '' and telescope != 'lco25m':    
-        # shutter must be open for object exposures
-        if expinfo['shutter']=='Closed':
-            mask |= 2**3
-    # 4 - Wrong flux
-    if expinfo['exists2d']==True:
-        im = fits.getdata(expinfo['filename2d'],1)
+    exptype = exptype.lower()
+    if exptype=='dark':
+        return np.median(im[:,900:1100]),100,True
+    elif exptype in ['object','skyflat']:
         # There's a bright sky line around X=1117
-        sub = im[:,1117-100:1117+100]
-        smsub = medfilt2d(sub,(1,7))  # smooth in spectral axis
-        resmsub = dln.rebin(smsub,(2048//8,200),tot=True) # rebin in spatial axis
-        peakflux = np.nanmax(resmsub,axis=1)  # peak flux feature in spectral dim.
-        avgpeakflux = np.nanmean(peakflux)
-        # Check skyline flux
-        if avgpeakflux/expinfo['nread']<100:  # DLN 08/22/2022, changed from 200->100
-            mask |= 2**4
-        #print('object',med/expinfo['nread'])
-
-    return mask
-
-
-def check_domeflat(num,apred,telescope):
-    """
-    Perform quality checks on a DOMEFLAT exposure.
-
-    Parameters
-    ----------
-    num : int
-       APOGEE 8-digit exposure number.
-    apred : str
-       APOGEE reduction version, e.g. 'daily'.
-    telescope : str
-       Telescope name: 'apo25m' or 'lco25m'.
-
-    Returns
-    -------
-    mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
-
-    Usage
-    -----
-    
-    mask = check_domeflat(40300010,'daily','apo25m')
-
-    """
-
-    mask = 0
-    load = apload.ApLoad(apred=apred,telescope=telescope)
-    # Get information
-    # exists3d, nread, gangstate, shutter, exists2d
-    expinfo = getinfo(num,apred,telescope)
-
-    # Go over the cases
-    #------------------
-
-    # 0 - 3D file does not exist 
-    if expinfo['exists3d']==False:
-        mask |= 2**0
-        return mask
-    # 1 - Less than 3 reads
-    if expinfo['nread']<3 or expinfo['nread'] is None:
-        mask |= 2**1
-        return mask
-    # 2 - Wrong gang state
-    # gang state not working for LCO FPS commissioning
-    if expinfo['gangstate'] != '' and telescope != 'lco25m':    
-        if expinfo['gangstate']=='Podium':
-            mask |= 2**2
-    # 3 - Wrong shutter state
-    if expinfo['shutter'] != '' and telescope != 'lco25m':
-        # shutter must be open for domeflat exposures for apo25m
-        if expinfo['shutter']=='Closed':
-            mask |= 2**3
-    # 4 - Wrong flux
-    if expinfo['exists2d']==True:
-        im = fits.getdata(expinfo['filename2d'],1)
+        thresh = 100 if exptype=='object' else 200  # DLN 08/22/2022, object changed from 200->100
+        return _peakflux(im[:,1117-100:1117+100]),thresh,False
+    elif exptype in ['domeflat','quartzflat']:
         medim = np.nanmedian(im[:,900:1100],axis=1)
         remedim = dln.rebin(medim,2048//8,tot=True) # rebin in spatial axis
-        avgpeakflux = np.nanmean(remedim)
-        # Check the flux
-        if avgpeakflux/expinfo['nread']<500:
-            mask |= 2**4
-        #print('domeflat',med/expinfo['nread'])
+        return np.nanmean(remedim),500,False
+    elif exptype=='arclamp':
+        if head is None:
+            head = {}
+        # UNE, bright line at X=1452
+        if head.get('LAMPUNE')==True:
+            sub,thresh = im[:,1452-100:1452+100],40
+        # THARNE, bright line at X=1566
+        elif head.get('LAMPTHAR')==True:
+            sub,thresh = im[:,1566-100:1566+100],1000
+        else:
+            sub,thresh = im[:,900:1100],10
+        return _peakflux(sub),thresh,False
+    elif exptype=='fpi':
+        return _peakflux(im[:,900:1100]),70,False
+    elif exptype=='internalflat':
+        return np.nanmedian(im),300,False
+    raise ValueError('exptype '+str(exptype)+' not known')
 
-    return mask
 
-
-def check_quartzflat(num,apred,telescope):
+def qa_check(exptype,expinfo,telescope,im=None,head=None):
     """
-    Perform quality checks on a QUARTZFLAT exposure.
+    Run the QA checks for one exposure.
 
     Parameters
     ----------
-    num : int
-       APOGEE 8-digit exposure number.
-    apred : str
-       APOGEE reduction version, e.g. 'daily'.
+    exptype : str
+       Exposure type whose rules are applied (see QA_RULES).
+    expinfo : dict
+       Exposure information, from getinfo(): exists3d, nread, gangstate,
+         shutter, calshutter.
     telescope : str
        Telescope name: 'apo25m' or 'lco25m'.
+    im : numpy array, optional
+       Chip-b ap2D flux image.  Without it, the flux (bit 4) is not checked.
+    head : fits header, optional
+       Chip-b ap2D primary header (used for arclamp).
 
     Returns
     -------
     mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
-
-    Usage
-    -----
-    
-    mask = check_quartzflat(40300010,'daily','apo25m')
+       Bitmask of "bad" QA values (see bitmask()).  A "good" exposure
+         has mask=0.
+    fluxnread : float or None
+       The flux metric divided by NREAD, if it was measured.
 
     """
-
+    rules = QA_RULES[exptype.lower()]
     mask = 0
-    load = apload.ApLoad(apred=apred,telescope=telescope)
-    # Get information
-    # exists3d, nread, gangstate, shutter, exists2d
-    expinfo = getinfo(num,apred,telescope)
-
-    # Go over the cases
-    #------------------
-
     # 0 - 3D file does not exist 
     if expinfo['exists3d']==False:
         mask |= 2**0
-        return mask
+        return mask,None
     # 1 - Less than 3 reads
-    if expinfo['nread']<3 or expinfo['nread'] is None:
+    if expinfo['nread'] is None or expinfo['nread']<3:
         mask |= 2**1
-        return mask
+        return mask,None
     # 2 - Wrong gang state
-    if expinfo['gangstate'] != '' and telescope != 'lco25m':
-        if expinfo['gangstate']!='Podium':
+    #  gang state not working for LCO FPS commissioning
+    if rules['gang'] is not None and expinfo['gangstate'] != '' and telescope != 'lco25m':
+        if rules['gang']=='podium_bad' and expinfo['gangstate']=='Podium':
+            mask |= 2**2
+        elif rules['gang']=='notpodium_bad' and expinfo['gangstate']!='Podium':
             mask |= 2**2
     # 3 - Wrong APOGEE shutter state
     if expinfo['shutter'] != '' and telescope != 'lco25m':
-        # shutter must be open for quartzflat exposures for apo25m
-        if expinfo['shutter']=='Closed':
+        if expinfo['shutter']==rules['shutter']:
             mask |= 2**3
-    # cal shutter state
-    if expinfo['calshutter'] != '':
-        # shutter must be open for quartzflat exposures
+    # cal shutter state, must be open
+    if rules['calshutter'] and expinfo['calshutter'] != '':
         if expinfo['calshutter']==False:
-            mask |= 2**3            
+            mask |= 2**3
     # 4 - Wrong flux
-    if expinfo['exists2d']==True:
-        im = fits.getdata(expinfo['filename2d'],1)
-        medim = np.nanmedian(im[:,900:1100],axis=1)
-        remedim = dln.rebin(medim,2048//8,tot=True) # rebin in spatial axis
-        avgpeakflux = np.nanmean(remedim)
-        # Check the flux
-        if avgpeakflux/expinfo['nread']<500:
+    fluxnread = None
+    if im is not None:
+        flux,thresh,toohigh = flux_metric(exptype,im,head)
+        fluxnread = flux/expinfo['nread']
+        if toohigh and fluxnread>thresh:
             mask |= 2**4
-        #print('quartzflat',med/expinfo['nread'])
+        elif toohigh==False and fluxnread<thresh:
+            mask |= 2**4
+    return mask,fluxnread
 
-    return mask
 
+def check_exposure(num,apred,telescope,exptype=None,im=None,head=None,expinfo=None):
+    """
+    Run the QA checks for one exposure.
+
+    The flux check uses the image given, or else the chip-b ap2D file if
+    it exists (as before).
+
+    Parameters
+    ----------
+    num : int
+       APOGEE 8-digit exposure number.
+    apred : str
+       APOGEE reduction version, e.g. 'daily'.
+    telescope : str
+       Telescope name: 'apo25m' or 'lco25m'.
+    exptype : str, optional
+       The rules to apply.  The default is the exposure's own type.
+    im : numpy array, optional
+       Chip-b ap2D flux image (e.g. in memory at the end of ap3d).
+    head : fits header, optional
+       Chip-b ap2D primary header, with im.
+    expinfo : dict, optional
+       Output of getinfo(), if already known.
+
+    Returns
+    -------
+    out : dict
+       num, exptype, mask (None if the type is not known), flux
+         (flux metric / NREAD, or None) and okay.
+
+    """
+    if expinfo is None:
+        expinfo = getinfo(num,apred,telescope)
+    if exptype is None:
+        exptype = str(expinfo['exptype'])
+    out = {'num':num,'exptype':str(expinfo['exptype']),'mask':None,'flux':None,'okay':False}
+    if exptype.lower() not in QA_RULES:
+        return out
+    if im is None and expinfo['exists3d'] and expinfo['exists2d']:
+        im = fits.getdata(expinfo['filename2d'],1)
+        if exptype.lower()=='arclamp':
+            head = fits.getheader(expinfo['filename2d'])
+    mask,flux = qa_check(exptype,expinfo,telescope,im=im,head=head)
+    out['mask'] = mask
+    out['flux'] = flux
+    out['okay'] = (mask==0)
+    return out
+
+
+def check_dark(num,apred,telescope):
+    """ Perform quality checks on a DARK exposure.  Returns the QA bitmask (see bitmask())."""
+    return check_exposure(num,apred,telescope,exptype='dark')['mask']
+
+def check_object(num,apred,telescope):
+    """ Perform quality checks on a OBJECT exposure.  Returns the QA bitmask (see bitmask())."""
+    return check_exposure(num,apred,telescope,exptype='object')['mask']
+
+def check_domeflat(num,apred,telescope):
+    """ Perform quality checks on a DOMEFLAT exposure.  Returns the QA bitmask (see bitmask())."""
+    return check_exposure(num,apred,telescope,exptype='domeflat')['mask']
+
+def check_quartzflat(num,apred,telescope):
+    """ Perform quality checks on a QUARTZFLAT exposure.  Returns the QA bitmask (see bitmask())."""
+    return check_exposure(num,apred,telescope,exptype='quartzflat')['mask']
 
 def check_arclamp(num,apred,telescope):
-    """
-    Perform quality checks on a ARCLAMP exposure.
-
-    Parameters
-    ----------
-    num : int
-       APOGEE 8-digit exposure number.
-    apred : str
-       APOGEE reduction version, e.g. 'daily'.
-    telescope : str
-       Telescope name: 'apo25m' or 'lco25m'.
-
-    Returns
-    -------
-    mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
-
-    Usage
-    -----
-    
-    mask = check_arclamp(40300010,'daily','apo25m')
-
-    """
-
-    mask = 0
-    load = apload.ApLoad(apred=apred,telescope=telescope)
-    # Get information
-    # exists3d, nread, gangstate, shutter, exists2d
-    expinfo = getinfo(num,apred,telescope)
-
-    # Go over the cases
-    #------------------
-
-    # 0 - 3D file does not exist 
-    if expinfo['exists3d']==False:
-        mask |= 2**0
-        return mask
-    # 1 - Less than 3 reads
-    if expinfo['nread']<3 or expinfo['nread'] is None:
-        mask |= 2**1
-        return mask
-    # 2 - Wrong gang state
-    if expinfo['gangstate'] != '' and telescope != 'lco25m':
-        if expinfo['gangstate'] != 'Podium':
-            mask |= 2**2
-    # 3 - Wrong shutter state
-    if expinfo['shutter'] != '' and telescope != 'lco25m':
-        # shutter must be open for arclamp exposures
-        if expinfo['shutter']=='Closed':
-            mask |= 2**3
-    # cal shutter state
-    if expinfo['calshutter'] != '':
-        # shutter must be open for arclamp exposures
-        if expinfo['calshutter']==False:
-            mask |= 2**3            
-    # 4 - Wrong flux
-    if expinfo['exists2d']==True:
-        im = fits.getdata(expinfo['filename2d'],1)
-        head = fits.getheader(expinfo['filename2d'])
-        # UNE
-        #  bright line at X=1452
-        if head.get('LAMPUNE')==True:
-            sub = im[:,1452-100:1452+100]
-            thresh = 40
-        # THARNE
-        #  bright line at X=1566
-        elif head.get('LAMPTHAR')==True:
-            sub = im[:,1566-100:1566+100]
-            thresh = 1000
-        else:
-            sub = im[:,900:1100]
-            thresh = 10
-        smsub = medfilt2d(sub,(1,7))  # smooth in spectral axis
-        resmsub = dln.rebin(smsub,(2048//8,200),tot=True) # rebin in spatial axis
-        peakflux = np.nanmax(resmsub,axis=1)  # peak flux feature in spectral dim.
-        avgpeakflux = np.nanmean(peakflux)
-        # Check the line flux
-        if avgpeakflux/expinfo['nread']<thresh:
-            mask |= 2**4
-        #print('arclamp',med/expinfo['nread'])
-        
-    return mask
-
+    """ Perform quality checks on a ARCLAMP exposure.  Returns the QA bitmask (see bitmask())."""
+    return check_exposure(num,apred,telescope,exptype='arclamp')['mask']
 
 def check_fpi(num,apred,telescope):
-    """
-    Perform quality checks on a FPI exposure.
-
-    Parameters
-    ----------
-    num : int
-       APOGEE 8-digit exposure number.
-    apred : str
-       APOGEE reduction version, e.g. 'daily'.
-    telescope : str
-       Telescope name: 'apo25m' or 'lco25m'.
-
-    Returns
-    -------
-    mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
-
-    Usage
-    -----
-    
-    mask = check_fpi(40300010,'daily','apo25m')
-
-    """
-
-    mask = 0
-    load = apload.ApLoad(apred=apred,telescope=telescope)
-    # Get information
-    # exists3d, nread, gangstate, shutter, exists2d
-    expinfo = getinfo(num,apred,telescope)
-
-    # Go over the cases
-    #------------------
-
-    # 0 - 3D file does not exist 
-    if expinfo['exists3d']==False:
-        mask |= 2**0
-        return mask
-    # 1 - Less than 3 reads
-    if expinfo['nread']<3 or expinfo['nread'] is None:
-        mask |= 2**1
-        return mask
-    # 2 - Wrong gang state
-    if expinfo['gangstate'] != '' and telescope != 'lco25m':
-        if expinfo['gangstate']!='Podium':
-            mask |= 2**2
-    # 3 - Wrong shutter state
-    if expinfo['shutter'] != '' and telescope != 'lco25m':
-        # shutter must be open for FPI exposures for apo25m
-        if expinfo['shutter']=='Closed':
-            mask |= 2**3
-    # cal shutter state
-    if expinfo['calshutter'] != '':
-        # shutter must be open for fpi exposures
-        if expinfo['calshutter']==False:
-            mask |= 2**3            
-    # 4 - Wrong flux
-    if expinfo['exists2d']==True:
-        im = fits.getdata(expinfo['filename2d'],1)
-        sub = im[:,900:1100]
-        smsub = medfilt2d(sub,(1,7))  # smooth in spectral axis
-        resmsub = dln.rebin(smsub,(2048//8,200),tot=True) # rebin in spatial axis
-        peakflux = np.nanmax(resmsub,axis=1)  # peak flux feature in spectral dim.
-        avgpeakflux = np.nanmean(peakflux)
-        # Check the flux
-        if avgpeakflux/expinfo['nread']<70:
-            mask |= 2**4
-            
-    return mask
-
+    """ Perform quality checks on a FPI exposure.  Returns the QA bitmask (see bitmask())."""
+    return check_exposure(num,apred,telescope,exptype='fpi')['mask']
 
 def check_internalflat(num,apred,telescope):
-    """
-    Perform quality checks on a INTERNALFLAT exposure.
-
-    Parameters
-    ----------
-    num : int
-       APOGEE 8-digit exposure number.
-    apred : str
-       APOGEE reduction version, e.g. 'daily'.
-    telescope : str
-       Telescope name: 'apo25m' or 'lco25m'.
-
-    Returns
-    -------
-    mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
-
-    Usage
-    -----
-    
-    mask = check_internalflat(40300010,'daily','apo25m')
-
-    """
-
-    mask = 0
-    load = apload.ApLoad(apred=apred,telescope=telescope)
-    # Get information
-    # exists3d, nread, gangstate, shutter, exists2d
-    expinfo = getinfo(num,apred,telescope)
-
-    # Go over the cases
-    #------------------
-
-    # 0 - 3D file does not exist 
-    if expinfo['exists3d']==False:
-        mask |= 2**0
-        return mask
-    # 1 - Less than 3 reads
-    if expinfo['nread']<3 or expinfo['nread'] is None:
-        mask |= 2**1
-        return mask
-    # 2 - Wrong gang state
-    if expinfo['gangstate'] != '' and telescope != 'lco25m':
-        if expinfo['gangstate']!='Podium':
-            mask |= 2**2
-    # 3 - Wrong shutter state
-    if expinfo['shutter'] != '' and telescope != 'lco25m':
-        # shutter must be open good internalflat exposures
-        if expinfo['shutter']=='Closed':
-            mask |= 2**3
-    # 4 - Wrong flux
-    if expinfo['exists2d']==True:
-        im = fits.getdata(expinfo['filename2d'],1)
-        med = np.nanmedian(im)
-        # Check the flux
-        if med/expinfo['nread']<300:
-            mask |= 2**4
-        #print('internalflat',med/expinfo['nread'])
-
-    return mask
-
+    """ Perform quality checks on a INTERNALFLAT exposure.  Returns the QA bitmask (see bitmask())."""
+    return check_exposure(num,apred,telescope,exptype='internalflat')['mask']
 
 def check_skyflat(num,apred,telescope):
+    """ Perform quality checks on a SKYFLAT exposure.  Returns the QA bitmask (see bitmask())."""
+    return check_exposure(num,apred,telescope,exptype='skyflat')['mask']
+
+
+def qa_header_cards(mask,flux):
     """
-    Perform quality checks on a SKYFLAT exposure.
+    The QA FITS header cards for an ap2D header.
 
     Parameters
     ----------
-    num : int
-       APOGEE 8-digit exposure number.
-    apred : str
-       APOGEE reduction version, e.g. 'daily'.
-    telescope : str
-       Telescope name: 'apo25m' or 'lco25m'.
+    mask : int
+       QA bitmask (see bitmask()).
+    flux : float or None
+       The flux metric divided by NREAD, or None if not measured.
 
     Returns
     -------
-    mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
-
-    Usage
-    -----
-    
-    mask = check_skyflat(40300010,'daily','apo25m')
+    cards : dict
+       Keyword -> (value, comment).
 
     """
+    cards = {'QAMASK': (int(mask),'Exposure QA bitmask (plan/check.py), 0=good')}
+    if flux is not None and np.isfinite(flux):
+        cards['QAFLUX'] = (float(flux),'QA flux metric per read (bit 4)')
+    return cards
 
-    mask = 0
-    load = apload.ApLoad(apred=apred,telescope=telescope)
-    # Get information
-    # exists3d, nread, gangstate, shutter, exists2d
-    expinfo = getinfo(num,apred,telescope)
 
-    # Go over the cases
-    #------------------
+def qa_from_header(head):
+    """
+    Read the QA values from an ap2D header.
 
-    # 0 - 3D file does not exist 
-    if expinfo['exists3d']==False:
-        mask |= 2**0
-        return mask
-    # 1 - Less than 3 reads
-    if expinfo['nread']<3 or expinfo['nread'] is None:
-        mask |= 2**1
-        return mask
-    # 2 - Wrong gang state
-    if expinfo['gangstate'] != '' and telescope != 'lco25m':
-        if expinfo['gangstate']=='Podium':
-            mask |= 2**2
-    # 3 - Wrong shutter state
-    if expinfo['shutter'] != '' and telescope != 'lco25m':
-        # shutter must be open for skyflat exposures
-        if expinfo['shutter']=='Closed':
-            mask |= 2**3
-    # 5 - Wrong flux
-    if expinfo['exists2d']==True:
-        im = fits.getdata(expinfo['filename2d'],1)
-        # There's a bright sky line around X=1117
-        sub = im[:,1117-100:1117+100]
-        smsub = medfilt2d(sub,(1,7))  # smooth in spectral axis
-        resmsub = dln.rebin(smsub,(2048//8,200),tot=True) # rebin in spatial axis
-        peakflux = np.nanmax(resmsub,axis=1)  # peak flux feature in spectral dim.
-        avgpeakflux = np.nanmean(peakflux)
-        # Check skyline flux
-        if avgpeakflux/expinfo['nread']<200:
-            mask |= 2**4
+    Returns
+    -------
+    mask : int or None
+       QAMASK, or None if the header has no QA cards.
+    flux : float or None
+       QAFLUX, or None.
 
-    return mask
+    """
+    if head is None or 'QAMASK' not in head:
+        return None,None
+    flux = head.get('QAFLUX')
+    return int(head['QAMASK']),(float(flux) if flux is not None else None)
 
 
 def check(nums,apred,telescope,verbose=True,logger=None):
@@ -679,19 +390,16 @@ def check(nums,apred,telescope,verbose=True,logger=None):
 
     Returns
     -------
-    mask : int
-       Bitmask of "bad" QA values (see bitmask()) for what
-        the values mean.  A "good" exposure will have mask=0.
+    out : numpy structured array
+       num, exptype, mask and okay for each exposure.  A "good" exposure
+        has mask=0 (see bitmask() for what the bits mean).
 
     Usage
     -----
     
-    mask = check([40300010,40300011,40300012]'daily','apo25m')
+    out = check([40300010,40300011,40300012],'daily','apo25m')
 
     """
-
-
-    """ Check a list of exposures."""
 
     # Convert to list
     if hasattr(nums,'__iter__')==False or type(nums)==str:
@@ -712,29 +420,11 @@ def check(nums,apred,telescope,verbose=True,logger=None):
     for i in range(nexp):
         num = nums[i]
         expinfo = getinfo(num,apred,telescope) 
-        #print(num,expinfo['exists3d'],expinfo['gangstate'],expinfo['shutter'])
         out['num'][i] = num
         out['exptype'][i] = expinfo['exptype']
-        mask = None
         # Exposure types
-        if expinfo['exptype'].lower()=='dark':
-            mask = check_dark(num,apred,telescope)
-        elif expinfo['exptype'].lower()=='object':
-            mask = check_object(num,apred,telescope)
-        elif expinfo['exptype'].lower()=='domeflat':
-            mask = check_domeflat(num,apred,telescope)
-        elif expinfo['exptype'].lower()=='quartzflat':
-            mask = check_quartzflat(num,apred,telescope)
-        elif expinfo['exptype'].lower()=='arclamp':
-            mask = check_arclamp(num,apred,telescope)
-        elif expinfo['exptype'].lower()=='fpi':
-            mask = check_fpi(num,apred,telescope)
-        elif expinfo['exptype'].lower()=='internalflat':
-            mask = check_internalflat(num,apred,telescope)
-        elif expinfo['exptype'].lower()=='skyflat':
-            mask = check_skyflat(num,apred,telescope)
-        else:
-            mask = None
+        mask = check_exposure(num,apred,telescope,expinfo=expinfo)['mask']
+        if mask is None:
             logger.info('exptype: '+str(expinfo['exptype'])+' not known')
         if mask is not None:
             out['mask'][i] = mask
