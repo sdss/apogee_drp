@@ -47,13 +47,13 @@ import numpy as np
 from astropy.io import fits
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 from ... import datamodel as dm
 from ...datamodel.calibration import Detector
 from ...utils import apload, apzip, lock, numerics, utils
 from .utils import file_build_lock, product_build_lock
 
-__all__ = ["LINEARITY_DTYPE", "aplincorr", "build_detector",
+__all__ = ["LINEARITY_DTYPE", "aplincorr", "build_detector", "measure_reference_coupling",
            "fit_linearity", "fowler_sample", "getrn", "measure_linearity",
            "noise", "rnhtml", "sample_linearity"]
 
@@ -344,11 +344,67 @@ def measure_linearity(frameid: int, *, apred: str = "daily",
                          minread=minread, order=order)
 
 
+def _load_dark_ramp(filename, *, apred, unlock=False):
+    from ..ap3d import load_raw_ramp
+    temporary_directory = Path(utils.localdir()) / apred
+    cube, header = load_raw_ramp(filename, temporary_directory=temporary_directory, unlock=unlock)
+    return np.asarray(cube), header
+
+
+def measure_reference_coupling(darks: Sequence[int], chip: str, *, apred: str = "daily",
+                               telescope: str = "apo25m", bpmid: int | None = None,
+                               nslope: int = 45, unlock: bool = False, verbose: bool = False,
+                               ramp_loader: Callable | None = None) -> dict:
+    """Reference-correction coupling and per-amplifier read noise of one chip.
+
+    Trains the fixed weights of ``ap3d.reference_correct(method="fitted")``
+    from the raw dark ramps ``darks`` (see :mod:`.refcoupling`), then applies
+    that correction to the same darks and measures the read noise from
+    consecutive pairs.  The darks should share the number of reads and be
+    taken at least ~30 minutes after any illumination (no persistence).
+
+    Returns a dict with ``coupling`` (``ap3d.load_reference_coupling``
+    format), ``rn_utr`` and ``rn_cds`` (DN per read, one per amplifier; see
+    :func:`.refcoupling.measure_read_noise`) and ``nslope`` (reads used for
+    ``rn_utr``).
+    """
+    from ..ap3d import reference_correct
+    from .refcoupling import CouplingSums, coupling_sums, measure_read_noise, solve_coupling
+
+    if len(darks) < 2:
+        raise ValueError("measure_reference_coupling needs at least two darks")
+    load = apload.ApLoad(apred=apred, telescope=telescope)
+    loader = ramp_loader or (lambda f: _load_dark_ramp(f, apred=apred, unlock=unlock))
+    good = None
+    if bpmid:
+        good = fits.getdata(load.filename("BPM", num=int(bpmid), chip=chip)) == 0
+    files = [load.filename("R", num=int(n), chip=chip) for n in darks]
+    sums = CouplingSums()
+    for f in files:
+        cube, _ = loader(f)
+        sums += coupling_sums(cube, good)
+        if verbose:
+            print(f"  coupling sums: {Path(str(f)).name}")
+    coupling = solve_coupling(sums)
+
+    def corrected():
+        for f in files:
+            cube, header = loader(f)
+            out, *_ = reference_correct(cube, fits.Header(header), method="fitted", coupling=coupling)
+            yield out[:, :, :2048]
+
+    rn_utr, rn_cds, n = measure_read_noise(corrected(), good, nslope=nslope)
+    return {"coupling": coupling, "rn_utr": rn_utr, "rn_cds": rn_cds, "nslope": n}
+
+
 def build_detector(detid: int, *, linid: int | None = None,
                    apred: str = "daily", telescope: str = "apo25m",
                    unlock: bool = False, clobber: bool = False,
                    verbose: bool = True,
                    linearity_function: Callable[..., np.ndarray] = measure_linearity,
+                   coupling_darks: Sequence[int] | None = None,
+                   bpmid: int | None = None,
+                   coupling_function: Callable[..., dict] = measure_reference_coupling,
                    ) -> None:
     """Build the APOGEE detector calibration (apDetector) files.
 
@@ -366,6 +422,15 @@ def build_detector(detid: int, *, linid: int | None = None,
     APO     1.9 e-/DN  13, 11, 10
     LCO     3.0 e-/DN  7, 8, 4
     ======  =========  ==================================
+
+    With ``coupling_darks`` the read noise is instead measured, per channel,
+    from those dark ramps after the fitted reference correction, and the
+    correction's weights are stored in a ``REFCOUPLING`` extension (see
+    :func:`measure_reference_coupling`); ``ap3d`` uses them with
+    ``refcorr_method="fitted"``.  The stored read noise is the per-read value
+    that reproduces the up-the-ramp slope noise over 45 reads, so it includes
+    the correlated (1/f) part as it affects a science ramp; the white
+    single-read value is recorded in the header (``RNCDS1``-``4``).
 
     The read noise is stored in electrons (counts x gain).  The linearity
     coefficients are measured from exposure ``linid`` with
@@ -397,6 +462,14 @@ def build_detector(detid: int, *, linid: int | None = None,
     linearity_function : callable, optional, keyword-only
         Function used to get the linearity coefficients, with the
         signature of :func:`measure_linearity`.  For tests.
+    coupling_darks : sequence of int, optional, keyword-only
+        Exposure numbers of persistence-free dark ramps (same number of
+        reads, at least 2) to measure the reference coupling and read noise
+        from.  Default None: fixed read noise, no ``REFCOUPLING``.
+    bpmid : int, optional, keyword-only
+        BPM calibration ID used to mask bad pixels in those measurements.
+    coupling_function : callable, optional, keyword-only
+        Signature of :func:`measure_reference_coupling`.  For tests.
 
     Returns
     -------
@@ -415,6 +488,10 @@ def build_detector(detid: int, *, linid: int | None = None,
     ``LINEARITY CORRECTION``
         float32, 3x4 (numpy shape (3, 4)): coefficients c0, c1, c2 for
         each of the 4 channels.
+    ``REFCOUPLING`` (only with ``coupling_darks``)
+        binary table, one row per channel: ``hp``, ``mid``, ``lo_ro``,
+        ``lo_left``, ``lo_right``, ``band_edges_hz``, ``row_time_s``,
+        ``width``.
 
     Examples
     --------
@@ -452,13 +529,35 @@ def build_detector(detid: int, *, linid: int | None = None,
         # 3. Write each chip: read noise in electrons, for all 4 channels
         for chip_name, output in outputs.items():
             gain = np.full(4, gain_value, dtype=np.float32)
-            read_noise_value = ( np.float32(read_noise_dn[chip_name]) * gain_value)
-            read_noise = np.full(4, read_noise_value,dtype=np.float32)
-            
             header = fits.Header()
             header["EXTEND"] = True
+            refcoupling = None
+            if coupling_darks:
+                from .refcoupling import coupling_table
+                if verbose:
+                    print(f"Measuring reference coupling and read noise, chip {chip_name}")
+                meas = coupling_function(list(coupling_darks), chip_name, apred=apred,
+                                         telescope=telescope, bpmid=bpmid, unlock=unlock,
+                                         verbose=verbose)
+                read_noise = (np.asarray(meas["rn_utr"], np.float32) * gain).astype(np.float32)
+                refcoupling = coupling_table(meas["coupling"])
+                header["RNMETH"] = ("measured", "read noise measured from darks, fitted refcorr")
+                header["RNNREAD"] = (int(meas["nslope"]), "reads of the UTR slope defining READNOISE")
+                for a in range(4):
+                    header[f"RNCDS{a + 1}"] = (float(round(meas["rn_cds"][a], 3)),
+                                               f"single-read noise (DN), output {a + 1}")
+                    header[f"RNUTR{a + 1}"] = (float(round(meas["rn_utr"][a], 3)),
+                                               f"UTR-equivalent read noise (DN), output {a + 1}")
+                header["REFCDRK"] = (",".join(str(int(d)) for d in coupling_darks)[:68],
+                                     "darks used for REFCOUPLING")
+            else:
+                read_noise_value = ( np.float32(read_noise_dn[chip_name]) * gain_value)
+                read_noise = np.full(4, read_noise_value,dtype=np.float32)
+                header["RNMETH"] = ("fixed", "read noise from fixed per-chip constants")
+
             dm.write_files(Detector(readnoise=read_noise, gain=gain,
-                                    linearity=linearity, header=header),
+                                    linearity=linearity, refcoupling=refcoupling,
+                                    header=header),
                            "Detector", output)
             if verbose:
                 print('Writing '+output)

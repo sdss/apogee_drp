@@ -465,3 +465,45 @@ def test_build_detector_clears_lock_when_linearity_fails(detector_environment):
     with pytest.raises(RuntimeError, match="fit failed"):
         detector.build_detector(205, linid=10, linearity_function=fail)
     assert lock_calls[-1][1] == {"clear": True}
+
+
+def test_build_detector_with_reference_coupling(detector_environment):
+    from apogee_drp.apred import ap3d
+    load, _ = detector_environment
+    coupling = {"hp": np.array([0.7, 0.71, 0.64, 0.65]), "mid": np.full(4, 0.4),
+                "lo_ro": np.full((4, 3), 0.3), "lo_left": np.full((4, 3), 0.2),
+                "lo_right": np.full((4, 3), 0.1), "band_edges_hz": np.array([1.0, 10.0]),
+                "row_time_s": 0.0052, "width": 32}
+    calls = []
+
+    def measure(darks, chip, **kwargs):
+        calls.append((tuple(darks), chip, kwargs.get("bpmid")))
+        return {"coupling": coupling, "rn_utr": np.array([5.0, 5.5, 6.0, 6.5]),
+                "rn_cds": np.array([4.0, 4.1, 4.2, 4.3]), "nslope": 45}
+
+    detector.build_detector(300, telescope="apo25m", coupling_darks=[11, 12, 13], bpmid=77,
+                            coupling_function=measure, verbose=False)
+    assert [c[1] for c in calls] == ["a", "b", "c"] and calls[0][0] == (11, 12, 13) and calls[0][2] == 77
+    output = load.product_files("detector", 300)[0]
+    with fits.open(output) as hdul:
+        assert [hdu.name for hdu in hdul] == [
+            "PRIMARY", "READNOISE", "GAIN", "LINEARITY CORRECTION", "REFCOUPLING"]
+        np.testing.assert_allclose(hdul[1].data, np.array([5.0, 5.5, 6.0, 6.5]) * 1.9, rtol=1e-6)
+        assert hdul[0].header["RNMETH"] == "measured" and hdul[0].header["RNCDS2"] == pytest.approx(4.1)
+        assert len(hdul[4].data) == 4
+    cal = ap3d.read_calibrations(detector=output)
+    got = cal["refcorr_coupling"]
+    np.testing.assert_allclose(got["hp"], coupling["hp"], rtol=1e-6)
+    np.testing.assert_allclose(got["lo_left"], coupling["lo_left"], rtol=1e-6)
+    np.testing.assert_allclose(got["band_edges_hz"], [1.0, 10.0])
+    assert got["width"] == 32 and got["source"] == Path(output).name
+
+
+def test_detector_without_coupling_has_no_refcorr_coupling(detector_environment):
+    from apogee_drp.apred import ap3d
+    load, _ = detector_environment
+    detector.build_detector(301, verbose=False)
+    output = load.product_files("detector", 301)[0]
+    assert "refcorr_coupling" not in ap3d.read_calibrations(detector=output)
+    with fits.open(output) as hdul:
+        assert hdul[0].header["RNMETH"] == "fixed"

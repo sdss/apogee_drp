@@ -97,9 +97,9 @@ def test_process_array_accepts_refcorr_method():
 
 # --- fixed coupling table (joint reference output + side columns) -------------------
 
-def _table(hp=0.8, mid=0.0, lo_ro=0.5, lo_side=0.0):
-    return {"hp": np.full(4, hp), "mid": np.full(4, mid),
-            "lo_ro": np.full((4, 3), lo_ro), "lo_side": np.full((4, 3), lo_side),
+def _table(hp=0.8, mid=0.0, lo_ro=0.5, lo_left=0.0, lo_right=0.0):
+    return {"hp": np.full(4, hp), "mid": np.full(4, mid), "lo_ro": np.full((4, 3), lo_ro),
+            "lo_left": np.full((4, 3), lo_left), "lo_right": np.full((4, 3), lo_right),
             "band_edges_hz": np.array([1.0, 10.0]), "row_time_s": 0.0052, "width": 32,
             "source": "test"}
 
@@ -131,7 +131,10 @@ def test_table_correction_removes_coupling_and_records_provenance():
     out, *_ = ap3d.reference_correct(cube, hdr, method="fitted", coupling=_table())
     assert out.dtype == np.float32
     assert hdr["REFCMETH"] == "fitted-table" and hdr["REFCTAB"] == "test"
-    assert hdr["REFAHP1"] == pytest.approx(0.8) and "REFQHP1" in hdr
+    assert hdr["REFAHP1"] == pytest.approx(0.8) and "REFQHP1" not in hdr   # QA fit is opt-in
+    hq = fits.Header()
+    ap3d.reference_correct(cube, hq, method="fitted", coupling=_table(), coupling_qa=True)
+    assert hq["REFQHP1"] == pytest.approx(0.8, abs=0.05)
     zero, *_ = ap3d.reference_correct(cube, fits.Header(), method="fitted",
                                       coupling=_table(hp=0.0, lo_ro=0.0))
     d = (out[4] - out[3])[8:-8, 8:-8]
@@ -150,7 +153,10 @@ def test_load_reference_coupling(tmp_path):
     p.write_text(yaml.safe_dump(t))
     for obs in ("apo", "apogee-n", "apR"):
         e = ap3d.load_reference_coupling(obs, "a", path=p)
-        assert e["lo_side"].shape == (4, 3) and e["hp"][0] == pytest.approx(0.7)
+        # old single-side format is split equally between left and right
+        assert e["lo_left"].shape == (4, 3) and e["hp"][0] == pytest.approx(0.7)
+        np.testing.assert_allclose(e["lo_left"][:, 0], 0.3)
+        np.testing.assert_allclose(e["lo_right"], e["lo_left"])
     with pytest.raises(KeyError):
         ap3d.load_reference_coupling("apo", "b", path=p)
     with pytest.raises(ValueError):
@@ -167,3 +173,22 @@ def test_packaged_table_loads_for_all_detectors():
 def test_coupling_from_filename():
     with pytest.raises(ValueError):
         ap3d._coupling_from_filename("weird.apz")
+
+
+def test_left_right_side_columns_used_per_amp():
+    """A slow drift seen only by the left side columns and amp 1 is removed by a left weight."""
+    rng = np.random.default_rng(5)
+    nread = 4
+    cube = np.empty((nread, 2048, 2560), np.float32)
+    for i in range(nread):
+        drift = ap3d.uniform_filter1d(rng.normal(0, 40.0, 2048), 200, mode="nearest") * 15
+        sci = 5000 + rng.normal(0, 2.0, (2048, 2048)).astype(np.float32)
+        sci[:, :512] += drift[:, None].astype(np.float32)        # amp 1 incl. its side columns 0-3
+        cube[i, :, :2048] = sci
+        cube[i, :, 2048:] = 10000 + rng.normal(0, 2.0, (2048, 512)).astype(np.float32)
+    t = _table(hp=0.0, lo_ro=0.0)
+    t["lo_left"][0] = 1.0
+    out, *_ = ap3d.reference_correct(cube, fits.Header(), method="fitted", coupling=t)
+    raw, *_ = ap3d.reference_correct(cube, fits.Header(), method="fitted", coupling=_table(hp=0.0, lo_ro=0.0))
+    amp1 = lambda o: np.std((o[3] - o[2])[8:-8, 8:504].mean(axis=1))
+    assert amp1(out) < 0.3 * amp1(raw)

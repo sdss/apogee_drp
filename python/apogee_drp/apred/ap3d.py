@@ -318,10 +318,12 @@ def load_reference_coupling(observatory: str, chip: str, path: str | Path | None
         remainder after a ``width``-pixel boxcar; above about 3 kHz);
     ``mid``
         weight of its within-row smooth part (row mean removed);
-    ``lo_ro`` and ``lo_side``
+    ``lo_ro``, ``lo_left`` and ``lo_right``
         weights, per row-frequency band (edges ``band_edges_hz``), of the
-        row-mean series of the reference output and of the side reference
-        columns (1-3 and 2044-2046).  The two are fitted jointly.
+        row-mean series of the reference output and of the left (1-3, read by
+        amp 1) and right (2044-2046, amp 4) side reference columns, fitted
+        jointly.  An older table with a single ``lo_side`` (weight of the
+        mean of both sides) is accepted and split equally.
 
     ``observatory`` may be ``apo``/``lco``, ``apogee-n``/``apogee-s`` or a raw
     file prefix (``apR``/``asR``).  Returns a dict of numpy arrays plus
@@ -339,10 +341,15 @@ def load_reference_coupling(observatory: str, chip: str, path: str | Path | None
         entry = table["sites"][key][chip]
     except KeyError as exc:
         raise KeyError(f"no reference coupling for {key} chip {chip!r}") from exc
-    out = {name: np.asarray(entry[name], dtype=np.float64) for name in ("hp", "mid", "lo_ro", "lo_side")}
+    out = {name: np.asarray(entry[name], dtype=np.float64) for name in ("hp", "mid", "lo_ro")}
+    if "lo_left" in entry:
+        out["lo_left"] = np.asarray(entry["lo_left"], dtype=np.float64)
+        out["lo_right"] = np.asarray(entry["lo_right"], dtype=np.float64)
+    else:
+        out["lo_left"] = out["lo_right"] = 0.5 * np.asarray(entry["lo_side"], dtype=np.float64)
     nband = len(table["band_edges_hz"]) + 1
-    if out["hp"].shape != (4,) or out["mid"].shape != (4,) or \
-            out["lo_ro"].shape != (4, nband) or out["lo_side"].shape != (4, nband):
+    if out["hp"].shape != (4,) or out["mid"].shape != (4,) or any(
+            out[k].shape != (4, nband) for k in ("lo_ro", "lo_left", "lo_right")):
         raise ValueError(f"malformed coupling table entry for {key} chip {chip}")
     out.update(band_edges_hz=np.asarray(table["band_edges_hz"], dtype=np.float64),
                row_time_s=float(table["row_time_s"]), width=int(table["width"]),
@@ -361,7 +368,7 @@ def _coupling_from_filename(filename: str | Path) -> dict:
 
 
 def _is_coupling_table(coupling: Any) -> bool:
-    return isinstance(coupling, Mapping) and "lo_side" in coupling
+    return isinstance(coupling, Mapping) and ("lo_left" in coupling or "lo_side" in coupling)
 
 
 def _row_band_filter(series: np.ndarray, weights: np.ndarray, band: np.ndarray) -> np.ndarray:
@@ -387,6 +394,7 @@ def _reference_correct_fitted(
     width: int,
     side_smooth: int,
     verbose: bool,
+    coupling_qa: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Reference correction with a fitted reference-output coupling.
 
@@ -404,8 +412,9 @@ def _reference_correct_fitted(
     are replaced by fixed weights: within each row, ``hp`` and ``mid`` on the
     high-pass and smooth parts of the row-demeaned reference output; between
     rows, band-wise weights on the row-mean series of the reference output and
-    of the side reference columns, fitted jointly from darks.  The frame's own
-    two-band fit is written to the header (``REFQHPn``/``REFQLPn``) as a check.
+    of the left and right side reference columns, fitted jointly from darks
+    (stored in the apDetector file).  With ``coupling_qa`` the frame's own
+    two-band fit is also written to the header (``REFQHPn``/``REFQLPn``).
     """
 
     nread = data.shape[0]
@@ -413,8 +422,9 @@ def _reference_correct_fitted(
     qa = None
     if table is not None:
         width = int(table.get("width", width))
-        # per-exposure fit kept as a QA check only (header), not applied
-        qa = fit_reference_coupling(data, read_mask, width=width, saturation=saturation)
+        if coupling_qa:
+            # this frame's own two-band fit, written to the header only
+            qa = fit_reference_coupling(data, read_mask, width=width, saturation=saturation)
         coupling = np.column_stack([table["hp"], table["mid"]])
     elif coupling is None:
         coupling = fit_reference_coupling(data, read_mask, width=width, saturation=saturation)
@@ -447,7 +457,11 @@ def _reference_correct_fitted(
         freqs = np.fft.rfftfreq(2048, float(table["row_time_s"]))
         band = np.searchsorted(np.asarray(table["band_edges_hz"]), freqs, side="right")
         lo_ro = np.asarray(table["lo_ro"], dtype=np.float64)
-        lo_side = np.asarray(table["lo_side"], dtype=np.float64)
+        if "lo_left" in table:
+            lo_left = np.asarray(table["lo_left"], dtype=np.float64)
+            lo_right = np.asarray(table["lo_right"], dtype=np.float64)
+        else:
+            lo_left = lo_right = 0.5 * np.asarray(table["lo_side"], dtype=np.float64)
 
     mask = np.zeros((2048, 2048), dtype=np.uint16)
     out = np.empty((nread, 2048, 2048), dtype=np.float32)
@@ -483,9 +497,11 @@ def _reference_correct_fitted(
             # output; between rows: joint band-wise weights on the row means
             # of the reference output and of the side reference columns
             rom = ro.mean(axis=1, dtype=np.float64)
-            side = np.concatenate([red[:, 1:4], red[:, 2044:2047]], axis=1).mean(axis=1, dtype=np.float64)
+            left = red[:, 1:4].mean(axis=1, dtype=np.float64)
+            right = red[:, 2044:2047].mean(axis=1, dtype=np.float64)
             row_ro = rom - rom.mean()
-            row_side = side - side.mean()
+            row_left = left - left.mean()
+            row_right = right - right.mean()
             ro_w = ro - rom[:, None].astype(np.float32)
             for a in range(4):
                 roa = ro_w if a % 2 == 0 else ro_w[:, ::-1]
@@ -493,7 +509,8 @@ def _reference_correct_fitted(
                 low -= low.mean(axis=1, keepdims=True)
                 hp = roa - low
                 between = (_row_band_filter(row_ro, lo_ro[a], band)
-                           + _row_band_filter(row_side, lo_side[a], band)).astype(np.float32)
+                           + _row_band_filter(row_left, lo_left[a], band)
+                           + _row_band_filter(row_right, lo_right[a], band)).astype(np.float32)
                 red[:, a * 512 : (a + 1) * 512] -= (np.float32(coupling[a, 0]) * hp
                                                     + np.float32(coupling[a, 1]) * low
                                                     + between[:, None])
@@ -551,6 +568,7 @@ def reference_correct(
     coupling: Any = None,
     coupling_width: int = 32,
     side_smooth: int = 7,
+    coupling_qa: bool = False,
     verbose: bool = False,
     debug: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
@@ -642,7 +660,7 @@ def reference_correct(
             data, read_mask, header, cds=cds, vertical=vertical,
             horizontal=horizontal, keep_reference=keep_reference,
             saturation=saturation, coupling=coupling, width=coupling_width,
-            side_smooth=side_smooth, verbose=verbose)
+            side_smooth=side_smooth, verbose=verbose, coupling_qa=coupling_qa)
         if interpolate_rejected and np.any(read_mask):
             out = _interpolate_bad_reads(out, read_mask)
         return out, mask, read_mask, last_good
@@ -1719,6 +1737,11 @@ def read_calibrations(
             ):
                 linearity = linearity.T
             result["linearity"] = linearity
+            names = [h.name.upper() for h in hdul]
+            if "REFCOUPLING" in names:
+                from .cal.refcoupling import table_to_coupling
+                result["refcorr_coupling"] = table_to_coupling(
+                    hdul[names.index("REFCOUPLING")].data, source=Path(detector).name)
     for name, filename in (
         ("bpm", bpm),
         ("flat", flat),
@@ -1927,6 +1950,9 @@ def process_file(
     calibrations = read_calibrations(detector=detector,bpm=bpm,
                                      dark=dark,flat=flat,littrow=littrow,
                                      persistence_mask=persistence_mask)
+    if "refcorr_coupling" in options:
+        # an explicit coupling overrides the detector file's
+        calibrations.pop("refcorr_coupling", None)
     if verbose:
         shapes = ", ".join(
             f"{name}={np.shape(value)}" for name, value in calibrations.items()

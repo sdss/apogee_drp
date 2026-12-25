@@ -162,7 +162,8 @@ _add(Layout("Detector", Detector, (
     HDU("readnoise", "READNOISE", dtype="f4"),
     HDU("gain", "GAIN", dtype="f4"),
     HDU("linearity", "LINEARITY CORRECTION", aliases=("LINEARITY",), dtype="f4"),
-), description="read noise, gain and linearity of each output"))
+    HDU("refcoupling", "REFCOUPLING", kind="table", optional=True, case="lower"),
+), description="read noise, gain, linearity and reference-correction coupling of each output"))
 _add(Layout("Flat", FlatCal, (
     EMPTY,
     HDU("flat", "FLAT", dtype="f4"),
