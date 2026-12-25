@@ -363,6 +363,38 @@ Sidecar files (small JSON per exposure) would cost about the same to read, so th
 
 **Older reductions** whose ap2Ds have no QA cards get the check computed once, by the gatherer or by the first `2d` driver that needs it, and stored.
 
+### 4.13 Master calibrations
+
+**Their recipe already exists, and stays.** The master calibration file (`data/cal/apogee-n.par`, `apogee-s.par`) is hand-curated and versioned in git. Each row is one product with an MJD validity range and the exact exposures to use, for example `flat 56861 57960 13360054 13360054-13360083`. The types:
+- `det`, `dark`, `flat`, `bpm`;
+- `fiber`, `sparse`, `littrow`, `response`;
+- `modelpsf`, `multiwave`, `lsf`, `persist`;
+- plus `wave` rows and small tables (`badfiber`, `fixfiber`, `rn`, `q3fix`).
+
+`apred/cal/dependencies.py` computes the full graph up front (`calibration_dependency_tree`):
+- flat needs a dark;
+- bpm needs a dark and a flat;
+- sparse and fiber need the dark, flat, bpm and fiber products valid at their MJD;
+- PSF and Littrow need the dark, flat, sparse and fiber products;
+- modelpsf needs the sparse and PSF products;
+- multiwave needs its wave solutions, which need a PSF;
+- lsf needs the multiwave and a PSF;
+- response needs a PSF, the wave solution, fiber and Littrow.
+
+`mkmastercals` (`apogeedrp.py:1698`) builds the graph, then submits one Slurm job per type in a fixed order, waiting for each. Master cals are chosen once per era by a person, reviewed and rarely rebuilt, so an explicit table is the right recipe for them. The per-exposure resolver is for nightly data only.
+
+**What changes:**
+1. **No builder-specific files in the exposures directory** (the same rule as section 4.4). Several master builders run ap3d or extraction with their own settings and write to the normal ap2D/ap1D paths:
+   - The master flat runs `ap3d.process_exposures` with no cosmic-ray detection, no up-the-ramp fit, Fowler 1 and the dark only (`cal/flat.py:459-468`). It writes `load.filename("2D")` and **skips an exposure whose ap2D already exists** (`ap3d.py:1822-1826`). If the nightly `3d` step has already processed that exposure with the full settings, the master flat is built from the wrong ap2D. Otherwise, its own ap2D replaces the nightly one. Which happens depends on the run order, as with the arcs (section 2.1).
+   - Wave and multiwave (`cal/wavecal.py:232`), LSF (`cal/lsf.py:1263`, `:1285`) and flux/response (`cal/fluxcal.py:491`, `cal/mkflux.py:100`) call `process()`, which writes ap2D and ap1D into the exposures directory.
+   - Darks already do it right: `cal/dark.py:599` works in a temporary directory and deletes it afterwards.
+
+   Every such build processes into `cal/<instrument>/<product>/work/<id>/` and deletes it afterwards; `process()` already takes `outdir` (`process.py:123`). A builder whose settings match the nightly stage's exactly may read the stage's ap1X instead, but only where that is checked and recorded in the product header.
+2. **QA check of the rows.** With the QA in the DB (section 4.12), `mkmastercals` checks before building that each row's exposures passed QA, and reports the rows that name a bad exposure.
+3. **No recursion inside builders.** The graph decides the dependencies, not the builders. `build_wave` still calls `wave.wavecal(..., dependencies=True)` (`cal/wavecal.py:248`); that becomes `False`, with the graph supplying the prerequisites.
+4. **Graph scheduling (optional, low priority).** `mkmastercals` could start each product as soon as its prerequisites finish, using the `queue_wait` callback (section 4.12), instead of waiting for each whole type.
+5. **Plate-era model PSFs** are new `modelpsf` rows (today only from MJD 59549 at APO and 59810 at LCO), a separate project (section 4.2).
+
 ## 5. Every place that changes
 
 From a grep of `origin/daily` (`ap2d`, `ap2dproc`, `ap1dwavecal`, `skycal`, `fpi1dwavecal`, `process(`, `'1D'`, `makecal`, `exposure_status`, the step lists).
@@ -378,6 +410,8 @@ From a grep of `origin/daily` (`ap2d`, `ap2dproc`, `ap1dwavecal`, `skycal`, `fpi
 | `python/apogee_drp/apred/fpi.py` | Split `fpi1dwavecal` (`:725`) the same way; the ap1D write (`:901-924`) goes; frame reads (`:90`, `:233`) use ap1X. |
 | `python/apogee_drp/apred/process.py` | The 2d part is no longer used by the cal builders; keep the 3d part. The 2d part either goes or calls `stage2d.extract` with an output directory (for the builders' work directories). |
 | `python/apogee_drp/apred/cal/{fluxcal,mkflux,wavecal,mkwave,mkmultiwave,fpi,mkfpi,dailylsf}.py` | Read ap1X instead of extracting (section 4.4). `fluxcal` stops deleting the dome ap1D (`:486-489`). |
+| `python/apogee_drp/apred/cal/{flat,mkflat,wavecal,mkwave,mkmultiwave,fluxcal,mkflux}.py` (master builds) | Process into `cal/<instrument>/<product>/work/<id>/` (`process(outdir=...)`, `ap3d.process_exposures` with an output directory) and delete afterwards; `build_wave` stops recursing (`wavecal.py:248`). |
+| `python/apogee_drp/plan/apogeedrp.py` (`mkmastercals`, `:1698`) | Check the rows' exposures against the QA in the DB before building; optionally schedule by the dependency graph. |
 | `python/apogee_drp/apred/cal/{lsf,mklsf,littrow,mklittrow}.py` | Extract into their work directories and delete afterwards; fix the `*1D*` pattern (`mklittrow.py:121`). |
 | `python/apogee_drp/apred/ap1dvisit.py`, `apred/visit/read.py` | Read ap1D `.fits.fz` (legacy `.fits` too). Remove the wavelength fallback (`read.py:276-281`). List missing exposures in the visit summary. |
 | `python/apogee_drp/apred/qa.py` | Dome-flat QA (`:1465`, `load.ap1D(fluxid)`) reads ap1X. Host the per-visit sky-dithershift plots and `skywavecal.html`. Optional: show `WSHIFT`/`WSHIFTOK`/`FPISKY`. |
@@ -437,6 +471,7 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 | M6 | The driver: `psf`, `2d` (with recipes), `cal`, `calib1d`, `visit` (with plans) steps in `apogeedrp.run` and `run_daily`; `exposure_recipe` table (test DB first); `.fits.fz` output on. | Whole night 61381 (apo) in scratch, old vs new driver: all cal products identical; science ap1D as in M4; apCframe/apPlate/apVisit within tolerance (propagated ~1e-7); ap1Ds of the other types reviewed (new content). DB rows in a test DB. |
 | M7 | The FPI decision per exposure (section 4.7), with the FPI − sky check. | 28742 identical (FPI lit throughout). List the visits that change on a sample of FPS nights, with FPIFLUX and FPISKY, for your review; set the threshold. |
 | M8 | Plan files from what the exposures used, written by the `visit` driver; bulk targeting fetch. | Plans for 61381 match the old ones except removed or reworded keys; apPlateData identical to today's for every visit of 61381 and a plate-era night; `visit-ap1dvisit-28742` identical; time the targeting fetch old vs new. |
+| M5b | Master builders process into work directories; `build_wave` without recursion; QA check of the master cal rows. | Rebuild one master flat, one multiwave and one LSF in scratch, old vs new code in the same job: products identical when the old code ran on fresh ap2Ds; no files left in the exposures directory. |
 | M9 | Remove: the recomputed QA calls (`rundailycals`, `mkplan`, `run_daily`, `wave.py`), `ap2d()`'s old body and the shim, the PSF library, `ap3d`'s `make_calibrations`, `mkplan(ap2d=True)`, the `visit/read.py` wavelength fallback, `astra/` (if not done earlier). | Unit tests; the harness suite against its baselines. |
 
 ## 8. Risks
@@ -479,6 +514,7 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 12. **QA at the end of each ap3d task**, written to the ap2D header, measured values included.
 13. **The streaming gather:** `slrm.queue_wait` calls an optional callback with newly completed tasks; the driver reads their headers with a thread pool and does one batch upsert per call. Tasks never touch the DB. Used for every per-exposure step.
 14. **No `plan` step.** The `visit` driver groups the exposures and writes the plan files (a record). Each visit task makes its own apPlateData with all the metadata, as today, over one DB session, then runs ap1dvisit. `--steps plan` stays as an alias.
+15. **Master calibrations keep their hand-curated table and dependency graph.** Their builders process into work directories under `cal/`, not the exposures directory, and no longer recurse. The rows are checked against the QA.
 
 ### Still open
 
