@@ -237,7 +237,7 @@ To do this, `wave.skycal` and `fpi.fpi1dwavecal` are split into two parts:
 
 The plan-level QA moves to a per-visit QA function, since it needs the whole visit: the shift of each frame relative to the first (`skydithershift-*.png`, `wave.py:2353-2390`) and `html/skywavecal.html`. The silent skip of a frame with too few sky lines (`wave.py:2242`) becomes rule 2.
 
-**Precision.** Today the division happens in memory, in float64, before the float32 write (`ap2d.py:892-894`). `calib1d` divides the stored float32 extraction, so science ap1D flux and errors differ from today's by about 1e-7 relative. The cutover is checked against a 1e-6 relative tolerance on FLUX and ERROR; everything else must be identical. Storing ap1X in float64 would make it bit-identical, at about 33 MB instead of 18 MB per exposure. The tolerance is the choice made here.
+**Precision.** Today the division happens in memory, in float64, before the float32 write (`ap2d.py:892-894`). `calib1d` divides the stored float32 extraction, so science ap1D flux and errors differ from today's by about 1e-7 relative. The cutover is checked against a 1e-6 relative tolerance on FLUX and ERROR; everything else must be identical. Storing ap1X in float64 would make it bit-identical, at about 33 MB instead of 18 MB per exposure. Decided: float32, like the other APOGEE files, with the tolerance check.
 
 ### 4.6 What each exposure ends up with
 
@@ -260,10 +260,10 @@ The measured flux and the decision go in the header (`FPIFLUX`, `WSHIFT`).
 - The `2d` driver writes the extraction part.
 - The `calib1d` driver writes the calibration part with its reasons; the tasks then add what happened (`shift_used`, `shift_ok`, `fpiflux`, `fpisky`). It writes them into the ap1D header; the streaming gather (section 4.12) loads them into the table.
 
-This turns questions like "which exposures used DailyWave 61381?" or "how many used sky lines last month?" into queries. It needs a schema change on the DB server and an `apogeedb` ingest. A table is used rather than new columns in `exposure_status` because that table has one row per exposure *per processing step*, so the recipe would repeat on every row.
+This turns questions like "which exposures used DailyWave 61381?" or "how many used sky lines last month?" into queries. It needs a schema change on the DB server and an `apogeedb` ingest. The SQL is in [sql/](sql/): `apogee_drp_exposure_recipe.sql` and `_indexes.sql` (new table, in the layout of `sdssdb/schema/sdss5db/apogee_drp/<table>/`), and `alter_exposure_status_qa.sql` (the QA columns). The user applies them by hand. A table is used rather than new columns in `exposure_status` because that table has one row per exposure *per processing step*, so the recipe would repeat on every row.
 
 **`exposure_status`** (unchanged columns, `apogeedrp.py:857-861`):
-- proctype `AP3D` gains the QA columns (section 4.12);
+- proctype `AP3D` rows fill new columns `QA_MASK`, `QA_FLUX` (the type's flux metric per read) and `QA_OKAY` (section 4.12; `sql/alter_exposure_status_qa.sql`);
 - proctype `AP2D` now means "ap1X written with the recipe's extraction key";
 - new proctype `CALIB1D` means "ap1D written".
 
@@ -285,7 +285,7 @@ Today `plan` (`makeplanfiles`, `apogeedrp.py:3643`) runs `mkplan` per night. Its
 2. **The driver writes each visit's plan file**, as a record and for backwards compatibility. The waveid, lsfid, fluxid, field, platetype, ... are what `Visit.from_planfile` reads (`visit/visit.py:149-176`), taken from what the exposures actually used, so plan and files can't disagree. `fpi`, `psfid` and `modelpsf` are kept as a record. Steps 1–2 take milliseconds per night and need no DB lookup.
 3. **Each visit task makes its own apPlateData, with all the metadata, as today,** and then runs ap1dvisit. It reads the visit's confSummary or plugmap once, fetches the catalog and targeting data for its stars over one DB session, and writes the apPlateData. If the apPlateData already exists and `--clobber` isn't set, it just reads it, as `visit/read.py:129` does today. The apVisit, allVisit, apStar and allStar contents don't change.
 
-`--steps plan` stays as an alias that does only steps 1–2, for manual use. The per-exposure detail lives in `exposure_recipe` and the ap1D headers. The cal, extra and dark plans no longer drive anything; whether to keep writing them is open question 4.
+`--steps plan` stays as an alias that does only steps 1–2, for manual use. The per-exposure detail lives in `exposure_recipe` and the ap1D headers. The cal, extra and dark plans no longer drive anything; whether to keep writing them is open question 3.
 
 **Why in the visit tasks.**
 - **The DB load is like the `rv` step's.** Every rv task already opens the DB at its start (`rv.py:80-85`, a `visit` query) and at its end (`rv.py:1290-1339`, ingests into `star` and `rv_visit`). With 5 nodes by default (`run(nodes=5)`, `apogeedrp.py:4482`), that is hundreds of tasks, without problems. Each task runs for minutes and holds a connection only briefly. A night has ~40 visit tasks, a full rerun ~100,000, fewer than rv's one per star.
@@ -344,8 +344,8 @@ So the catalog queries are a minor part. Most of the time is parsing the same fi
 
 **The streaming gather.** The driver loads the results into the DB while the tasks run:
 - `slrm.queue_wait` (`utils/slurm.py:154`) gets two optional arguments, `on_progress` (a function) and `progress_interval` (seconds). It already finds the completed tasks on each poll (`taskstatus`, `:79`, from the "Completed" lines of the job's `.out` logs). It keeps a set of the task IDs already passed on. When the interval has passed, it calls `on_progress(new_task_ids)` with the ones completed since the last call. After the loop it calls it once more with every task not yet passed on, including tasks that never logged "Completed" (node killed, timed out, out of memory). If the callback raises an error, `queue_wait` logs it and carries on. Callers that don't pass a function get today's behaviour, and `queue_wait` knows nothing about exposures or the DB.
-- **The ap3d driver's callback** maps the task IDs to exposures through the task table it gave `slrm.submit`. It reads those ap2D headers with a thread pool (`concurrent.futures.ThreadPoolExecutor`, ~32 threads, `fitsio.read_header`). It writes a `success` or `failed` row for each exposure into `exposure_status` (proctype AP3D) in **one batch upsert per call**, over one connection: `db.ingest` already sends all rows in one `INSERT ... ON CONFLICT` with `execute_values` (`apogeedb.py:583`).
-- **"Completed" means the task ended, not that it succeeded,** so the callback checks each output. An exposure with no ap2D, or without the QA cards, gets a `failed` row. Being an upsert, handling an exposure twice is harmless.
+- **The ap3d driver's callback** maps the task IDs to exposures through the task table it gave `slrm.submit`. It reads those ap2D headers with a thread pool (`concurrent.futures.ThreadPoolExecutor`, ~32 threads, `fitsio.read_header`). It writes a `success` or `failed` row for each exposure into `exposure_status` (proctype AP3D) in **one batch insert per call**, over one connection: `db.ingest` already sends all rows in one statement with `execute_values` (`apogeedb.py:583`). `exposure_status` has no UNIQUE constraint today, so `ingest` appends; it stays append-only, and readers take the latest row (`CHECKTIME`) per exposure, version and proctype. `exposure_recipe` has one UNIQUE constraint, so its rows are updated in place.
+- **"Completed" means the task ended, not that it succeeded,** so the callback checks each output. An exposure with no ap2D, or without the QA cards, gets a `failed` row. Handling an exposure twice only adds a newer row, so it is harmless.
 - **The same hook serves the other per-exposure steps.** The `2d` callback writes AP2D rows from the ap1X headers. The `calib1d` callback writes CALIB1D rows and the used columns of `exposure_recipe` from the ap1D headers. The cal builders and `visit` can use it too.
 - **This replaces `check_ap3d`'s loop** over every exposure's headers (`apogeedrp.py:495-524`). That loop also has the `exposure_pk` bug (`:496`), which goes away with it.
 
@@ -513,7 +513,7 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 | Disk: two 1D files per exposure. | Both compressed; ap1X (~15% of the ap2D's size) can be deleted once a night is final. |
 | External readers of `.fits` ap1D paths (`sdss_access` users, scripts) and IDL. | Few users of ap1D outside the pipeline; old reductions unchanged; IDL users can `funpack`. |
 | `calib1d` must wait for all of `cal`; one failed product could hold back the night. | The `calib1d` driver falls back to the next product (section 4.2); exposures with no usable calibration are reported, not blocking. |
-| The gather misses or double-counts an exposure. | `queue_wait` passes each task on once and makes a final call with everything left; rows are upserts; tested with killed tasks (M0b). |
+| The gather misses or double-counts an exposure. | `queue_wait` passes each task on once and makes a final call with everything left; rows are appended and the latest wins (`exposure_status`) or updated in place (`exposure_recipe`); tested with killed tasks (M0b). |
 | ap3d's QA differs from today's `check.check()` (in-memory image vs file). | M0b compares the masks on a whole night. |
 | The per-exposure FPI decision changes some visits' wavelengths. | M7 lists them for review; the FPI − sky check flags large differences. |
 | The `daily` branch moves while this is built (the LSF work, `visit-refactor`). | Small steps; `cal/lsf.py` changes wait for `joint-fpi-lsf`, as in the datamodel plan. |
@@ -540,16 +540,17 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 10. **FPI wherever its fibers are lit,** sky otherwise, with the FPI − sky check and flag.
 11. **Names:** steps `2d`, `calib1d`; `apred` renamed `visit`. `astra/` deleted.
 12. **QA at the end of each ap3d task**, written to the ap2D header, measured values included.
-13. **The streaming gather:** `slrm.queue_wait` calls an optional callback with newly completed tasks; the driver reads their headers with a thread pool and does one batch upsert per call. Tasks never touch the DB. Used for every per-exposure step.
+13. **The streaming gather:** `slrm.queue_wait` calls an optional callback with newly completed tasks; the driver reads their headers with a thread pool and does one batch insert per call. Tasks never touch the DB. Used for every per-exposure step.
 14. **No `plan` step.** The `visit` driver groups the exposures and writes the plan files (a record). Each visit task makes its own apPlateData with all the metadata, as today, over one DB session, then runs ap1dvisit. `--steps plan` stays as an alias.
 15. **Master calibrations keep their hand-curated table and dependency graph.** Their builders process into work directories under `cal/`, not the exposures directory, and no longer recurse. The rows are checked against the QA.
 16. **One entry point per stage** (`ap3d.process_exposures`, `ap2d.extract`) with one settings object and defaults in one place. `process.py`, the plan-driven `ap3d()`/`ap2d()` and the 16 unused `cal/mk*.py` modules are deleted. No new subpackage: `ap2d.py`, a new `calib1d.py` and `plan/recipe.py`.
+17. **ap1X is float32**, like the other APOGEE files; the cutover uses a 1e-6 relative tolerance on science FLUX/ERROR.
+18. **Implementation branches off `origin/daily`** (`visit-refactor` and `joint-fpi-lsf` are merged into it). **The DB changes** are applied by hand by the user from the SQL in [sql/](sql/); `exposure_status` stays append-only.
 
 ### Still open
 
 1. **Compression ratios.** These need a read-only test on about 10 production ap1D/apCframe files at Utah: write compressed copies to scratch and check they read back bit-identical. It is not run yet and is waiting for your OK.
 2. **The FPI − sky threshold** for flagging mixed visits, to be set from M7's data.
-3. **The ap1X precision**: float32 with a 1e-6 tolerance at the cutover (the choice here), or float64 for bit-identical output at about twice the size.
-4. **The cal, extra and dark plan files.** They no longer drive anything. Keep writing them as a record, or stop?
-5. **Compressing ap2D** (~126 MB per exposure, uncompressed today) with the same mechanism, as a follow-up.
-6. **Quick fixes to today's `mkplan`** (section 4.10.1): worth doing before the redesign, given full reruns take days?
+3. **The cal, extra and dark plan files.** They no longer drive anything. Keep writing them as a record, or stop?
+4. **Compressing ap2D** (~126 MB per exposure, uncompressed today) with the same mechanism, as a follow-up.
+5. **Quick fixes to today's `mkplan`** (section 4.10.1): worth doing before the redesign, given full reruns take days?
