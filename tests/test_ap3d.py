@@ -320,14 +320,14 @@ class TestSmallNumericalHelpers:
 
         image = np.ones((5, 5), dtype=np.float32)
         image[2, 2] = 100
-        result = ap3d.utils.idl_median_filter_2d(image, 3)
+        result = numerics.idl_median_filter_2d(image, 3)
         assert result[2, 2] == 1
 
     def test_idl_2d_median_filter_preserves_perimeter(self):
         """IDL MEDIAN preserves pixels without a complete neighborhood."""
 
         image = np.arange(25, dtype=np.float32).reshape(5, 5)
-        result = ap3d.utils.idl_median_filter_2d(image, 3)
+        result = numerics.idl_median_filter_2d(image, 3)
 
         np.testing.assert_array_equal(result[[0, -1], :], image[[0, -1], :])
         np.testing.assert_array_equal(result[:, [0, -1]], image[:, [0, -1]])

@@ -280,7 +280,7 @@ def _rolling_nanmedian(a: np.ndarray, width: int) -> np.ndarray:
             values,
             normalized_width,
         )
-    return utils.idl_median_filter_1d(
+    return numerics.idl_median_filter_1d(
         values,
         normalized_width,
         edge_copy=True,
@@ -462,7 +462,7 @@ def reference_correct(
         if indiv == 1:
             correction = ref
         elif indiv > 1:
-            correction = utils.idl_median_filter_2d(ref, indiv)
+            correction = numerics.idl_median_filter_2d(ref, indiv)
         elif indiv < 0:
             correction = mean_ref
         else:
@@ -477,18 +477,18 @@ def reference_correct(
         if vertical:
             for q in range(4):
                 sl = slice(q * 512, (q + 1) * 512)
-                rlo = utils.idl_mean_float(red[2:4, sl],ignore_nonfinite=True)
-                rhi = utils.idl_mean_float(red[2045:2047, sl],ignore_nonfinite=True)
+                rlo = numerics.idl_mean_float(red[2:4, sl],ignore_nonfinite=True)
+                rhi = numerics.idl_mean_float(red[2045:2047, sl],ignore_nonfinite=True)
                 # float32 arithmetic as IDL LONG -= FLOAT (see _idl_long_float)
                 red[:,sl] = (_idl_long_float(red[:,sl]) - np.float32(rlo) * (np.float32(1.0) - yfrac[:,None])).astype(work)
                 red[:,sl] = (_idl_long_float(red[:,sl]) - np.float32(rhi) * yfrac[:,None]).astype(work)
 
         if horizontal:
-            clo = utils.idl_mean_float(red[:, 1:4],axis=1,ignore_nonfinite=True,)
-            chi = utils.idl_mean_float(red[:, 2044:2047],axis=1,ignore_nonfinite=True)
+            clo = numerics.idl_mean_float(red[:, 1:4],axis=1,ignore_nonfinite=True,)
+            chi = numerics.idl_mean_float(red[:, 2044:2047],axis=1,ignore_nonfinite=True)
             # aprefcorr: medfilt1d(clo,7,/edge) on 2048 values
-            slo = utils.idl_median_filter_1d(clo[None, :], 7, edge_copy=True, medfilt1d=True)[0]
-            shi = utils.idl_median_filter_1d(chi[None, :], 7, edge_copy=True, medfilt1d=True)[0]
+            slo = numerics.idl_median_filter_1d(clo[None, :], 7, edge_copy=True, medfilt1d=True)[0]
+            shi = numerics.idl_median_filter_1d(chi[None, :], 7, edge_copy=True, medfilt1d=True)[0]
             if noflip:
                 red = (red- (slo[:, None]* (np.float32(1.0) - xfrac[None, :])
                         + shi[:, None] * xfrac[None, :])).astype(work)
@@ -504,7 +504,7 @@ def reference_correct(
                             - np.median(red[:, 1024:1125], axis=1)
                             + np.median(red[:, 1536:1637], axis=1)
                             - np.median(red[:, 1435:1536], axis=1))
-            offset = utils.idl_median_filter_1d(offset[None, :], 7, edge_copy=True, medfilt1d=True)[0]
+            offset = numerics.idl_median_filter_1d(offset[None, :], 7, edge_copy=True, medfilt1d=True)[0]
             red[:, 1024:1536] = (_idl_long_float(red[:, 1024:1536]) + np.float32(offset)[:, None]).astype(work)
 
         red[saturated] = 65_535
@@ -1147,7 +1147,7 @@ def process_array(
         # output has 512 columns, it selects the upper middle value rather
         # than averaging the central pair as np.median would.
         ref_profile = numerics.median(ref, axis=1).astype(np.float32)
-        smooth_profile = utils.idl_median_filter_1d(ref_profile[None, :], 7,
+        smooth_profile = numerics.idl_median_filter_1d(ref_profile[None, :], 7,
                                                     edge_copy=False)[0]
         ref -= smooth_profile[:, None]
         science = image[:, :2048].copy()
