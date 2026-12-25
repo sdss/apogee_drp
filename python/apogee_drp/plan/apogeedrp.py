@@ -456,13 +456,109 @@ def check_mastercals(names,caltype,logfiles,pbskey,apred,telescope,verbose=False
     return chkmaster
 
 
-def check_ap3d(expinfo,pbskey,apred=None,telescope=None,verbose=False,logger=None):
-    """ Check that ap3d ran okay and load into database."""
+AP3D_STATUS_DTYPE = np.dtype([('exposure_pk',int),('planfile',(str,300)),('apred_vers',(str,20)),('v_apred',(str,50)),
+                              ('instrument',(str,20)),('telescope',(str,10)),('platetype',(str,50)),('mjd',int),
+                              ('plate',int),('configid',(str,20)),('designid',(str,20)),('fieldid',(str,20)),
+                              ('proctype',(str,30)),('pbskey',(str,50)),('checktime',(str,100)),
+                              ('num',int),('success',bool),
+                              ('qa_mask',object),('qa_flux',object),('qa_okay',object)])
+QA_STATUS_COLUMNS = ('qa_mask','qa_flux','qa_okay')
+
+
+def _ap3d_status_one(num,outfiles,apred,telescope):
+    """
+    Status of one exposure's ap3d output, from its ap2D files.
+
+    Returns (success, v_apred, qa_mask, qa_flux).  success means all three
+    chips exist and the chip-b header can be read.  The QA values come from
+    the chip-b header (QAMASK, QAFLUX, written by ap3d); if they are missing
+    (older ap2Ds, or the check failed in ap3d), the check is run on the file.
+    """
+    exists = [os.path.exists(f) for f in outfiles]
+    head = None
+    if exists[1]:
+        try:
+            head = fits.getheader(outfiles[1])
+        except Exception:
+            head = None
+    success = bool(np.all(exists) and head is not None)
+    v_apred = head.get('V_APRED','') if head is not None else ''
+    mask,flux = check.qa_from_header(head)
+    if mask is None and success:
+        try:
+            out = check.check_exposure(num,apred,telescope)
+            mask,flux = out['mask'],out['flux']
+        except Exception:
+            mask,flux = None,None
+    return success,v_apred,mask,flux
+
+
+def exposure_status_columns(db,table='exposure_status'):
+    """ Column names of an apogee_drp table (lower case)."""
+    cur = db.connection.cursor()
+    cur.execute("select column_name from information_schema.columns where table_schema='apogee_drp' "+
+                "and table_name='"+table+"'")
+    cols = [c[0].lower() for c in cur.fetchall()]
+    cur.close()
+    return cols
+
+
+def ingest_ap3d_status(db,chk3d,logger=None):
+    """
+    Insert AP3D rows into exposure_status in one statement.
+
+    The QA columns (qa_mask, qa_flux, qa_okay) are left out if the table
+    does not have them yet (docs/design/sql/alter_exposure_status_qa.sql).
+    """
+    if logger is None:
+        logger = dln.basiclogger()
+    if len(chk3d)==0:
+        return
+    cols = exposure_status_columns(db)
+    names = list(chk3d.dtype.names)
+    if any(c not in cols for c in QA_STATUS_COLUMNS):
+        names = [n for n in names if n not in QA_STATUS_COLUMNS]
+        logger.info('exposure_status has no QA columns yet; loading the rows without them')
+    db.ingest('exposure_status',chk3d[names])
+
+
+def check_ap3d(expinfo,pbskey,apred=None,telescope=None,verbose=False,logger=None,db=None,nthreads=32):
+    """
+    Check that ap3d ran okay and load into database.
+
+    The ap2D headers are read with a thread pool; all rows go into
+    exposure_status (proctype AP3D) in one insert, with the exposure QA
+    check (qa_mask, qa_flux, qa_okay) from the chip-b header.
+
+    Parameters
+    ----------
+    expinfo : numpy structured array
+       Exposure table (num, pk) of the exposures to check.
+    pbskey : str
+       Slurm job key.
+    apred : str
+       Reduction version.
+    telescope : str
+       Telescope.
+    verbose : bool, optional
+       Log one line per exposure.
+    logger : logger, optional
+       Logging object.
+    db : DBSession, optional
+       Open database session.  If not given, one is opened and closed.
+    nthreads : int, optional
+       Threads used to read the headers.  Default is 32.
+
+    Returns
+    -------
+    chk3d : numpy structured array
+       One row per exposure.
+
+    """
+    from concurrent.futures import ThreadPoolExecutor
 
     if logger is None:
         logger = dln.basiclogger()
-
-    db = apogeedb.DBSession()  # open db session
 
     if verbose==True:
         logger.info('')
@@ -471,57 +567,62 @@ def check_ap3d(expinfo,pbskey,apred=None,telescope=None,verbose=False,logger=Non
         logger.info('=================')
 
     load = apload.ApLoad(apred=apred,telescope=telescope)
-
+    nexp = len(expinfo)
     if verbose:
         logger.info('')
-        logger.info('%d exposures' % len(expinfo))
-        logger.info(' NUM         SUCCESS')
+        logger.info('%d exposures' % nexp)
+        logger.info(' NUM         SUCCESS   QAMASK')
 
-    # Loop over the stars
-    nexp = len(expinfo)
-
-    dtype = np.dtype([('exposure_pk',int),('planfile',(str,300)),('apred_vers',(str,20)),('v_apred',(str,50)),
-                      ('instrument',(str,20)),('telescope',(str,10)),('platetype',(str,50)),('mjd',int),
-                      ('plate',int),('configid',(str,20)),('designid',(str,20)),('fieldid',(str,20)),
-                      ('proctype',(str,30)),('pbskey',(str,50)),('checktime',(str,100)),
-                      ('num',int),('success',bool)])
-    chk3d = np.zeros(nexp,dtype=dtype)
+    chk3d = np.zeros(nexp,dtype=AP3D_STATUS_DTYPE)
     chk3d['apred_vers'] = apred
     chk3d['telescope'] = telescope
     chk3d['pbskey'] = pbskey
     chk3d['proctype'] = 'AP3D'
     chk3d['success'] = False
+    chk3d['qa_mask'] = None
+    chk3d['qa_flux'] = None
+    chk3d['qa_okay'] = None
+    if nexp==0:
+        return chk3d
     chips = ['a','b','c']
+    allfiles = []
     for i,num in enumerate(expinfo['num']):
-        chk3d['exposure_pk'] = expinfo['pk'][i]
+        num = int(num)
+        chk3d['exposure_pk'][i] = expinfo['pk'][i]
         chk3d['num'][i] = num
         mjd = int(load.cmjd(num))
+        chk3d['mjd'][i] = mjd
         outfile = load.filename('2D',num=num,mjd=mjd)
-        outfiles = [outfile.replace('2D-','2D-'+ch+'-') for ch in chips]
-        planfile = os.path.dirname(outfile)+'/logs/'+os.path.basename(outfile)
-        planfile = outfile.replace('2D','3DPlan').replace('.fits','.yaml')
-        chk3d['planfile'][i] = planfile
-        outinfo = info.file_status(outfiles)
-        if outinfo['okay'][0]:
-            head = fits.getheader(outfiles[0])
-            chk3d['v_apred'][i] = head.get('V_APRED')
-            head = fits.getheader(outfiles[0])
-            chk3d['v_apred'][i] = head.get('V_APRED')
-            head = fits.getheader(outfiles[0])
-            chk3d['v_apred'][i] = head.get('V_APRED')
-            head = fits.getheader(outfiles[0])
-            chk3d['v_apred'][i] = head.get('V_APRED')
-        chk3d['checktime'][i] = str(datetime.now())
-        chk3d['success'][i] = np.sum(outinfo['exists'])==3
+        allfiles.append([outfile.replace('2D-','2D-'+ch+'-') for ch in chips])
+        chk3d['planfile'][i] = outfile.replace('2D','3DPlan').replace('.fits','.yaml')
 
+    with ThreadPoolExecutor(max_workers=max(1,min(nthreads,nexp))) as pool:
+        results = list(pool.map(lambda args: _ap3d_status_one(args[0],args[1],apred,telescope),
+                                zip([int(n) for n in expinfo['num']],allfiles)))
+    checktime = str(datetime.now())
+    for i,(success,v_apred,mask,flux) in enumerate(results):
+        chk3d['success'][i] = success
+        chk3d['v_apred'][i] = v_apred
+        chk3d['checktime'][i] = checktime
+        if mask is not None:
+            chk3d['qa_mask'][i] = int(mask)
+            chk3d['qa_okay'][i] = bool(mask==0)
+        if flux is not None and np.isfinite(flux):
+            chk3d['qa_flux'][i] = float(flux)
         if verbose:
-            logger.info('%5d %20s %9s' % (i+1,num,chk3d['success'][i]))
+            logger.info('%5d %20s %9s %8s' % (i+1,chk3d['num'][i],chk3d['success'][i],str(chk3d['qa_mask'][i])))
     success, = np.where(chk3d['success']==True)
     logger.info('%d/%d succeeded' % (len(success),nexp))
     
     # Insert into the database
-    db.ingest('exposure_status',chk3d)
-    db.close()        
+    closedb = db is None
+    if db is None:
+        db = apogeedb.DBSession()  # open db session
+    try:
+        ingest_ap3d_status(db,chk3d,logger=logger)
+    finally:
+        if closedb:
+            db.close()
 
     return chk3d
 
@@ -2950,6 +3051,23 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
     return chkmaster
     
     
+def _merge_ap3d_status(expinfo,gathered,pbskey,apred,telescope,logger=None):
+    """
+    Combine the gathered AP3D rows into expinfo order.  Exposures with no
+    row (a gather call failed) are checked and loaded now.
+    """
+    if logger is None:
+        logger = dln.basiclogger()
+    rows = np.hstack(gathered) if len(gathered)>0 else np.zeros(0,dtype=AP3D_STATUS_DTYPE)
+    missing = np.isin(expinfo['num'],rows['num'])==False
+    if np.sum(missing)>0:
+        logger.info(str(np.sum(missing))+' exposures not gathered; checking them now')
+        rows = np.hstack([rows,check_ap3d(expinfo[missing],pbskey,apred,telescope,logger=logger)])
+    # one row per exposure (the last one), in expinfo order
+    index = {int(n):i for i,n in enumerate(rows['num'])}
+    return rows[[index[int(n)] for n in expinfo['num']]]
+
+
 def runap3d(load,mjds,slurmpars,clobber=False,logger=None,inputlist=None,sparsegrid=None):
     """
     Run AP3D on all exposures for a list of MJDs.
@@ -3101,12 +3219,24 @@ def runap3d(load,mjds,slurmpars,clobber=False,logger=None,inputlist=None,sparseg
             #queue.append(cmd1,outfile=logfile1,errfile=logfile1.replace('.log','.err'))
         logger.info('Running AP3D on '+str(ntorun)+' exposures')
         key,jobid = slrm.submit(tasks,label='ap3d',verbose=True,logger=logger,**slurmpars1)
-        slrm.queue_wait('ap3d',key,jobid,sleeptime=60,verbose=True,logger=logger) # wait for jobs to complete  
-        #queue.commit(hard=True,submit=True)
-        #logger.info('PBS key is '+queue.key)
-        #queue_wait(queue,sleeptime=60,verbose=True,logger=logger)  # wait for jobs to complete
-        # This should check if the ap3d ran okay and puts the status in the database
-        chk3d = check_ap3d(expinfo,key,apred,telescope,verbose=False,logger=logger)
+        # Streaming gather: load the finished exposures' status and QA into
+        #  the database while the tasks run (task ID i is tasks row i-1)
+        db = apogeedb.DBSession()
+        gathered = []
+        def on_progress(taskids):
+            sub = expinfo[torun[np.array(taskids,int)-1]]
+            gathered.append(check_ap3d(sub,key,apred,telescope,verbose=False,logger=logger,db=db))
+        try:
+            slrm.queue_wait('ap3d',key,jobid,sleeptime=60,verbose=True,logger=logger,
+                            on_progress=on_progress,progress_interval=300) # wait for jobs to complete
+            # The exposures that were not run (outputs existed already)
+            notrun, = np.where(do3d==False)
+            if len(notrun)>0:
+                gathered.append(check_ap3d(expinfo[notrun],key,apred,telescope,verbose=False,
+                                           logger=logger,db=db))
+        finally:
+            db.close()
+        chk3d = _merge_ap3d_status(expinfo,gathered,key,apred,telescope,logger=logger)
     else:
         chk3d = None
         logger.info('No exposures need AP3D processing')

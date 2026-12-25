@@ -6,6 +6,7 @@ import shutil
 from glob import glob
 import pdb
 import time
+import traceback
 
 from dlnpyutils import utils as dln
 from . import apload
@@ -151,9 +152,48 @@ def status(label,key,jobid,username=None):
     percent = 100*ncomplete/ntasks
     return noderunning,taskrunning,percent
     
-def queue_wait(label,key,jobid,sleeptime=60,logger=None,verbose=True):
+def _call_progress(on_progress,taskids,logger):
+    """ Call an on_progress callback; log and carry on if it raises."""
+    if len(taskids)==0:
+        return
+    try:
+        on_progress(sorted(taskids))
+    except Exception:
+        logger.info('on_progress callback failed:\n'+traceback.format_exc())
+
+
+def queue_wait(label,key,jobid,sleeptime=60,logger=None,verbose=True,
+               on_progress=None,progress_interval=300):
     """
     Wait until the job is done
+
+    Parameters
+    ----------
+    label : str
+       Job label.
+    key : str
+       Job key (from submit()).
+    jobid : str
+       Slurm job ID.
+    sleeptime : float, optional
+       Seconds between status checks.  Default is 60.
+    logger : logger, optional
+       Logging object.
+    verbose : bool, optional
+       Log the progress.  Default is True.
+    on_progress : function, optional
+       Called as on_progress(taskids) with the task IDs (1..ntasks, the
+         row order of the tasks table given to submit(), plus one) that
+         completed since the last call, at most every progress_interval
+         seconds.  After the job ends it is called once more with every
+         task not yet passed on, including tasks that never logged
+         "Completed" (killed, timed out, out of memory).  "Completed" means
+         the task ended, not that it succeeded.  Each task ID is passed on
+         exactly once.  If the callback raises an error, it is logged and
+         the wait carries on.
+    progress_interval : float, optional
+       Minimum seconds between on_progress calls.  Default is 300.
+
     """
 
     if logger is None:
@@ -175,6 +215,9 @@ def queue_wait(label,key,jobid,sleeptime=60,logger=None,verbose=True):
     # While loop
     done = False
     count = 0
+    passed = set()       # task IDs already given to on_progress
+    pending = set()      # completed but not yet given
+    lastcall = time.time()
     while (done==False):
         time.sleep(sleeptime)
         # Check that state
@@ -183,6 +226,15 @@ def queue_wait(label,key,jobid,sleeptime=60,logger=None,verbose=True):
         tstatus = taskstatus(label,key)
         ncomplete = len(tstatus)
         nleft = ntasks-ncomplete
+        # Stream the newly completed tasks to the callback
+        if on_progress is not None:
+            if ncomplete>0:
+                pending |= set(int(t) for t in tstatus['task']) - passed
+            if len(pending)>0 and time.time()-lastcall >= progress_interval:
+                _call_progress(on_progress,pending,logger)
+                passed |= pending
+                pending = set()
+                lastcall = time.time()
         if noderunning is not None:
             # Check if the slurm job is still running
             state = slurmstatus(label,jobid)
@@ -203,6 +255,10 @@ def queue_wait(label,key,jobid,sleeptime=60,logger=None,verbose=True):
         #  if the slurm job was canceled then we need to stop even if some tasks are not done yet
         if noderunning==0 or taskrunning==0 or nleft==0:
             done = True
+
+    # Final call with every task not passed on yet (incl. never "Completed")
+    if on_progress is not None:
+        _call_progress(on_progress,set(range(1,ntasks+1))-passed,logger)
 
     # Check Slurm exit status for failure
     # Slurm exit codes:

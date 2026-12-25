@@ -1646,6 +1646,7 @@ def process_file(
     max_read: int | None = None,
     verbose: bool = False,
     debug: bool = False,
+    header_cards: Callable[[ProcessResult], Mapping[str, Any]] | None = None,
     **options: Any,
 ) -> ProcessResult:
     """Reduce a raw APOGEE ramp and write an ``ap2D`` FITS product.
@@ -1659,6 +1660,11 @@ def process_file(
     With ``verbose=True``, messages contain UTC timestamps and cumulative
     elapsed times. The final time includes calibration I/O, APZ decompression,
     numerical processing, and output writing.
+
+    ``header_cards``, if given, is called with the reduced result before it
+    is written; the cards it returns (keyword -> value or (value, comment))
+    are added to the primary header. The nightly ``ap3d`` uses it to write
+    the exposure QA check (``QAMASK``, ``QAFLUX``) into the chip-b header.
     """
 
     started = perf_counter()
@@ -1719,6 +1725,9 @@ def process_file(
                            nfowler=int(options.get("nfowler", 10)),
                            fix_cosmic_rays=bool(options.get("fix_cosmic_rays", True)),
                            fix_saturation=bool(options.get("fix_saturation", True)))
+    if header_cards is not None:
+        for keyword, value in header_cards(result).items():
+            result.header[keyword] = value
     if verbose:
         _log(f"Writing ap2D product: {output}", started)
     write_ap2d(output, result, overwrite=overwrite)
@@ -1964,6 +1973,43 @@ def _flavor_options(flavor: str, *, single_plate: bool = False) -> dict[str, Any
     raise ValueError(f"Unsupported AP3D exposure flavor {flavor!r}")
 
 
+def _qa_header_hook(
+    number: int,
+    apred: str,
+    telescope: str,
+    verbose: bool = False,
+) -> Callable[[ProcessResult], dict[str, Any]]:
+    """Return a ``header_cards`` hook that runs the exposure QA check.
+
+    The check (:func:`apogee_drp.plan.check.check_exposure`) uses the chip-b
+    flux image as it is written (float32, non-finite values set to zero), so
+    the result equals the check run later on the file. A failure is logged
+    and writes no cards; the 3d driver's gather then runs the check on the
+    file.
+    """
+
+    def hook(result: ProcessResult) -> dict[str, Any]:
+        try:
+            from apogee_drp.plan import check
+
+            image = np.nan_to_num(result.flux, nan=0.0, posinf=0.0,
+                                  neginf=0.0).astype(np.float32)
+            out = check.check_exposure(number, apred, telescope, im=image,
+                                       head=result.header)
+            if out["mask"] is None:
+                if verbose:
+                    _log(f"QA check: exposure type {out['exptype']!r} not known")
+                return {}
+            if verbose:
+                _log(f"QA check: QAMASK={out['mask']} QAFLUX={out['flux']}")
+            return check.qa_header_cards(out["mask"], out["flux"])
+        except Exception as exc:  # the QA check must not fail ap3d
+            _log(f"QA check failed for {number:08d}: {exc}")
+            return {}
+
+    return hook
+
+
 def ap3d(
     planfiles: str | Path | Sequence[str | Path],
     *,
@@ -1977,6 +2023,7 @@ def ap3d(
     plan_loader: Callable[..., Mapping[str, Any]] | None = None,
     load_factory: Callable[..., Any] | None = None,
     calibration_builder: Callable[..., Any] | None = None,
+    qa: bool = True,
     **process_options: Any,
 ) -> list[PlanProcessRecord]:
     """Process all exposures and detector chips in APOGEE plan files.
@@ -2008,6 +2055,9 @@ def ap3d(
     continue_on_error
         Record failed chips and continue. By default, the first failure is
         raised immediately.
+    qa
+        Run the exposure QA check on chip b and write ``QAMASK``/``QAFLUX``
+        into its ap2D header (default True).
     process_options
         Explicit numerical options forwarded to :func:`process_file`; these
         override the flavor defaults and plan settings.
@@ -2167,10 +2217,13 @@ def ap3d(
                     and (plan_q3fix or 56_930 < mjd < 57_600)
                 )
                 max_read = chip_settings.pop("max_read", None)
+                hook = (_qa_header_hook(number, apred, telescope, verbose)
+                        if qa and chip == "b" else None)
                 try:
                     process_file(raw_file,output_file,overwrite=clobber,
                                  max_read=max_read,verbose=verbose,
-                                 debug=debug,**calibration_files,**chip_settings)
+                                 debug=debug,header_cards=hook,
+                                 **calibration_files,**chip_settings)
                     if verbose:
                         _log(" ")
                 except Exception as exc:
