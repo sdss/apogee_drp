@@ -14,7 +14,8 @@ from ...utils import provenance
 from ...utils.bitmask import PixelBitMask
 from ...utils import numerics
 from .. import ap3d
-from .utils import product_build_lock,nan_uniform_filter,safe_divide
+from ...utils.numerics import nan_uniform_filter, safe_divide
+from .utils import product_build_lock
 from .flathtml import flathtml
 from .flatplot import flatplot
 

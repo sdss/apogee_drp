@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.interpolate import LinearNDInterpolator
 
-from .robust_slope import robust_slope
+from ...utils.numerics import robust_slope
 
 
 def flatsmooth(

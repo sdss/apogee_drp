@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from apogee_drp.apred.cal import utils as cal_utils
+from apogee_drp.utils import numerics
 
 # NumPy 2 moved AxisError to numpy.exceptions
 AxisError = getattr(getattr(np, "exceptions", None), "AxisError", None) or np.AxisError
@@ -454,12 +455,12 @@ class TestProductBuildLock:
 def test_nan_uniform_filter_ignores_bad_pixels():
     image = np.ones((9, 9))
     image[4, 4] = np.nan
-    smoothed = cal_utils.nan_uniform_filter(image, 3)
+    smoothed = numerics.nan_uniform_filter(image, 3)
     np.testing.assert_allclose(smoothed, 1)
 
 
 def test_safe_divide_marks_invalid_values():
-    result = cal_utils.safe_divide([2, 2, np.nan], [2, 0, 1])
+    result = numerics.safe_divide([2, 2, np.nan], [2, 0, 1])
     assert result[0] == 1
     assert np.isnan(result[1:]).all()
 
@@ -475,7 +476,7 @@ def test_robust_polyfit_recovers_polynomial_with_outlier():
 
     y[20] += 100.0
 
-    coefficients = cal_utils.robust_polyfit(x, y, degree=2)
+    coefficients = numerics.robust_polyfit(x, y, degree=2)
 
     assert np.allclose(coefficients, expected, atol=1e-10)
 
@@ -489,7 +490,7 @@ def test_robust_polyfit_ignores_nonfinite_values():
     y[7] = np.nan
     y[12] = np.inf
 
-    coefficients = cal_utils.robust_polyfit(x, y, degree=1)
+    coefficients = numerics.robust_polyfit(x, y, degree=1)
 
     assert np.allclose(coefficients, expected, atol=1e-10)
 
@@ -501,7 +502,7 @@ def test_robust_polyfit_does_not_modify_inputs():
     original_x = x.copy()
     original_y = y.copy()
 
-    cal_utils.robust_polyfit(x, y, degree=1)
+    numerics.robust_polyfit(x, y, degree=1)
 
     assert np.array_equal(x, original_x)
     assert np.array_equal(y, original_y)
@@ -511,7 +512,7 @@ def test_robust_polyfit_returns_increasing_coefficient_order():
     x = np.linspace(-3.0, 3.0, 31)
     y = 4.0 - 2.0 * x + 3.0 * x**2
 
-    coefficients = cal_utils.robust_polyfit(x, y, degree=2)
+    coefficients = numerics.robust_polyfit(x, y, degree=2)
 
     assert np.allclose(coefficients, [4.0, -2.0, 3.0])
 
@@ -520,26 +521,26 @@ def test_robust_polyfit_allows_zero_iterations():
     x = np.linspace(-1.0, 1.0, 10)
     y = 1.0 + 2.0 * x
 
-    coefficients = cal_utils.robust_polyfit(x, y, degree=1, maxiter=0)
+    coefficients = numerics.robust_polyfit(x, y, degree=1, maxiter=0)
 
     assert np.allclose(coefficients, [1.0, 2.0])
 
 
 def test_robust_polyfit_rejects_mismatched_shapes():
     with pytest.raises(ValueError, match="same shape"):
-        cal_utils.robust_polyfit([1, 2, 3], [1, 2], degree=1)
+        numerics.robust_polyfit([1, 2, 3], [1, 2], degree=1)
 
 
 @pytest.mark.parametrize("degree", [-1, 1.5, True])
 def test_robust_polyfit_rejects_invalid_degree(degree):
     with pytest.raises(ValueError, match="degree"):
-        cal_utils.robust_polyfit([0, 1, 2], [0, 1, 2], degree=degree)
+        numerics.robust_polyfit([0, 1, 2], [0, 1, 2], degree=degree)
 
 
 @pytest.mark.parametrize("maxiter", [-1, 1.5, True])
 def test_robust_polyfit_rejects_invalid_maxiter(maxiter):
     with pytest.raises(ValueError, match="maxiter"):
-        cal_utils.robust_polyfit(
+        numerics.robust_polyfit(
             [0, 1, 2],
             [0, 1, 2],
             degree=1,
@@ -550,7 +551,7 @@ def test_robust_polyfit_rejects_invalid_maxiter(maxiter):
 @pytest.mark.parametrize("clip", [0, -1, np.nan, np.inf])
 def test_robust_polyfit_rejects_invalid_clip(clip):
     with pytest.raises(ValueError, match="clip"):
-        cal_utils.robust_polyfit(
+        numerics.robust_polyfit(
             [0, 1, 2],
             [0, 1, 2],
             degree=1,
@@ -563,7 +564,7 @@ def test_robust_polyfit_requires_enough_finite_points():
     y = np.array([1.0, 2.0, 3.0])
 
     with pytest.raises(ValueError, match="too few finite points"):
-        cal_utils.robust_polyfit(x, y, degree=2)
+        numerics.robust_polyfit(x, y, degree=2)
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +574,7 @@ def test_robust_polyfit_requires_enough_finite_points():
 def test_running_nanmedian_one_dimensional():
     values = np.array([1.0, np.nan, 3.0])
 
-    result = cal_utils.running_nanmedian(values, width=3)
+    result = numerics.running_nanmedian(values, width=3)
 
     assert np.allclose(result, [1.0, 2.0, 3.0])
 
@@ -581,7 +582,7 @@ def test_running_nanmedian_one_dimensional():
 def test_running_nanmedian_preserves_shape():
     values = np.arange(24.0).reshape(2, 3, 4)
 
-    result = cal_utils.running_nanmedian(values, width=3, axis=1)
+    result = numerics.running_nanmedian(values, width=3, axis=1)
 
     assert result.shape == values.shape
 
@@ -593,7 +594,7 @@ def test_running_nanmedian_runs_along_axis_zero():
         [3.0, 30.0],
     ])
 
-    result = cal_utils.running_nanmedian(values, width=3, axis=0)
+    result = numerics.running_nanmedian(values, width=3, axis=0)
 
     expected = np.array([
         [1.0, 10.0],
@@ -609,7 +610,7 @@ def test_running_nanmedian_runs_along_axis_one():
         [10.0, 20.0, 30.0],
     ])
 
-    result = cal_utils.running_nanmedian(values, width=3, axis=1)
+    result = numerics.running_nanmedian(values, width=3, axis=1)
 
     expected = np.array([
         [1.0, 3.0, 3.0],
@@ -624,8 +625,8 @@ def test_running_nanmedian_accepts_negative_axis():
         [10.0, 20.0, 30.0],
     ])
 
-    positive = cal_utils.running_nanmedian(values, width=3, axis=1)
-    negative = cal_utils.running_nanmedian(values, width=3, axis=-1)
+    positive = numerics.running_nanmedian(values, width=3, axis=1)
+    negative = numerics.running_nanmedian(values, width=3, axis=-1)
 
     assert np.array_equal(positive, negative)
 
@@ -633,7 +634,7 @@ def test_running_nanmedian_accepts_negative_axis():
 def test_running_nanmedian_width_one_returns_copy():
     values = np.array([1.0, np.nan, 3.0])
 
-    result = cal_utils.running_nanmedian(values, width=1)
+    result = numerics.running_nanmedian(values, width=1)
 
     assert np.array_equal(result, values, equal_nan=True)
     assert result is not values
@@ -642,7 +643,7 @@ def test_running_nanmedian_width_one_returns_copy():
 def test_running_nanmedian_all_nan_window_remains_nan():
     values = np.array([np.nan, np.nan, np.nan])
 
-    result = cal_utils.running_nanmedian(values, width=3)
+    result = numerics.running_nanmedian(values, width=3)
 
     assert np.all(np.isnan(result))
 
@@ -651,7 +652,7 @@ def test_running_nanmedian_does_not_modify_input():
     values = np.array([1.0, np.nan, 3.0])
     original = values.copy()
 
-    cal_utils.running_nanmedian(values, width=3)
+    numerics.running_nanmedian(values, width=3)
 
     assert np.array_equal(values, original, equal_nan=True)
 
@@ -659,17 +660,17 @@ def test_running_nanmedian_does_not_modify_input():
 @pytest.mark.parametrize("width", [0, -1, 1.5, True])
 def test_running_nanmedian_rejects_invalid_width(width):
     with pytest.raises(ValueError, match="width"):
-        cal_utils.running_nanmedian([1.0, 2.0, 3.0], width=width)
+        numerics.running_nanmedian([1.0, 2.0, 3.0], width=width)
 
 
 def test_running_nanmedian_rejects_scalar():
     with pytest.raises(ValueError, match="at least one dimension"):
-        cal_utils.running_nanmedian(1.0, width=3)
+        numerics.running_nanmedian(1.0, width=3)
 
 
 def test_running_nanmedian_rejects_invalid_axis():
     with pytest.raises(AxisError):
-        cal_utils.running_nanmedian([1.0, 2.0], width=3, axis=1)
+        numerics.running_nanmedian([1.0, 2.0], width=3, axis=1)
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +680,7 @@ def test_running_nanmedian_rejects_invalid_axis():
 def test_interpolate_nonfinite_one_dimensional():
     values = np.array([np.nan, 1.0, np.nan, 3.0, np.nan])
 
-    result = cal_utils.interpolate_nonfinite(values)
+    result = numerics.interpolate_nonfinite(values)
 
     assert np.allclose(result, [1.0, 1.0, 2.0, 3.0, 3.0])
 
@@ -687,7 +688,7 @@ def test_interpolate_nonfinite_one_dimensional():
 def test_interpolate_nonfinite_replaces_infinities():
     values = np.array([1.0, np.inf, 3.0, -np.inf, 5.0])
 
-    result = cal_utils.interpolate_nonfinite(values)
+    result = numerics.interpolate_nonfinite(values)
 
     assert np.allclose(result, [1.0, 2.0, 3.0, 4.0, 5.0])
 
@@ -699,7 +700,7 @@ def test_interpolate_nonfinite_runs_along_axis_zero():
         [3.0, np.nan],
     ])
 
-    result = cal_utils.interpolate_nonfinite(values, axis=0)
+    result = numerics.interpolate_nonfinite(values, axis=0)
 
     expected = np.array([
         [1.0, 2.0],
@@ -715,7 +716,7 @@ def test_interpolate_nonfinite_runs_along_axis_one():
         [np.nan, 5.0, np.nan],
     ])
 
-    result = cal_utils.interpolate_nonfinite(values, axis=1)
+    result = numerics.interpolate_nonfinite(values, axis=1)
 
     expected = np.array([
         [1.0, 2.0, 3.0],
@@ -730,8 +731,8 @@ def test_interpolate_nonfinite_accepts_negative_axis():
         [4.0, np.nan, 6.0],
     ])
 
-    positive = cal_utils.interpolate_nonfinite(values, axis=1)
-    negative = cal_utils.interpolate_nonfinite(values, axis=-1)
+    positive = numerics.interpolate_nonfinite(values, axis=1)
+    negative = numerics.interpolate_nonfinite(values, axis=-1)
 
     assert np.array_equal(positive, negative)
 
@@ -743,7 +744,7 @@ def test_interpolate_nonfinite_leaves_all_nonfinite_vector_unchanged():
         [3.0, -np.inf],
     ])
 
-    result = cal_utils.interpolate_nonfinite(values, axis=0)
+    result = numerics.interpolate_nonfinite(values, axis=0)
 
     assert np.allclose(result[:, 0], [1.0, 2.0, 3.0])
     assert np.isnan(result[0, 1])
@@ -755,7 +756,7 @@ def test_interpolate_nonfinite_does_not_modify_input():
     values = np.array([1.0, np.nan, 3.0])
     original = values.copy()
 
-    cal_utils.interpolate_nonfinite(values)
+    numerics.interpolate_nonfinite(values)
 
     assert np.array_equal(values, original, equal_nan=True)
 
@@ -763,7 +764,7 @@ def test_interpolate_nonfinite_does_not_modify_input():
 def test_interpolate_nonfinite_converts_integer_input_to_float():
     values = np.array([1, 2, 3], dtype=int)
 
-    result = cal_utils.interpolate_nonfinite(values)
+    result = numerics.interpolate_nonfinite(values)
 
     assert result.dtype.kind == "f"
     assert np.allclose(result, values)
@@ -771,9 +772,9 @@ def test_interpolate_nonfinite_converts_integer_input_to_float():
 
 def test_interpolate_nonfinite_rejects_scalar():
     with pytest.raises(ValueError, match="at least one dimension"):
-        cal_utils.interpolate_nonfinite(1.0)
+        numerics.interpolate_nonfinite(1.0)
 
 
 def test_interpolate_nonfinite_rejects_invalid_axis():
     with pytest.raises(AxisError):
-        cal_utils.interpolate_nonfinite([1.0, np.nan], axis=1)
+        numerics.interpolate_nonfinite([1.0, np.nan], axis=1)

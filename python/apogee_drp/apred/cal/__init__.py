@@ -2,12 +2,12 @@
 
 Major calibration builders remain in their own modules.  Smaller routines are
 organized by purpose in :mod:`index`, :mod:`detector`, :mod:`diagnostics`, and
-:mod:`utils`.
+:mod:`utils`.  Generic numerics are in :mod:`apogee_drp.utils.numerics`.
 """
 
 from .detector import aplincorr
 from .index import getcal, getnums, readcal, readcalstr
-from .utils import flatsmooth, robust_slope
+from .flatsmooth import flatsmooth
 
 
 __all__ = [
@@ -17,5 +17,4 @@ __all__ = [
     "getnums",
     "readcal",
     "readcalstr",
-    "robust_slope",
 ]

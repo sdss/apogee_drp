@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 
 from apogee_drp.apred.cal.index import readcalstr
-from apogee_drp.apred.cal.utils import flatsmooth, robust_slope
+from apogee_drp.apred.cal.flatsmooth import flatsmooth
+from apogee_drp.utils.numerics import robust_slope
 
 
 def _records(rows):

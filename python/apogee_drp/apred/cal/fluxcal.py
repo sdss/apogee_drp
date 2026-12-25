@@ -30,8 +30,10 @@ from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import numerics
 from ..process import process
-from .utils import (product_build_lock,robust_polyfit,running_nanmedian,
-                    interpolate_nonfinite,planck)
+from ...utils.numerics import (robust_polyfit, running_nanmedian,
+                               interpolate_nonfinite)
+from ...utils.spectra import planck
+from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
 __all__ = [

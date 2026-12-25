@@ -81,3 +81,36 @@ def airtovac(wave_air) :
 
         vac[g] = air[g]*fact              #Convert Wavelength
     return vac
+
+
+def planck(wavelength, temperature):
+    """Planck blackbody spectrum per unit wavelength, without constants.
+
+    Returns 1 / (lambda**5 * (exp(hc / (lambda k T)) - 1)), with lambda
+    in meters: proportional to B_lambda(T).  Only ratios are meaningful.
+
+    Parameters
+    ----------
+    wavelength : array-like
+        Wavelengths in Angstroms, all positive.
+    temperature : float
+        Temperature in K, positive.
+
+    Returns
+    -------
+    spectrum : ndarray of float
+        Same shape as ``wavelength``.
+
+    Raises
+    ------
+    ValueError
+        If any wavelength or the temperature is <= 0.
+    """
+    wavelength = np.asarray(wavelength, float)
+    if temperature <= 0 or np.any(wavelength <= 0):
+        raise ValueError("wavelength and temperature must be positive")
+    meters = wavelength * 1e-10
+    exponent = 1.438776877e-2 / (meters * float(temperature))
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        spectrum = 1.0 / (meters ** 5 * np.expm1(exponent))
+    return spectrum

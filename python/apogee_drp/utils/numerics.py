@@ -24,11 +24,12 @@ Conventions
 from __future__ import annotations
 
 import functools
+import warnings
 from typing import Any, Sequence
 
 import numpy as np
 from numpy.lib.stride_tricks import as_strided
-from scipy.ndimage import median_filter, uniform_filter1d
+from scipy.ndimage import median_filter, uniform_filter, uniform_filter1d
 
 
 # Factor that turns a median absolute deviation into a Gaussian sigma, as
@@ -816,6 +817,249 @@ def idl_robust_poly_fit(x, y, degree, maxiter=25):
     return coefficients
 
 
+def robust_slope(x, y):
+    """Estimate the slope of y vs. x, insensitive to outliers.
+
+    Python version of IDL ``robust_slope.pro`` (kept as is, rather than
+    swapped for another robust estimator).  The points are sorted by x and
+    the medians (x1, y1) of the lowest quarter and (x4, y4) of the highest
+    quarter are found.  The slope is the median of the slopes from (x1, y1)
+    to every point in the upper half and from (x4, y4) to every point in
+    the lower half.
+
+    Parameters
+    ----------
+    x, y : array-like
+        Data, same number of values (any shape; flattened).  Nonfinite
+        pairs are ignored.  At least 4 finite pairs are needed.
+
+    Returns
+    -------
+    slope : float
+        The slope, or NaN if no finite slope could be formed.
+
+    Raises
+    ------
+    ValueError
+        If ``x`` and ``y`` differ in size or have fewer than 4 finite
+        pairs.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> x = np.arange(20.0)
+    >>> y = 2 * x + 1
+    >>> y[5] = 100.0                  # one outlier
+    >>> robust_slope(x, y)
+    2.0
+    """
+    xx = np.asarray(x, dtype=float).ravel()
+    yy = np.asarray(y, dtype=float).ravel()
+    if xx.size != yy.size:
+        raise ValueError("x and y must contain the same number of values")
+    good = np.isfinite(xx) & np.isfinite(yy)
+    xx, yy = xx[good], yy[good]
+    if xx.size < 4:
+        raise ValueError("robust_slope requires at least four finite points")
+
+    order = np.argsort(xx, kind="stable")
+    n = xx.size
+    half, quarter = n // 2, n // 4
+    first = order[:quarter]
+    fourth = order[n - quarter - 1 :]
+    x1, y1 = np.median(xx[first]), np.median(yy[first])
+    x4, y4 = np.median(xx[fourth]), np.median(yy[fourth])
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        slope34 = (yy[order[half:]] - y1) / (xx[order[half:]] - x1)
+        slope12 = (yy[order[:half]] - y4) / (xx[order[:half]] - x4)
+    slopes = np.concatenate((slope12, slope34))
+    slopes = slopes[np.isfinite(slopes)]
+    return float(np.median(slopes)) if slopes.size else np.nan
+
+
+def nan_uniform_filter(array, size):
+    """Boxcar-smooth an array, ignoring nonfinite values.
+
+    Each output value is the mean of the finite values in the box around
+    it (edges use the nearest value).  Where the box has no finite values
+    the result is NaN.
+
+    Parameters
+    ----------
+    array : array-like
+        Input array, any number of dimensions.
+    size : int or sequence of int
+        Box size, for all axes or per axis.
+
+    Returns
+    -------
+    smoothed : ndarray of float
+        Same shape as ``array``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> nan_uniform_filter(np.array([1.0, np.nan, 3.0]), 3)
+    array([1., 2., 3.])
+    """
+    array = np.asarray(array, dtype=float)
+    finite = np.isfinite(array)
+
+    values = uniform_filter(
+        np.where(finite, array, 0.0),
+        size=size,
+        mode="nearest",
+    )
+    weights = uniform_filter(
+        finite.astype(float),
+        size=size,
+        mode="nearest",
+    )
+
+    output = np.full(array.shape, np.nan, dtype=float)
+    np.divide(values, weights, out=output, where=weights > 0)
+    return output
+
+
+def safe_divide(numerator, denominator):
+    """Divide two arrays, giving NaN where the division is not valid.
+
+    Parameters
+    ----------
+    numerator, denominator : array-like
+        Broadcast against each other.
+
+    Returns
+    -------
+    ratio : ndarray of float
+        numerator / denominator, NaN where either is nonfinite or the
+        denominator is 0.  No warnings are raised.
+
+    Examples
+    --------
+    >>> safe_divide([1.0, 2.0, 3.0], [2.0, 0.0, np.nan])
+    array([0.5, nan, nan])
+    """
+    numerator, denominator = np.broadcast_arrays(
+        np.asarray(numerator, dtype=float),
+        np.asarray(denominator, dtype=float),
+    )
+
+    output = np.full(numerator.shape, np.nan, dtype=float)
+    valid = (
+        np.isfinite(numerator)
+        & np.isfinite(denominator)
+        & (denominator != 0)
+    )
+    np.divide(numerator, denominator, out=output, where=valid)
+    return output
+
+
+def running_nanmedian(values, width, axis=0):
+    """Calculate a running NaN-aware median along one axis.
+
+    The array is padded by replicating its edge values, so the returned
+    array has the same shape as the input.
+
+    Parameters
+    ----------
+    values : array-like
+        Input data.
+    width : int
+        Width of the running window.
+    axis : int, optional
+        Axis along which to calculate the median.
+
+    Returns
+    -------
+    result : numpy.ndarray
+        Running median with the same shape as the input.
+    """
+    data = np.asarray(values, dtype=float)
+
+    if data.ndim == 0:
+        raise ValueError("values must have at least one dimension")
+
+    if isinstance(width, (bool, np.bool_)) or int(width) != width:
+        raise ValueError("width must be a positive integer")
+    width = int(width)
+
+    if width <= 0:
+        raise ValueError("width must be a positive integer")
+
+    axis = np.core.numeric.normalize_axis_index(axis, data.ndim)
+    moved = np.moveaxis(data, axis, 0)
+
+    before = width // 2
+    after = width - 1 - before
+
+    pad_width = [(0, 0)] * moved.ndim
+    pad_width[0] = (before, after)
+    padded = np.pad(moved, pad_width, mode="edge")
+
+    shape = (moved.shape[0],) + moved.shape[1:] + (width,)
+    strides = padded.strides + (padded.strides[0],)
+
+    windows = np.lib.stride_tricks.as_strided(
+        padded,
+        shape=shape,
+        strides=strides,
+        writeable=False,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        result = np.nanmedian(windows, axis=-1)
+
+    return np.moveaxis(result, 0, axis)
+
+
+def interpolate_nonfinite(values, axis=0):
+    """Linearly interpolate nonfinite values along one axis.
+
+    Finite edge values are extended outward. A vector containing no finite
+    values is left unchanged.
+
+    Parameters
+    ----------
+    values : array-like
+        Input data.
+    axis : int, optional
+        Axis along which to interpolate.
+
+    Returns
+    -------
+    result : numpy.ndarray
+        A floating-point copy with nonfinite values interpolated.
+    """
+    result = np.asarray(values, dtype=float).copy()
+
+    if result.ndim == 0:
+        raise ValueError("values must have at least one dimension")
+
+    axis = np.core.numeric.normalize_axis_index(axis, result.ndim)
+    moved = np.moveaxis(result, axis, 0)
+
+    original_shape = moved.shape
+    columns = moved.reshape(original_shape[0], -1)
+    coordinates = np.arange(original_shape[0])
+
+    for column_index in range(columns.shape[1]):
+        column = columns[:, column_index]
+        good = np.isfinite(column)
+
+        if good.any() and not good.all():
+            column[~good] = np.interp(
+                coordinates[~good],
+                coordinates[good],
+                column[good],
+            )
+
+    moved = columns.reshape(original_shape)
+    return np.moveaxis(moved, 0, axis)
+
+
 __all__ = [
     "MAD_TO_SIGMA",
     "median",
@@ -830,4 +1074,9 @@ __all__ = [
     "median_absolute_deviation",
     "robust_polyfit",
     "idl_robust_poly_fit",
+    "robust_slope",
+    "nan_uniform_filter",
+    "safe_divide",
+    "running_nanmedian",
+    "interpolate_nonfinite",
 ]
