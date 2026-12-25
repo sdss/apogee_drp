@@ -1,8 +1,35 @@
-"""Build the APOGEE Littrow-ghost calibration mask.
+"""Build the APOGEE Littrow ghost mask (apLittrow): the Python version of IDL ``mklittrow.pro``.
 
-This is the Python implementation of ``mklittrow.pro``. NumPy images use
-``(y, x)`` ordering, so IDL's ``image[1200:1500, *]`` becomes
-``image[:, 1200:1501]``.
+Light reflected back through the spectrograph makes a faint ghost image
+(the Littrow ghost) on chip b, around columns 1250-1450.  The Littrow mask
+marks the affected pixels so later stages can flag them.  It is measured
+on a bright exposure where every fiber is lit.  ``makecal --littrow <id>``
+calls :func:`build_littrow` with the dark, flat, BPM, sparse and fiber
+calibrations valid on the exposure's MJD.
+
+What :func:`build_littrow` does
+-------------------------------
+1. Builds a PSF calibration from the exposure itself (``build_psf``,
+   averaging 200 columns), which also reduces it to 2D.
+2. Extracts chip b with that PSF (ap2d, empirical-PSF extraction), which
+   gives a model of the image without the ghost.
+3. Subtracts a single scattered-light level, the mean of the medians of a
+   few rows at the bottom and top of the detector
+   (:func:`subtract_scattered_light`).
+4. Finds the ghost (:func:`make_littrow_mask`): in columns 1200-1500 the
+   residual image - model is median filtered (20 pixels), and pixels above
+   ``threshold`` (10) are the ghost; the mask keeps columns 1250-1450.
+5. Writes apLittrow-b-<id>.  With ``keep_auxiliary``, the intermediate
+   files of steps 1-2 are moved next to it.
+
+NumPy images are ``(y, x)``, so IDL's ``image[1200:1500, *]`` is
+``image[:, 1200:1501]`` here.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.littrow import build_littrow
+>>> build_littrow(13400052, apred="daily", telescope="apo25m",   # doctest: +SKIP
+...               darkid=..., flatid=..., bpmid=..., sparseid=..., fiberid=...)
 """
 
 from __future__ import annotations
@@ -74,6 +101,7 @@ def subtract_scattered_light(image, *, x_range=(100, 1948),
     top_region = flux[t0:t1 + 1, x0:x1 + 1]
     if not np.any(np.isfinite(bottom_region)) or not np.any(np.isfinite(top_region)):
         raise ValueError("cannot measure a finite scattered-light level")
+    # One level: the mean of the bottom and top medians
     bottom = np.nanmedian(bottom_region)
     top = np.nanmedian(top_region)
     level = 0.5 * (bottom + top)
@@ -160,6 +188,8 @@ def make_littrow_mask(flux, model, pixel_mask=None, *, threshold=10.0,
     if offset < 0 or offset + output_width > search_width:
         raise ValueError("output_columns must map inside search_columns")
 
+    # Residual image - model in the search columns, bad pixels filled from
+    #  their neighbours, then median filtered: the ghost is what is left
     residual = numerics.fill_nonfinite_nearest(
         image[:, sx0:sx1 + 1] - model[:, sx0:sx1 + 1])
     smoothed = median_filter(residual, size=int(median_width), mode="nearest")
@@ -310,25 +340,31 @@ def build_littrow(frameid, *, apred="daily", telescope="apo25m",
     """
     frameid = int(frameid)
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "littrow", frameid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
         output = outputs[0]
+        # 1. A PSF from the exposure itself (this also reduces it to 2D)
         build_psf(
             frameid, apred=apred, telescope=telescope, darkid=darkid,
             flatid=flatid, bpmid=bpmid, sparseid=sparseid,
             fiberid=fiberid, average=200, clobber=True, unlock=unlock,
             verbose=verbose)
+        # 2. Extract chip b with it: the model image, without the ghost
         _, models = _run_empirical_extraction(
             load, frameid, unlock=unlock, verbose=verbose)
+        # 3. Subtract the scattered-light level from the 2D image
         reduced = load.frame(frameid, chip="b")
         image, scatter_level = subtract_scattered_light(reduced["flux"])
+        # The model of chip b (index 1), from ap2d or its 2Dmodel file
         model = None if models is None else models.get(1)
         if model is None:
             model = fits.getdata(
                 load.filename("2Dmodel", num=frameid, chip="b"), 0)
+        # 4-5. Find the ghost in image - model, and write the mask
         littrow = make_littrow_mask(
             image, model, reduced["mask"], threshold=threshold,
             median_width=median_width)

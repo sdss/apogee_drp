@@ -1,15 +1,44 @@
-"""Build APOGEE relative-flux (apFlux) and response (apResponse) calibrations.
+"""Build the APOGEE flux (apFlux) and response (apResponse) calibrations.
 
-The flux calibration corrects for the different throughput of each fiber
-and for the fiber-to-fiber variation of the spectral response, using a
-dome flat (or quartz/blackbody lamp) exposure in which every fiber sees the
-same light.  The response calibration turns a blackbody-lamp flux
-calibration into an absolute response.
+Python version of IDL ``mkflux.pro``/``apmkfluxcal.pro`` and
+``mkresponse.pro``.  The fibers do not all transmit the same amount of
+light, and their response changes slightly with wavelength.  The flux
+calibration measures both from an exposure where every fiber sees the same
+light (a dome flat, or a quartz or blackbody lamp), so ap1dvisit can
+divide them out.  The response calibration turns a blackbody-lamp flux
+calibration into an absolute response.  ``makecal --flux <id>`` calls
+:func:`build_flux` with the calibrations valid on the exposure's MJD.
 
-:func:`build_flux` and :func:`build_response` are the entry points; the
-array work is in :func:`make_reference_spectra` and
-:func:`make_flux_calibrations`.  Spectra here are ordered (pixel, fiber),
-as in IDL.
+What :func:`build_flux` does
+----------------------------
+1. Reduces the exposure to 1D (``process``: ap3d and ap2d, extracted with
+   the given PSF or model PSF; no wavelengths are needed).
+2. Makes the reference spectrum, the light every fiber should see
+   (:func:`make_reference_spectra`): for a blackbody, a Planck function;
+   otherwise the median over fibers of the median-filtered spectra,
+   smoothed with a 4th-order polynomial across the three chips.
+3. Makes the flux calibration (:func:`make_flux_calibrations`): each
+   fiber divided by the reference, with dead, FPI and Littrow-affected
+   pixels repaired, filtered and smoothed; and each fiber's throughput,
+   the median of its ratio relative to the median fiber.
+4. Writes apFlux-<chip>-<id> (the correction, the throughput and the
+   reference spectra).
+5. With ``temp``, also builds the response (:func:`build_response`).
+
+What :func:`build_response` does
+--------------------------------
+From an existing flux calibration of a blackbody exposure and a wavelength
+solution: response = Planck(wavelength, temp) / reference spectrum,
+normalized at the centre of chip b, written to apResponse-<chip>-<id>.
+
+Spectra here are ordered (pixel, fiber), as in IDL; ap1D files are
+(fiber, pixel) and are transposed on reading and writing.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.fluxcal import build_flux
+>>> build_flux(58190015, apred="daily", telescope="apo25m",   # doctest: +SKIP
+...            darkid=..., flatid=..., modelpsf=..., littrowid=...)
 """
 
 from __future__ import annotations
@@ -471,6 +500,8 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
         raise ValueError("ims must contain at least one exposure")
     fluxid = frames[0]
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it.  The
+    #  response (with temp) is still made from an existing flux cal.
     with product_build_lock(
         load, "flux", fluxid, clobber=clobber, unlock=unlock,
         verbose=verbose,
@@ -485,11 +516,13 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
             raise RuntimeError(
                 f"Flux product {fluxid} resolved to {len(outputs)} files; "
                 f"expected {len(CHIPS)}")
+        # Remove old ap1D files of the exposure, so it is extracted again
         for chip in CHIPS:
             path = Path(load.filename("1D", num=fluxid, chip=chip))
             if path.exists() or path.is_symlink():
                 path.unlink()
                 
+        # 1. Reduce the exposure to 1D (no flux correction, of course)
         process(frames, load=load, fluxid=0, nocr=True, nfs=1,
                 doproc=True,cmjd=cmjd, darkid=darkid, flatid=flatid,
                 # IDL mkflux calls approcess without waveid: the flux
@@ -505,6 +538,7 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
         # work on [pixel, fiber] (IDL order), and _write_flux transposes back.
         fluxes = [np.asarray(chip["flux"]).T for chip in chips]
         masks = [np.asarray(chip["mask"]).T for chip in chips]
+        # A blackbody reference needs the wavelengths of each pixel
         exptype = chips[0]["header"].get("EXPTYPE", "UNKNOWN")
         wavelengths = None
         if str(exptype).strip().upper() == "BLACKBODY":
@@ -513,16 +547,19 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
             waves = load.wave(waveid)
             wavelengths = [_central_wavelength(waves[chip]["wavelength"])
                            for chip in CHIPS]
+        # 2. The reference spectrum, and 3. the correction and throughputs
         reference, original = make_reference_spectra(
             fluxes, masks, telescope=telescope, exptype=exptype,
             wavelengths=wavelengths, bbtemp=bbtemp)
         calibrations, throughputs = make_flux_calibrations(
             fluxes, masks, reference, mjd=int(load.cmjd(fluxid)),
             telescope=telescope)
+        # 4. Write apFlux-<chip>-<id>
         for index, filename in enumerate(outputs):
             _write_flux(filename, calibrations[index], throughputs[index],
                         reference[:, index], original[:, index],
                         chips[0]["header"], apred=apred, exptype=exptype)
+    # 5. The response calibration, if a blackbody temperature is given
     if temp is not None:
         build_response(fluxid, waveid=waveid, temp=temp, load=load,
                        clobber=clobber, unlock=unlock, verbose=verbose)
@@ -608,6 +645,7 @@ def build_response(number, *, waveid, temp, load=None, apred="daily",
             raise RuntimeError(
                 f"Response product {number} resolved to {len(outputs)} "
                 f"files; expected {len(CHIPS)}")
+        # The flux calibration and wavelength solution must both exist
         flux_status = load.product_status("flux", number)
         wave_status = load.product_status("wave", waveid)
         missing = [
@@ -633,6 +671,7 @@ def build_response(number, *, waveid, temp, load=None, apred="daily",
                 "Flux reference spectra and Wave arrays must be matching 1-D arrays")
         if not np.isfinite(references[1][center]) or references[1][center] == 0:
             raise ValueError("central Flux reference value must be finite and nonzero")
+        # Response = Planck / reference, normalized at the centre of chip b
         normalization = references[1][center] / planck(waves[1][center], temp)
         for filename, reference, wave in zip(outputs, references, waves):
             with np.errstate(divide="ignore", invalid="ignore"):

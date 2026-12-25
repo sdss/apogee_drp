@@ -1,9 +1,74 @@
-"""Plan APOGEE calibration dependencies before starting worker jobs (v3).
+"""Work out which calibrations each calibration product needs, without building anything.
 
-The calibration builders historically call ``makecal`` recursively.  That is
-convenient interactively, but it means dependencies outside a requested MJD
-range are discovered serially inside a Slurm job.  This module computes the
-complete graph up front without creating any products.
+Most calibration products need others: a flat needs a dark, a PSF needs a
+dark, flat, sparse, fiber and Littrow, an LSF needs a multiwave and a PSF,
+and so on.  IDL makecal found these by calling itself recursively while
+building, so inside one Slurm job, one at a time.  This module computes
+the whole graph up front instead.  It is used by
+
+* ``mkmastercals`` (:func:`calibration_dependency_tree`), to see which
+  master calibrations a range of MJDs needs and which are missing, before
+  it submits the makecal jobs;
+* :func:`apogee_drp.apred.makecal.makecal` with ``dependencies=True``, to
+  build a product's missing prerequisites first.
+
+The pieces
+----------
+:class:`CalibrationNode`
+    One product: its type and name, e.g. ``CalibrationNode("dark",
+    "53540002")``.
+:class:`CalibrationDependencyResolver`
+    Knows the rules.  :meth:`~CalibrationDependencyResolver.direct_dependencies`
+    gives a product's direct prerequisites, read from its row of the
+    master calibration file and the calibrations valid on its MJD;
+    :meth:`~CalibrationDependencyResolver.resolve` follows them
+    recursively.  A product that already exists is a leaf: its own
+    prerequisites are not followed, so old calibrations are never rebuilt
+    because a new product refers to them.
+:class:`CalibrationGraph`
+    The result: the products, which exist, and the edges.
+    :meth:`~CalibrationGraph.topological_levels` orders them so that each
+    level needs only products of earlier levels (the build order), and
+    :meth:`~CalibrationGraph.format_tree` prints them.
+
+The rules (direct prerequisites; "valid" = the one valid on the product's MJD)
+-----------------------------------------------------------------------------
+=============  ==============================================================
+detector       none
+dark           the valid detector
+flat           the valid dark
+bpm            the dark and flat in its row
+fiber          the valid dark and flat
+sparse         the valid dark, flat, bpm and fiber
+littrow        the valid dark, flat, sparse and fiber
+psf            as littrow, plus the valid littrow
+modelpsf       the sparse and psf in its row
+wave           the valid bpm and fiber, and its PSF (the row's psfid; or the
+               psfid/modelpsf option, or the valid model PSF)
+multiwave      a wave for every other frame of its row (the arc pairs)
+lsf            the valid multiwave, and the psf in its row
+persist        the valid dark and flat
+persistmodel   none (made outside the pipeline)
+dailywave      the valid bpm, fiber and model PSF
+fpi            the valid fiber, the night's dailywave, and its PSF
+flux           the valid littrow and wave, and its PSF
+response       the psf in its row, the valid wave, fiber and littrow
+telluric       its wave (or dailywave) and lsf (or dailylsf)
+dailylsf       the valid lsf and the night's dailywave
+=============  ==============================================================
+
+These are close to, but not exactly, what each builder uses: a few
+builders also use a calibration not listed (e.g. the BPM), which is
+harmless as long as the types are built in mkmastercals' fixed order; and
+the multiwave rule asks for full wave solutions where the builder only
+measures the lines of each pair.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.dependencies import calibration_dependency_tree
+>>> graph = calibration_dependency_tree(61390, 61398, apred="daily",   # doctest: +SKIP
+...                                     telescope="apo25m")
+>>> graph.required_by_type()          # the missing products, by type   # doctest: +SKIP
 """
 
 from __future__ import annotations
@@ -583,6 +648,9 @@ class CalibrationDependencyResolver:
             If the row has no frames, or the type has no rule.
         """
 
+        # One rule per calibration type (see the table in the module
+        #  docstring).  _valid(type, mjd) is the calibration of that type
+        #  valid on mjd; node(type, name) one named in the product's row.
         kind, name = node.caltype, node.name
         if kind == "detector":
             return set()
@@ -804,6 +872,7 @@ class CalibrationDependencyResolver:
             the calibration file.
         """
 
+        # The roots as nodes, with their names normalized
         normalized = set()
         for item in roots:
             if isinstance(item, CalibrationNode):
@@ -838,6 +907,7 @@ class CalibrationDependencyResolver:
                 visit(dependency)
             visiting.remove(node)
 
+        # Resolve every root, depth first
         for root in sorted(normalized):
             visit(root)
         return graph

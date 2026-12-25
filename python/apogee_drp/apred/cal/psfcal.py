@@ -1,8 +1,53 @@
-"""Build APOGEE Fiber, Sparse, PSF, and ModelPSF calibration products.
+"""Build the APOGEE fiber trace, sparse, PSF and model PSF calibrations.
 
-The four products share tracing and empirical-PSF algorithms but expose
-separate builders and product contracts. Arrays use NumPy/FITS ``(y, x)``
-ordering; trace images use ``(fiber, x)``.
+Python version of IDL ``mkfiber.pro``, ``mkepsf.pro``/``apmkpsf_epsf.pro``
+and ``mkmodelpsf.pro``.  ap2d needs to know where each of the 300 fibers
+falls on the detector (the traces) and the shape of its light across the
+rows (the PSF) to extract spectra.  Four products are made here:
+
+=============  ==============================================  ==================
+Product        What it is                                      Builder
+=============  ==============================================  ==================
+fiber          The row of every fiber on each chip: the        :func:`build_fiber`
+               reference that tells which trace is which
+               fiber (master; from one flat).
+sparse         Profiles from exposures where only every few    :func:`build_sparse`
+               fibers are lit, so neighbours do not overlap
+               (apSparse, apEPSF; master).
+psf            The traces and empirical PSF of one flat        :func:`build_psf`
+               (apPSF, apEPSF, apETrace; daily).  Extraction
+               uses it.
+modelpsf       A grid of PSF profiles by fiber and column,     :func:`build_modelpsf`
+               from a sparse and a PSF (apPSFModel; master).
+=============  ==============================================  ==================
+
+How the builders work
+---------------------
+All of them first reduce the exposures to 2D with ap3d (no cosmic-ray
+detection, Fowler-1 sampling), then for each chip:
+
+1. Find the traces (:func:`find_traces`): smooth each row over
+   ``average`` columns, find the peaks in the middle columns, and match
+   each to the nearest reference fiber position (from the fiber
+   calibration, or the default positions in
+   ``$APOGEE_DRP_DIR/data/cal``), then follow it across the chip.
+2. Measure the PSF profiles (:func:`build_empirical_psf_idl`): for each
+   trace, the light in each column between it and its neighbours.  The
+   sparse build separates neighbours with a Gaussian model; the PSF build
+   uses the sparse profiles to separate them.
+3. Write the products.
+
+The fiber build stops after step 1 (it adds any fibers it did not find,
+from the reference).  The model PSF build reduces nothing: it bins the
+profiles of an existing PSF and sparse into a grid.
+
+Arrays are NumPy ``(y, x)``; trace arrays are ``(fiber, x)``.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.psfcal import build_psf
+>>> build_psf(58190003, apred="daily", telescope="apo25m",   # doctest: +SKIP
+...           darkid=..., flatid=..., bpmid=..., sparseid=..., fiberid=...)
 """
 
 from __future__ import annotations
@@ -750,17 +795,22 @@ def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
     ...             flatid=2410013, bpmid=15640003)
     """
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "fiber", frameid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # The y shift of the reference positions, per chip
         shifts = np.broadcast_to(0.0 if yshift is None else yshift, (3,))
+        # Reduce the flat to 2D
         ap3d.process_exposures(
             [frameid], load=load, darkid=darkid, flatid=flatid,
             bpmid=bpmid, overwrite=clobber, verbose=verbose,
             detect_cosmic_rays=False, up_the_ramp=False, nfowler=1)
         frames = load.frame(frameid)
+        # Find the traces of each chip, add the fibers not found from the
+        #  reference, and write them
         for index, chip in enumerate(CHIPS):
             frame = frames[chip]
             reference = (reference_positions[chip] if reference_positions
@@ -867,11 +917,14 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
         raise ValueError("frames must contain at least one exposure")
     load = apload.ApLoad(apred=apred, telescope=telescope)
     outid = exposures[0]
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "sparse", outid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # Reduce the sparse exposures (up to maxread reads per chip), and
+        #  the darks taken with them, to 2D
         ap3d.process_exposures(
             exposures, load=load, darkid=darkid, flatid=flatid,
             bpmid=bpmid, maxread=maxread, overwrite=clobber,
@@ -899,6 +952,8 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
         for index, chip in enumerate(CHIPS):
             # IDL mkepsf: NaN-propagating means, dark subtraction, then
             # /filter (makecal passes /filter, thresh=0.2, scat=2).
+            # The mean of the sparse frames, minus the mean of the darks,
+            #  with bad pixels filled along x
             red = _idl_mean_frames(
                 [frames_by_exposure[exposure][chip] for exposure in exposures],
                 bits)
@@ -915,6 +970,7 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
                 "mask": (~np.isfinite(red)).astype(np.int64),
                 "header": frames_by_exposure[exposures[0]][chip]["header"].copy(),
             }
+            # 1. The traces, matched to the fiber calibration
             reference = _reference_positions(load, index, fiberid=fiberid)
             solution = find_traces(
                 frame, reference, average=average, threshold=threshold)
@@ -923,6 +979,7 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
             profiles = build_empirical_psf_idl(
                 frame, solution, sparse_profiles=None, dmax=int(dmax),
                 average=average, scat=scat)
+            # 3. Write apEPSF-<chip>-<id>, then the combined images (apSparse)
             saveepsf(outputs[index + 1], profiles, header=frame["header"],
                      compress=False)
         dm.write_files(Sparse(images=np.stack(chip_images),
@@ -1013,14 +1070,17 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
     if sparseid is None or int(sparseid) <= 0:
         raise ValueError("sparseid is required to build a full PSF calibration")
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "psf", frameid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # The product files: apPSF, apEPSF and apETrace, for chips a, b, c
         psf_files = outputs[0:3]
         epsf_files = outputs[3:6]
         trace_files = outputs[6:9]
+        # Reduce the flat to 2D
         ap3d.process_exposures(
             [frameid], load=load, darkid=darkid, flatid=flatid,
             bpmid=bpmid, littrowid=littrowid, overwrite=clobber,
@@ -1029,15 +1089,17 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
         frames = load.frame(frameid)
         for index, chip in enumerate(CHIPS):
             frame = frames[chip]
+            # 1. The traces, matched to the fiber calibration
             reference = _reference_positions(load, index, fiberid=fiberid)
             solution = find_traces(frame, reference, average=average)
-            # IDL apmkpsf_epsf: deblend rows between neighbouring traces
+            # 2. The profiles.  IDL apmkpsf_epsf: deblend rows between neighbouring traces
             # using the sparse-PSF profiles (/scat level removal).
             sparse_profiles = loadepsf(
                 load.filename("EPSF", num=sparseid, chip=chip))
             profiles = build_empirical_psf_idl(
                 frame, solution, sparse_profiles=sparse_profiles, dmax=7,
                 average=average, scat=1)
+            # 3. Write the three files of this chip
             _write_psf(psf_files[index], frame, solution, profiles)
             saveepsf(epsf_files[index], profiles, header=frame["header"],
                      compress=False)
@@ -1196,11 +1258,13 @@ def build_modelpsf(name, *, sparseid, psfid, apred="daily",
     if int(nfbin) <= 0 or int(ncbin) <= 0:
         raise ValueError("nfbin and ncbin must be positive")
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "modelpsf", name, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # The inputs: the sparse images and the PSF's apEPSF files
         sparse_file = load.filename("Sparse", num=sparseid)
         epsf_files = [load.filename("EPSF", num=psfid, chip=chip)
                       for chip in CHIPS]
@@ -1213,6 +1277,7 @@ def build_modelpsf(name, *, sparseid, psfid, apred="daily",
             raise FileNotFoundError(
                 "Missing ModelPSF inputs: " + ", ".join(missing))
 
+        # Average the profiles in bins of nfbin fibers by ncbin columns
         for chip, epsf_file, output in zip(CHIPS, epsf_files, outputs):
             _, mean_x, mean_y, profiles, offsets, _ = makeprofilegrid(
                 epsf_file, sparse_file, nfbin=nfbin, ncbin=ncbin,

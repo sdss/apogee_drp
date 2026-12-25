@@ -1,4 +1,42 @@
-"""APOGEE flat combination and calibration-product construction."""
+"""Build the APOGEE master flat (apFlat): the Python version of IDL ``mkflat.pro``.
+
+The flat holds the pixel-to-pixel sensitivity of each detector (normalized
+to about 1); ap2d divides every 2D image by it.  It is made from a set of
+internal flat-lamp exposures, usually taken with the detector dithered so
+the fiber traces are smeared out.  ``makecal --flat <id>`` calls
+:func:`build_flat` with the frames, ``nrep`` and ``dithered`` columns of the
+flat's row in the master calibration file and the dark valid on its MJD.
+
+What :func:`build_flat` does
+----------------------------
+1. Reduces every exposure to 2D (ap3d, with the dark; no cosmic-ray
+   detection, no up-the-ramp fit).
+2. Sums them (:func:`combine_flat_frames`): each group of ``nrep``
+   consecutive exposures is first combined by a median.
+3. Normalizes the three chips together (:func:`normalize_flat_chips`):
+   chip b to 1 in a central box, then chips a and c to match chip b at
+   the chip gaps.
+4. For each chip (:func:`make_flat_chip`):
+
+   a. masks pixels that were bad in the reduction (mask bit 1);
+   b. divides by a 100x10-pixel smoothed version to get the local flat,
+      and masks pixels with local flat < 0.85 or > 1.25, or flat < 0.1
+      (bit 2, grown to the neighbours as mkflat.pro does) and zero pixels
+      (bit 8);
+   c. for a dithered flat, divides out the spectral shape (a 50-pixel
+      running mean along each row, kept as SPECFLAT) and keeps the large
+      scale variation; for an undithered one, records a quadratic fit of
+      the spectral shape as SPECFLAT but leaves the flat as it is.
+
+5. Writes apFlat-<chip>-<id> (FLAT, SPECFLAT, MASK) and a plot of each
+   chip, the summary table apFlat-<id>.tab and the flats web page.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.flat import build_flat
+>>> build_flat(list(range(53550017, 53550048)), apred="daily",   # doctest: +SKIP
+...            telescope="apo25m", darkid=53540002)
+"""
 
 import os
 
@@ -104,6 +142,7 @@ def normalize_flat_chips(flatsum):
             f"received {flatsum.shape}"
         )
 
+    # Chip b: 1 in the central box
     middle_norm = _normalization_median(
         flatsum[:, :, 1], NORM_SLICE, "middle-chip"
     )
@@ -131,6 +170,7 @@ def normalize_flat_chips(flatsum):
         "chip-b right edge",
     )
 
+    # Chips a and c: scaled to match chip b across each chip gap
     flatsum[:, :, 0] /= a_outer / b_left
     flatsum[:, :, 2] /= c_inner / b_right
     return flatsum
@@ -209,12 +249,14 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     if bad_pixel_bits is None:
         bad_pixel_bits = PixelBitMask().badval()
 
+    # a. Bit 1: pixels that were bad in the 2D reduction
     mask = np.zeros(flat.shape, dtype=np.uint8)
     reduction_bad = (flatmask.astype(np.uint64) & bad_pixel_bits) != 0
     flat[reduction_bad] = np.nan
     mask[reduction_bad] |= np.uint8(1)
 
-    # IDL: localflat = flat/zap(flat,[100,10])
+    # b. Bit 2: pixels far from their local level (grown to neighbours);
+    #  bit 8: zero pixels.  IDL: localflat = flat/zap(flat,[100,10])
     with np.errstate(invalid="ignore", divide="ignore"):
         localflat = flat / numerics.zap(flat, (100, 10), dtype=np.float32)
         rejected = (localflat < 0.85) | (flat < 0.1) | (localflat > 1.25)
@@ -225,7 +267,10 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     mask[zero] |= np.uint8(8)
     flat[zero] = np.nan
 
+    # c. The spectral flat
     if dithered:
+        # Divide out the spectral shape along each row (SPECFLAT), and
+        #  keep the large-scale (100-pixel) variation of the flat
         smooth = nan_uniform_filter(flat, size=100)
         row_level = np.nanmean(smooth, axis=1)[:, None]
         column_level = np.nanmean(smooth, axis=0)[None, :]
@@ -237,6 +282,7 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
             row_level * column_level,
         )
 
+        # kludge: bad pixels in the 14 rows at each edge -> 1, unmasked
         if kludge:
             width = min(14, flat.shape[0] // 2)
             for row in list(range(width)) + list(
@@ -310,6 +356,7 @@ def combine_flat_frames(load, images, nrep):
     flatmasks = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.uint32)
     first_header = None
 
+    # Each group of nrep consecutive exposures: median, then add to the sum
     for start in range(0, len(images), nrep):
         group = images[start : start + nrep]
         group_frames = {
@@ -447,6 +494,7 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
     flatid = int(images[0])
     load = apload.ApLoad(apred=apred, telescope=telescope)
 
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "flat", flatid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, files):
         if not build:
@@ -456,6 +504,7 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
         summary_file = files[3]
         flatdir = load.filename("Flat", num=flatid, directory=True)
 
+        # 1. Reduce the exposures to 2D, with the dark
         ap3d.process_exposures(
             images,
             load=load,
@@ -467,6 +516,8 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
             up_the_ramp=False,
             nfowler=1,
         )
+        # 2. Sum them (median within each group of nrep), and
+        # 3. normalize the three chips together
         flatsum, flatmasks, header = combine_flat_frames(load, images, nrep)
         flatsum = normalize_flat_chips(flatsum)
 
@@ -476,6 +527,7 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
         os.makedirs(plotdir, exist_ok=True)
 
         for ichip, chip in enumerate(CHIPS):
+            # 4. The flat, spectral flat and mask of this chip
             flat, spectral_flat, mask = make_flat_chip(flatsum[:, :, ichip],
                                                        flatmasks[:, :, ichip],
                                                        dithered=dithered,
@@ -488,6 +540,7 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
             )
             _add_provenance(chip_header,darkfile,flatid)
 
+            # 5. Write apFlat-<chip>-<id> and its plot
             outfile = output_files[ichip]
             dm.write_files(FlatCal(flat=flat.astype(np.float32),
                                    specflat=spectral_flat.astype(np.float32),
@@ -498,5 +551,6 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
                                        os.path.splitext(os.path.basename(outfile))[0]))
             flatlog[ichip] = (outfile.encode(),flatid,len(images))
 
+        # The summary table and the flats web page
         fits.BinTableHDU(flatlog, name="FLATLOG").writeto(summary_file, overwrite=True)
         flathtml(flatdir,[{"num": flatid, "nframes": len(images)}])

@@ -5,6 +5,19 @@ The ``*_lock`` context managers implement the build protocol used by every
 file (``<file>.lock``), delete partial leftovers, build, and always clear
 the lock.  A lock older than 3 hours with no change to its file is treated
 as stale and removed (see :func:`apogee_drp.utils.lock.lock`).
+
+What a builder does with :func:`product_build_lock`::
+
+    with product_build_lock(load, "dark", darkid, clobber=clobber,
+                            unlock=unlock, verbose=verbose) as (build, files):
+        if not build:          # it exists (or another job made it meanwhile)
+            return
+        ...                    # make the product and write ``files``
+
+:func:`file_build_lock` does the same for a single file that is not a
+registered product (e.g. apLinearity-<id>.dat), and
+:func:`calibration_lock` is the bare lock.  :func:`average_calibration_frames`
+averages the frames of a calibration exposure set.
 """
 
 from contextlib import contextmanager

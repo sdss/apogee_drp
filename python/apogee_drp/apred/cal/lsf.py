@@ -16,6 +16,32 @@ fitters in this module are the older alternatives:
 All write the historical ``LSF_GH`` parameter layout
 (:func:`pack_ghlsf_parameters`), so the files work with the existing APOGEE
 and Doppler LSF readers.  Spectra here are ordered (fiber, pixel).
+
+``makecal --lsf <id>`` calls :func:`build_lsf` with the frames and
+``psfid`` of the LSF's row in the master calibration file and the
+multiwave solution valid on its MJD.
+
+What :func:`build_lsf` does
+---------------------------
+1. Reduces the sky (or lamp) exposures to 1D with the row's PSF, and
+   shifts the multiwave solution onto the sky lines (``skywave``), as IDL
+   mklsf does.  With ``fpiid`` (only when DailyLSF is on), also reduces the
+   FPI exposure for a joint airglow+FPI fit.
+2. Sums the exposures taken at the same dither position
+   (:func:`combine_frames`).
+3. Fits the LSF:
+
+   * by default (``global_fit=True``), one Gauss-Hermite model per fiber
+     across all three chips (``NativeLSFCalibration.fit``), written to
+     apLSF-<chip>-<id> and apLSF-<id>-diagnostics, with diagnostic plots;
+   * otherwise chip by chip, with :func:`fit_gauss_hermite_chip`
+     (``full=True``) or the Gaussian :func:`fit_lsf_chip`.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.lsf import build_lsf
+>>> build_lsf(53780015, 53640000, psfid=53780002, apred="daily",   # doctest: +SKIP
+...           telescope="apo25m", darkid=..., flatid=...)
 """
 
 from __future__ import annotations
@@ -1249,6 +1275,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
     if waveid is None:
         raise ValueError("waveid is required")
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(
         load, "lsf", frames[0], clobber=clobber, unlock=unlock,
         waittime=(0 if nowait else 10), verbose=verbose,
@@ -1259,6 +1286,8 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
             raise RuntimeError(
                 f"LSF product {frames[0]} resolved to {len(outputs)} files; "
                 f"expected {len(CHIPS) + 1}")
+        # 1. Reduce the exposures to 1D, with the wavelengths shifted onto
+        #  the sky lines (skywave), and the FPI exposure if one is given
         from ..process import process
         process(
             frames,
@@ -1299,6 +1328,9 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
             )
             fpi_spectra = [load.spectrum(frame) for frame in fpi_frames]
         spectra = [load.spectrum(frame) for frame in frames]
+        # 3a. The default: one fit per fiber across all three chips.  The
+        #  summed spectra of each chip are written to temporary ap1D files,
+        #  the input format of NativeLSFCalibration.
         if global_fit:
             from tempfile import TemporaryDirectory
             from ...utils.native_lsf import NativeLSFCalibration
@@ -1375,6 +1407,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 joint_options.setdefault(
                     "observatory", "lco" if telescope.startswith("lco") else "apo"
                 )
+                # Fit, and write apLSF-<chip>-<id> and the diagnostics file
                 calibration = NativeLSFCalibration.fit(
                     inputs, fibers=fibers, degree=native_degree,
                     horder=native_horder, line_catalog=line_catalog,
@@ -1402,6 +1435,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 calibration.plot_diagnostics(
                     Path(outputs[3]).with_suffix(".pdf"))
             return calibration
+        # 3b. The per-chip fits (global_fit=False)
         all_diagnostics = []
         for chip, output in zip(CHIPS, outputs[:3]):
             # ApLoad uses [pixel, fiber], while the LSF fitter uses

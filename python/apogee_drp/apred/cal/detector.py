@@ -1,9 +1,42 @@
-"""Detector characterization and calibration-product construction.
+"""Build the APOGEE detector calibration (apDetector): the Python version of IDL ``mkdet.pro``.
 
-This module owns the complete detector-calibration workflow. A linearity
-exposure is characterized directly from its raw ramp; that result is stored
-with the fixed gain and read-noise values in the Detector products. Linearity
-measurement therefore has no Dark, BPM, or Detector prerequisites.
+The detector calibration holds, for each chip and each of its four
+512-column readout channels, the gain (e-/DN), the read noise (e-) and the
+linearity correction.  ap3d uses it to compute the variance and to correct
+the ramps for non-linearity (``ap3d._apply_linearity``).  ``makecal --det <id>``
+calls :func:`build_detector` with the ``linid`` column of the detector's
+row in the master calibration file.
+
+What :func:`build_detector` does
+--------------------------------
+1. The linearity: with a ``linid`` (a flat-lamp exposure with many reads),
+   measures it with :func:`measure_linearity`:
+
+   a. reads and reference-corrects the raw ramp of each chip;
+   b. samples rate against counts in 64 boxes per chip
+      (:func:`sample_linearity`) and writes them to
+      apLinearity-<linid>.dat (as mklinearity.pro, the fit reads the
+      rounded values back);
+   c. fits the relative rate as a quadratic in counts
+      (:func:`fit_linearity`).
+
+   Without one, the correction is 1 (no correction).
+2. The gain and read noise are fixed values per observatory and chip
+   (``DETECTOR_CONSTANTS``), as in mkdet.pro: they are not measured here.
+3. Writes apDetector-<chip>-<id> with the same values for all four
+   channels.
+
+The module also has the detector tools that are not part of the build:
+:func:`aplincorr` (the IDL ``aplincorr`` linearity correction of one row),
+:func:`getrn` and :func:`rnhtml` (read noise from pairs of darks) and
+:func:`noise` (photon-transfer analysis).  The linearity correction is
+switched off in production; this only builds the product.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.detector import build_detector
+>>> build_detector(13390003, linid=0, apred="daily",   # doctest: +SKIP
+...                telescope="apo25m")
 """
 
 from __future__ import annotations
@@ -33,6 +66,8 @@ LINEARITY_DTYPE = np.dtype([
 ])
 
 
+# The fixed gain (e-/DN) and read noise (DN) of each chip, by observatory,
+#  as in mkdet.pro
 DETECTOR_CONSTANTS = {"apo": (1.9, {"a":13.0, "b":11.0, "c":10.0}),
                       "lco": (3.0, {"a":7.0, "b":8.0, "c":4.0})}
 
@@ -272,6 +307,7 @@ def measure_linearity(frameid: int, *, apred: str = "daily",
     directory = load.filename("Detector", num=frameid, directory=True)
     filename = os.path.join(directory, f"{load.prefix}Linearity-{int(frameid):08d}.dat")
 
+    # Measure the linearity into apLinearity-<id>.dat, unless it exists
     with file_build_lock(filename, clobber=clobber, unlock=unlock,
                          verbose=verbose) as build:
         if build:
@@ -393,6 +429,7 @@ def build_detector(detid: int, *, linid: int | None = None,
     
     load = apload.ApLoad(apred=apred, telescope=telescope)
 
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "detector", detid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, output_files):
         if not build:
@@ -400,7 +437,8 @@ def build_detector(detid: int, *, linid: int | None = None,
 
         outputs = dict(zip(CHIPS, output_files))
 
-        # linearity
+        # 1. The linearity coefficients: no correction ([1, 0, 0]) unless
+        #  a linearity exposure is given; the same for all four channels
         coefficients = np.array([1.0, 0.0, 0.0])
         if linid is not None and int(linid) > 0:
             coefficients = np.asarray(linearity_function(
@@ -408,9 +446,10 @@ def build_detector(detid: int, *, linid: int | None = None,
                 clobber=clobber, verbose=verbose), dtype=float)
         linearity = np.tile(coefficients[:, np.newaxis], (1, 4)).astype(np.float32)
         
+        # 2. The fixed gain and read noise of this observatory
         gain_value, read_noise_dn = DETECTOR_CONSTANTS[telescope[:3]]
         gain_value = np.float32(gain_value)
-        # chip loop
+        # 3. Write each chip: read noise in electrons, for all 4 channels
         for chip_name, output in outputs.items():
             gain = np.full(4, gain_value, dtype=np.float32)
             read_noise_value = ( np.float32(read_noise_dn[chip_name]) * gain_value)

@@ -1,9 +1,34 @@
-"""Build the nightly APOGEE Fabry-Perot (FPI) wavelength calibration.
+"""Build the APOGEE nightly Fabry-Perot (FPI) wavelength calibration (apWaveFPI).
 
-The FPI gives a dense comb of lines at very stable wavelengths.  Combined
-with the daily arc solution, it gives a more precise wavelength solution
-for each fiber.  :func:`build_fpi` is the entry point; the fitting is done
-by :func:`apogee_drp.apred.fpi.dailyfpiwave`.
+Python version of the FPI branch of IDL ``makecal.pro`` (``mkfpi``).  The
+FPI etalon gives a dense comb of lines at very stable wavelengths, seen in
+two dedicated fibers in every science exposure and in full-frame FPI
+exposures.  Combined with the night's arc solution (DailyWave), the FPI
+exposures of a night give a more precise wavelength solution for each
+fiber.  ``makecal --fpi <expnum>`` calls :func:`build_fpi` with the
+calibrations valid on the exposure's MJD.
+
+What :func:`build_fpi` does
+---------------------------
+1. Finds all the FPI exposures of the night (:func:`fpi_exposures`, from
+   the exposure log); the requested one must be among them.
+2. Chooses the PSF to extract with: the given ``psfid`` or ``modelpsf``,
+   or with ``librarypsf`` the best match from the PSF library
+   (:func:`getpsfcal`).
+3. Reduces all of them to 1D.
+4. Fits the solution with :func:`apogee_drp.apred.fpi.dailyfpiwave`, and
+   checks that apWaveFPI-<chip>-<mjd>-<expnum> was written.
+
+The module also has :func:`getpsfcal` (IDL ``getpsfcal``), which picks the
+PSF calibration for an exposure: since the FPS era (MJD >= 59556) from the
+``psflibrary`` command, otherwise the nearest existing PSF, otherwise it
+builds one from the nearest quartz flat.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.fpi import build_fpi
+>>> build_fpi(58190009, apred="daily", telescope="apo25m",   # doctest: +SKIP
+...           darkid=..., flatid=..., modelpsf=...)
 """
 
 from __future__ import annotations
@@ -196,11 +221,13 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
     load = apload.ApLoad(apred=apred, telescope=telescope)
     mjd = int(load.cmjd(number))
     observatory = telescope[:3].lower()
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "fpi", output_name, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # 1. All the FPI exposures of the night
         exposures = (_discover_exposures(
             observatory=observatory, mjd=mjd, verbose=verbose)
             if night_exposures is None else
@@ -214,6 +241,7 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
             print(f"Found {len(exposures)} FPI exposures for MJD {mjd}: "
                   + ", ".join(f"{value:08d}" for value in exposures))
 
+        # 2. The PSF to extract with
         selected_psf = psfid
         if librarypsf:
             if psfid is not None or modelpsf is not None:
@@ -224,6 +252,7 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
         if selected_psf is None and modelpsf is None:
             raise ValueError("psfid, modelpsf, or librarypsf is required")
 
+        # 3. Reduce them to 1D, and 4. fit the FPI solution
         _process_exposures(
             exposures, load=load, darkid=darkid, flatid=flatid,
             psfid=selected_psf, modelpsf=modelpsf, clobber=clobber,
@@ -323,6 +352,7 @@ def getpsfcal(
         The chosen PSF calibration ID, or -1 if none was found or built.
     """
     num = int(np.atleast_1d(num)[0])
+    # FPS era (MJD >= 59556): ask the PSF library first
     fps = int(mjd) >= 59556
     if psflibrary is None:
         psflibrary = fps
@@ -337,6 +367,7 @@ def getpsfcal(
             if selected is not None:
                 return selected
 
+    # Otherwise the existing PSF closest in exposure number
     candidates = []
     for item in psf_files:
         path = Path(item)
@@ -347,6 +378,7 @@ def getpsfcal(
         ids = np.array([item[0] for item in candidates])
         return int(ids[np.argmin(np.abs(ids - num))])
 
+    # Otherwise build one from the nearest quartz flat (-1 if none)
     rows = [
         row for row in exposure_rows
         if str(row["exptype"]).upper() == "QUARTZFLAT"

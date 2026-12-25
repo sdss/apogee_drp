@@ -408,14 +408,15 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
 
         - Master calibrations, listed in the master calibration file:
           ``"detector"`` (apDetector), ``"dark"`` (apDark), ``"flat"``
-          (apFlat), ``"bpm"`` (apBPM), ``"sparse"`` (apSparse),
+          (apFlat), ``"bpm"`` (apBPM), ``"fiber"`` (fiber traces),
+          ``"sparse"`` (apSparse),
           ``"modelpsf"`` (apPSFModel), ``"littrow"`` (apLittrow),
           ``"persist"`` (apPersist), ``"persistmodel"`` (only checked:
           the apPersistModel files are made outside the pipeline),
           ``"response"`` (apResponse), ``"multiwave"`` (apWave from
           several nights of arcs) and ``"lsf"`` (apLSF).
         - Daily calibrations, made from a single night's exposures:
-          ``"fiber"`` (fiber trace), ``"psf"`` (apEPSF/apPSF), ``"flux"``
+          ``"psf"`` (apEPSF/apPSF), ``"flux"``
           (apFlux), ``"wave"`` (arc wavelength solution), ``"dailywave"``
           (apWave for an MJD), ``"fpi"`` (apWaveFPI), ``"dailylsf"``
           (apLSF for an MJD: the reference LSF with the night's width) and
@@ -675,9 +676,9 @@ def makecal_batch(caltype, apred=None, telescope=None, mjd=None, nskip=1,
 #   modelpsf, multiwave and lsf, which make missing inputs themselves as
 #   makecal.pro does.
 #
-#   Master calibrations: detector, dark, flat, bpm, sparse, littrow,
-#   persist, persistmodel, response, modelpsf, multiwave, lsf.
-#   Daily calibrations: fiber, psf, fpi, flux, wave, dailywave, dailylsf,
+#   Master calibrations: detector, dark, flat, bpm, fiber, sparse,
+#   littrow, persist, persistmodel, response, modelpsf, multiwave, lsf.
+#   Daily calibrations: psf, fpi, flux, wave, dailywave, dailylsf,
 #   telluric.
 # ========================================================================
 

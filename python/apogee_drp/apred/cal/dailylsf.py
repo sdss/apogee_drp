@@ -22,6 +22,19 @@ How a_k is found, as for the daily wavelength solution (DailyWave):
    measurement (as DailyWave uses the 7 nearest nights with arcs), never
    across a confirmed jump in the width. Per fiber and chip, the weighted
    median of the relative a_k (arc nights count less than FPI nights).
+4. **Write** apLSF-<chip>-<MJD>: the reference models with the combined
+   a_k (fibers no night measured get their chip's median fractional
+   change), and a DAILY_LSF table of the offsets, nights and sources.
+
+DailyLSF is switched off by default (:func:`apogee_drp.dailylsf_enabled`);
+when it is on, ``makecal --dailylsf <mjd>`` builds it with the reference
+LSF valid on that night.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.dailylsf import build_dailylsf
+>>> build_dailylsf(61398, 53780015, load=load,   # doctest: +SKIP
+...                reference_of=lambda night: 53780015)
 """
 
 from __future__ import annotations
@@ -407,6 +420,8 @@ def build_dailylsf(mjd, refid, *, load, reference_of, nproc=1, clobber=False,
     from ...utils.native_lsf import NativeLSFCalibration
     from ...utils.joint_lsf import ChipAdjustedLSF
 
+    # Nothing to do if it exists (unless clobber); the night's DailyWave
+    #  gives the wavelength grid and must exist
     mjd, refid = int(mjd), int(refid)
     outputs = [str(f) for f in load.product_files("dailylsf", mjd)]
     if all(os.path.exists(f) for f in outputs) and not clobber:
@@ -425,6 +440,7 @@ def build_dailylsf(mjd, refid, *, load, reference_of, nproc=1, clobber=False,
                                  reference=reference, nproc=nproc,
                                  clobber=remeasure, verbose=verbose)
 
+    # 2. The baselines: the measurements on the reference LSF's own night
     baselines = {s: measure(refmjd, s) for s in ("FPI", "ARC")}
     for s, b in baselines.items():
         if b is not None and b["nfibok"] < MIN_FIBER_FRACTION * nfibers:
@@ -432,11 +448,14 @@ def build_dailylsf(mjd, refid, *, load, reference_of, nproc=1, clobber=False,
     if all(b is None for b in baselines.values()):
         raise RuntimeError(f"No usable FPI or arc measurement on the reference night {refmjd}")
 
+    # The reference sigma of each fiber and chip, for fractional changes
     sigma = np.full((300, 3), np.nan)
     for f, m in reference.models.items():
         sigma[f - 1] = _sigma_centers(m)
 
-    # Candidate nights, nearest first; FPI preferred, arcs otherwise.
+    # 1-2. Measure the nearby nights with the same reference, relative to
+    #  the baseline.  Candidate nights, nearest first; FPI preferred, arcs
+    #  otherwise.
     candidates = sorted(
         (m for m in range(mjd - SEARCH_DAYS, mjd + SEARCH_DAYS + 1)
          if reference_of(m) == refid),
@@ -458,6 +477,7 @@ def build_dailylsf(mjd, refid, *, load, reference_of, nproc=1, clobber=False,
             relative.append(rel)
             fractions.append(np.nanmedian(rel / sigma, axis=0))
             break
+    # 3. Choose the nights (not across a jump) and combine them
     chosen, cuts = select_window(mjd, nights, fractions)
     if not chosen:
         raise RuntimeError(f"No usable FPI or arc measurements within {SEARCH_DAYS} days of {mjd}")
@@ -469,6 +489,7 @@ def build_dailylsf(mjd, refid, *, load, reference_of, nproc=1, clobber=False,
     measured = np.all(np.isfinite(offset), axis=1)
     chip_median = (np.nanmedian(offset[measured] / sigma[measured], axis=0)
                    if measured.any() else np.zeros(3))
+    # 4. Each fiber's reference model with its offset added
     models, status, flags = {}, {}, []
     for fiber in range(1, 301):
         model = reference.models.get(fiber)
@@ -493,6 +514,7 @@ def build_dailylsf(mjd, refid, *, load, reference_of, nproc=1, clobber=False,
         reference.provenance, dailylsf=dict(
             mjd=mjd, reference=refid, nights=chosen,
             sources=[sources[i] for i in use], cuts=cuts)))
+    # The DAILY_LSF table, then write the three chip files
     table = Table()
     table["FIBER"] = np.arange(1, 301)
     table["SIGMA_OFFSET"] = np.where(np.isfinite(offset), offset, 0.0)

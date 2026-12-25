@@ -1,4 +1,28 @@
-"""APOGEE bad-pixel-mask construction and product writing."""
+"""Build the APOGEE bad-pixel mask (apBPM): the Python version of IDL ``mkbpm.pro``.
+
+The BPM marks the pixels that are always bad, from a master dark (hot,
+saturated or unstable pixels) and a master flat (dead or low-sensitivity
+pixels).  ap3d adds it to the mask of every exposure.  ``makecal --bpm
+<id>`` calls :func:`build_bpm` with the ``darkid`` and ``flatid`` of the
+BPM's row in the master calibration file; both must already exist.
+
+What :func:`build_bpm` does, for each chip (a, b, c)
+----------------------------------------------------
+1. Reads the MASK extension of the dark and (if there is one) the flat.
+2. Combines them (:func:`combine_bpm_masks`): pixels flagged in the dark
+   get BADDARK and BADPIX, pixels flagged in the flat get BADFLAT and
+   BADPIX, and any listed bad detector rows get BADPIX.
+3. Writes apBPM-<chip>-<id>, with the names of the dark and flat in the
+   header.
+
+The output is bit-identical to IDL's.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.bpm import build_bpm
+>>> build_bpm(53540002, apred="daily", telescope="apo25m",   # doctest: +SKIP
+...           darkid=53540002, flatid=53550017)
+"""
 
 import os
 
@@ -80,6 +104,7 @@ def combine_bpm_masks(darkmask, flatmask=None, badrows=None, pixmask=None):
     if pixmask is None:
         pixmask = PixelBitMask()
 
+    # Any nonzero dark or flat mask value is a bad pixel
     mask = np.zeros(darkmask.shape,dtype=np.int64)
 
     dark_bad = darkmask != 0
@@ -203,6 +228,7 @@ def build_bpm(bpmid, apred="daily", telescope="apo25m", darkid=None,
 
     load = apload.ApLoad(apred=apred, telescope=telescope)
 
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "bpm", bpmid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, output_files):
         if not build:
@@ -213,6 +239,7 @@ def build_bpm(bpmid, apred="daily", telescope="apo25m", darkid=None,
 
         pixmask = PixelBitMask()
         for ichip, chip in enumerate(CHIPS):
+            # 1. The dark mask, and the flat mask if there is a flat
             darkfile = load.filename("Dark", num=darkid, chip=chip)
             darkmask = dm.read_files("Dark", darkfile, fields=["mask"]).mask
 
@@ -223,6 +250,7 @@ def build_bpm(bpmid, apred="daily", telescope="apo25m", darkid=None,
                 flatfile = None
                 flatmask = None
 
+            # 2. Combine them, with this chip's bad rows
             rows = _chip_badrows(badrow,ichip)
 
             mask = combine_bpm_masks(
@@ -230,7 +258,7 @@ def build_bpm(bpmid, apred="daily", telescope="apo25m", darkid=None,
             )
             mask = mask.astype(np.int16)
 
-            # The mask is the primary HDU (EXTNAME BPM, no comment, as
+            # 3. Write it.  The mask is the primary HDU (EXTNAME BPM, no comment, as
             # this writer always wrote it).
             header = fits.Header()
             header["EXTEND"] = True

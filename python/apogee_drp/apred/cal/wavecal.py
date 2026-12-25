@@ -1,17 +1,52 @@
-"""Build APOGEE wavelength calibrations (apWave) from arc lamp exposures.
+"""Build the APOGEE wavelength calibrations (apWave) from arc lamp exposures.
 
-Three builders, all using the arc-line fitting in
-:func:`apogee_drp.apred.wave.wavecal`:
+Python version of IDL ``mkwave.pro`` and ``mkmultiwave.pro``.  A wavelength
+solution gives the wavelength of every pixel of every fiber.  It is fit to
+the lines of the uranium-neon (UNe) and thorium-argon (ThAr) arc lamps by
+:func:`apogee_drp.apred.wave.wavecal`: one polynomial in pixel for all
+three chips, with offsets for each chip and each group of arcs.  This
+module prepares the arcs and calls that fit; there are three builders:
 
-- :func:`build_wave`: one solution from one or a few arc exposures, or
-  just the measured line positions (apLines) of each exposure.
-- :func:`build_multiwave`: a master solution fit to arcs from many nights
-  at once.  Used for the LSF and as a reference.
-- :func:`build_dailywave`: the solution for one night, fit to the arcs of
-  the 7 nearest nights.  This is what the daily reduction uses.
+=================  ===================================================
+Builder            What it makes
+=================  ===================================================
+:func:`build_wave` One solution from one or a few arc exposures
+                   (``makecal --wave``), or with ``nofit`` only the
+                   measured line positions of each exposure (apLines).
+:func:`build_multiwave`
+                   A master solution fit to the arcs of many nights at
+                   once (``makecal --multiwave``).  Used for the LSF and
+                   as a reference.
+:func:`build_dailywave`
+                   The solution of one night (``makecal --dailywave
+                   <mjd>``), fit to the arcs of the 7 nearest nights by
+                   :func:`apogee_drp.apred.wave.dailywave`.  This is what
+                   the daily reduction uses.
+=================  ===================================================
 
-The solution is one polynomial in pixel for all three chips, with offsets
-for each chip and each group of arcs, fit to UNe and ThAr lines.
+What :func:`build_wave` does
+----------------------------
+1. Reduces the arcs to 1D (``process``; ap3d and ap2d, with the given PSF
+   or model PSF).
+2. Keeps the arcs that are bright enough: the peak of a bright lamp line
+   per read must be above a threshold (:func:`arc_flux_metric`, as
+   mkwave.pro), which rejects arcs where the lamp did not fire.
+3. Fits the solution with ``wave.wavecal`` (or only measures the lines,
+   with ``nofit``), and touches apWave-<id>.dat, the marker IDL makecal
+   checks for.
+
+:func:`build_multiwave` first measures the lines of each arc pair (unless
+``dependencies=False``; makecal measures them itself), then fits all the
+nights that have line measurements together.
+
+The outputs are apWave-<chip>-<id> (or <mjd> for the daily solution) and
+apLines-<id> files.  The fits are the same code as IDL's (IDL mkwave
+calls this Python fit), so the results are bit-identical.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.wavecal import build_dailywave
+>>> build_dailywave(61398, apred="daily", telescope="apo25m")   # doctest: +SKIP
 """
 
 from __future__ import annotations
@@ -210,6 +245,8 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
         raise ValueError("waveid must contain at least one exposure")
     output_name = frames[0] if name is None else name
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # The lock: with nofit only a lock file (the products are apLines files),
+    #  otherwise the usual product lock (skip if it exists, unless clobber)
     waittime = 0 if nowait else 10
     if nofit:
         lockfile = Path(load.filename("Wave", num=output_name))
@@ -228,11 +265,13 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
                 return
         if psfid is None and modelpsf is None:
             raise ValueError("psfid or modelpsf is required to process arc exposures")
+        # 1. Reduce the arcs to 1D
         from ..process import process
         process(frames, load=load, darkid=darkid, flatid=flatid,
                 psfid=psfid, modelpsf=modelpsf, fluxid=None, doproc=True,
                 clobber=clobber, onedclobber=clobber, unlock=unlock,
                 verbose=verbose)
+        # 2. Keep the arcs bright enough to use
         usable = []
         for frame in frames:
             okay, message = _check_arc(load, frame)
@@ -242,6 +281,7 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
                 usable.append(frame)
         if not usable:
             raise ValueError("No input arc exposure passed the flux check")
+        # 3. Fit the solution (or, with nofit, only measure the lines)
         wave.wavecal(usable, rows=np.arange(300), name=output_name,
                      npoly=int(npoly), inst=load.instrument, plot=plot,
                      hard=plot, nofit=nofit, verbose=verbose, clobber=clobber,
@@ -253,6 +293,7 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
                 raise RuntimeError("Line measurement failed for: " +
                                    ", ".join(map(str, missing)))
             return
+        # Check the files were made, and touch the marker file IDL checks
         if not load.product_exists("wave", output_name):
             raise RuntimeError("Wavelength solver did not create all chip products")
         Path(_marker_file(load, output_name)).touch()
@@ -348,6 +389,7 @@ def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
     ) as (build, _):
         if not build:
             return
+        # Measure the lines of each arc pair first, if asked
         if dependencies:
             options = dict(single_builder_options or {})
             for index in range(0, len(frames), 2):
@@ -355,6 +397,7 @@ def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
                     frames[index:index + 2], name=frames[index], apred=apred,
                     telescope=telescope, nofit=True, unlock=unlock,
                     verbose=verbose, **options)
+        # Fit all the arcs that have line measurements together
         available = [frame for frame in frames
                      if Path(_lines_file(load, frame)).is_file()]
         if not available:
@@ -459,6 +502,8 @@ def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,
     ) as (build, _):
         if not build:
             return
+        # The fit to the arcs of the nearest nights (wave.dailywave finds
+        #  and reduces them)
         wave.dailywave(mjd, observatory=telescope[:3].lower(),
                        apred=apred, npoly=int(npoly), init=False,
                        clobber=clobber, verbose=verbose,

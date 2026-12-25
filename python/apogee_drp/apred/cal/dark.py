@@ -1,4 +1,42 @@
-"""APOGEE dark-ramp combination and calibration-product construction."""
+"""Build the APOGEE master dark (apDark): the Python version of IDL ``mkdark.pro``.
+
+A dark is the median, read by read, of a set of dark exposures (typically
+15-30 of them).  It is subtracted, read by read, from every
+exposure in ap3d, and its mask flags hot and saturated pixels for the BPM.
+``makecal --dark <id>`` calls :func:`build_dark` with the frames of the
+dark's row in the master calibration file.
+
+What :func:`build_dark` does, for each chip (a, b, c)
+-----------------------------------------------------
+1. Loads every raw ramp (``_load_ramps``), reference-corrects it with
+   ap3d's ``reference_correct`` and subtracts read 1, so each read holds
+   the counts since read 1.  The ramps go to a memory-mapped scratch cube
+   in ``$APOGEE_LOCALDIR``, as they do not fit in memory; several
+   exposures are prepared in parallel (``nproc``).
+2. Combines them (:func:`combine_dark_ramps`):
+
+   a. the median over exposures of each read is the dark;
+   b. a chi-squared per read and pixel, from :func:`dark_variance`;
+   c. the dark rate, (last read - read 1) / (nreads - 2);
+   d. the mask: 1 = no valid rate (saturated or bad), 2 = hot
+      (rate > ``maxrate``), 4 = next to a hot or bad pixel with rate >
+      maxrate/4;
+   e. a 7-read median filter along the reads, and values below -10 set
+      to 0.
+
+3. Writes apDark-<chip>-<id> (DARK cube, CHI-SQUARED, MASK), the
+   diagnostic apDarkRate-<chip>-<id>, and the plots.
+
+Then it writes the summary table (apDark-<id>.tab) and the darks web page.
+The arithmetic follows mkdark.pro step for step, and the results are
+bit-identical to IDL's.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.dark import build_dark
+>>> build_dark(list(range(53540002, 53540017)), apred="daily",   # doctest: +SKIP
+...            telescope="apo25m")
+"""
 
 import os
 import tempfile
@@ -186,6 +224,8 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
     dark = np.empty((nread, ny, nx), dtype=np.float32)
     chi2 = np.zeros((nread, ny, nx), dtype=np.float32)
 
+    # a-b. The dark (median over exposures) and chi2, a block of rows at a
+    #  time so that only part of the ramp cube is in memory
     for ylo in range(0, ny, row_block):
         yhi = min(ylo + row_block, ny)
         samples = np.asarray(ramps[:, :, ylo:yhi, :], dtype=np.float32)
@@ -195,8 +235,10 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
             # copy so the disk-backed Python ramp cache remains unchanged.
             samples = samples.copy()
             samples[read_masks] = _IDL_LONG_INVALID
+        # The median over exposures of each read and pixel
         model = numerics.median(samples, axis=0).astype(np.float32, copy=False)
         dark[:, ylo:yhi, :] = model
+        # chi2: mean over exposures of (sample - dark)^2 / variance
         variance = _idl_apvariance_float(model, nread=1, gain=gain,
                                          readnoise=readnoise)
         good = np.isfinite(samples) & np.isfinite(model[None, :, :, :])
@@ -214,7 +256,9 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
         chi2[:, ylo:yhi, :][number == 0] = 0.0
 
     del samples, model, variance, good, contribution, number
+    # c. The dark rate per read, from read 1 to the last read
     rate = (dark[-1] - dark[1]) / float(nread - 2)
+    # d. The mask: 1 = no valid rate, 2 = hot, 4 = neighbour of either
     mask = np.zeros((ny, nx), dtype=np.uint8)
     nonfinite_rate = ~np.isfinite(rate)
     hot = np.isfinite(rate) & (rate > maxrate)
@@ -239,15 +283,18 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
                 # match on[nlow] = on[-1] (last element) still gets bit 4.
                 flat_mask[neighbors[-1]] |= np.uint8(4)
 
+    # Bad values -> 0, keeping the counts for the summary
     nbad = int(np.count_nonzero(~np.isfinite(dark)))
     dark[~np.isfinite(dark)] = 0.0
     chi2[~np.isfinite(chi2)] = 0.0
     medrate = float(numerics.median(rate))
     rate[~np.isfinite(rate)] = 0.0
 
-    # MEDFILT2D(slice, 7, DIM=2) filters along the read dimension.
+    # e. Smooth along the reads; MEDFILT2D(slice, 7, DIM=2) filters along
+    #  the read dimension.
     dark = numerics.idl_medfilt2d(dark, 7, axis=0)
 
+    # Strongly negative values (artifacts) -> 0
     negative = dark < -10
     nneg = int(np.count_nonzero(negative))
     dark[negative] = 0.0
@@ -536,6 +583,7 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
     >>> build_dark([40740001, 40740002, 40740003], apred="daily",   # doctest: +SKIP
     ...            telescope="apo25m", verbose=True)
     """
+    # The exposures; the dark is named after the first
     images = np.atleast_1d(ims).astype(np.int64)
     if images.size == 0:
         raise ValueError("ims must contain at least one exposure number")
@@ -548,12 +596,14 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
     darkid = int(images[0])
     load = apload.ApLoad(apred=apred, telescope=telescope)
 
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(
             load, "dark", darkid, clobber=clobber,
             unlock=unlock, verbose=verbose) as (build, files):
         if not build:
             return
 
+        # The product files: apDark-[abc]-<id> and the summary table
         output_files = files[:3]
         summary_file = files[3]
         darkdir = load.filename("Dark", num=darkid, directory=True)
@@ -571,6 +621,7 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
             if path.exists() or path.is_symlink():
                 path.unlink()
 
+        # One row per chip of the summary table (apDark-<id>.tab)
         dtype = np.dtype([
             ("NUM", np.int64),
             ("NFRAMES", np.int32),
@@ -588,6 +639,7 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
         plotdir = os.path.join(darkdir, "plots")
         os.makedirs(plotdir, exist_ok=True)
 
+        # Scratch space for the memory-mapped ramp cubes
         temporary_root = Path(utils.localdir()) / apred
         temporary_root.mkdir(parents=True, exist_ok=True)
 
@@ -599,10 +651,12 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
             ramps = None
 
             try:
+                # 1. Load and reference-correct the ramps of this chip
                 ramps, header, read_masks = _load_ramps(
                     load, images, chip, workdir,
                     unlock=unlock, verbose=verbose, nproc=nproc)
                 try:
+                    # 2. Combine them into the dark, chi2, mask and rate
                     dark, chi2, mask, rate, stats = combine_dark_ramps(
                         ramps, read_masks=read_masks)
                 finally:
@@ -610,6 +664,7 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
                     del ramps
                     ramps = None
 
+                # 3. Write the apDark and apDarkRate files and the plots
                 _add_provenance(header, darkid, load)
 
                 dm.write_files(DarkCal(dark=dark, chisq=chi2, mask=mask,
@@ -627,6 +682,7 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
                 darkplot(np.moveaxis(dark, 0, -1), mask, plotbase)
 
             finally:
+                # Always remove this chip's scratch cube
                 _close_memmap(ramps)
                 try:
                     shutil.rmtree(workdir)
@@ -644,6 +700,7 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
                 elapsed = time.time() - started
                 print(f"Done {chip} in {elapsed:.1f} seconds")
 
+        # The summary table and the darks web page
         fits.BinTableHDU(darklog, name="DARKLOG").writeto(summary_file, overwrite=True)
 
         html_rows = []

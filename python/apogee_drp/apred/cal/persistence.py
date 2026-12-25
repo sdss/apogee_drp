@@ -1,4 +1,30 @@
-"""Build APOGEE static persistence masks from dark/flat exposures."""
+"""Build the APOGEE persistence mask (apPersist): the Python version of IDL ``mkpersist.pro``.
+
+Parts of the APOGEE detectors (mostly chip a) show persistence: after a
+bright exposure, the pixels keep releasing charge in the following
+exposures.  The persistence mask flags those pixels, so ap3d can mark them
+in science exposures.  It is measured from a dark taken just after a flat:
+the persistent pixels show the flat's light in the dark.  ``makecal
+--persist <id>`` calls :func:`build_persist` with the ``darkid``,
+``flatid`` and ``thresh`` columns of the row in the master calibration
+file.
+
+What :func:`build_persist` does
+-------------------------------
+1. Reduces the dark and flat exposures to 2D (with the dark and flat
+   calibrations valid on their MJD).
+2. For each chip (:func:`make_persistence_mask`): the ratio dark / flat,
+   smoothed with an 11x11 running median, is the persistence rate.  The
+   mask is 1 where the rate is above ``thresh``, 2 above thresh/2 and 4
+   above thresh/4 (pixels bad in either frame are left at 0).
+3. Writes apPersist-<chip>-<id> (the mask, and the rate).
+
+Example
+-------
+>>> from apogee_drp.apred.cal.persistence import build_persist
+>>> build_persist(13400061, 13400061, 13400060, apred="daily",   # doctest: +SKIP
+...               telescope="apo25m", thresh=0.03)
+"""
 
 import numpy as np
 
@@ -75,6 +101,7 @@ def make_persistence_mask(dark_flux, flat_flux, dark_mask=None, flat_mask=None,
         raise ValueError("smooth_size must contain two positive integers")
 
     bits = PixelBitMask().badval() if bad_pixel_bits is None else int(bad_pixel_bits)
+    # Pixels bad in either frame are not used
     bad = ~np.isfinite(dark) | ~np.isfinite(flat) | (flat == 0)
     for mask in (dark_mask, flat_mask):
         if mask is not None:
@@ -87,6 +114,7 @@ def make_persistence_mask(dark_flux, flat_flux, dark_mask=None, flat_mask=None,
     # ZAP(r,[10,10]) in the IDL code: an 11x11 running median with
     # truncated edges (not a 10x10 window with replicated edges).
     rate = numerics.zap(ratio, smooth_size)
+    # 1 = strongest persistence, 2 and 4 = weaker levels
     severity = np.zeros(dark.shape, dtype=np.int16)
     severity[rate > threshold / 4] = 4
     severity[rate > threshold / 2] = 2
@@ -223,11 +251,13 @@ def build_persist(persistid, dark, flat, *, apred="daily",
     threshold = float(threshold)
 
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "persist", persistid, clobber=clobber,
                             unlock=unlock, verbose=verbose, ) as (build, outputs):
         if not build:
             return
 
+        # 1. Reduce the dark and flat exposures to 2D
         _process(load, [dark, flat], cmjd=cmjd, darkid=darkid,
                  flatid=flatid, clobber=clobber, unlock=unlock,
                  verbose=verbose, )
@@ -237,6 +267,7 @@ def build_persist(persistid, dark, flat, *, apred="daily",
                 f"files; expected {len(CHIPS)}"
             )
 
+        # 2-3. The mask of each chip, and write it
         dark_frames = load.frame(dark)
         flat_frames = load.frame(flat)
         for chip, output in zip(CHIPS, outputs):
