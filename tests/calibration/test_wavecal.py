@@ -352,7 +352,7 @@ def test_makecal_multiwave_measures_unmeasured_pairs(monkeypatch, tmp_path):
     monkeypatch.setattr(context, "calibrations", lambda mjd: {
         "darkid": 1, "flatid": 2, "fiberid": 3, "psfid": mjd})
     monkeypatch.setattr(makecal, "_selected_psf",
-                        lambda ctx, cal: (cal["psfid"], None))
+                        lambda ctx, cal, number: (cal["psfid"], None))
     # The first pair is already measured.
     for frame in (11, 12):
         path = Path(wavecal_module._lines_file(context.load, frame))
@@ -380,4 +380,5 @@ def test_makecal_dailywave_forwards_dependency_policy(
     makecal.dailywave("60000", context)
     assert calls[0][0] == (60000,)
     assert calls[0][1]["dependencies"] is dependencies
-    assert calls[0][1]["modelpsf"] == "40-50"
+    # It reads the nightly extractions, so no PSF or other IDs are passed
+    assert not {"modelpsf", "psfid", "darkid"} & set(calls[0][1])

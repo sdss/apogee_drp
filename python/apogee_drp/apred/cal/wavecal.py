@@ -419,7 +419,7 @@ def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
 def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,
                     flatid=None, psfid=None, modelpsf=None, fiberid=None,
                     npoly=4, clobber=False, nowait=False, nofit=False,
-                    unlock=False, librarypsf=False, verbose=False,
+                    unlock=False, verbose=False,
                     dependencies=False, nproc=1):
     """Build the daily wavelength solution (apWave-<chip>-<mjd>) for a night.
 
@@ -457,8 +457,6 @@ def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,
         Must be False; only valid for :func:`build_wave`.
     unlock : bool, optional, keyword-only
         Remove a stale lock file before building.  Default False.
-    librarypsf : bool, optional, keyword-only
-        Ignored.
     verbose : bool, optional, keyword-only
         Print progress.  Default False.
     dependencies : bool, optional, keyword-only
@@ -491,7 +489,7 @@ def build_dailywave(mjd, *, apred="daily", telescope="apo25m", darkid=None,
     >>> from apogee_drp.apred.cal.wavecal import build_dailywave
     >>> build_dailywave(61377, apred="daily", telescope="apo25m")   # doctest: +SKIP
     """
-    del darkid, flatid, psfid, modelpsf, fiberid, librarypsf
+    del darkid, flatid, psfid, modelpsf, fiberid
     if nofit:
         raise ValueError("nofit is meaningful for individual wave solutions only")
     mjd = int(mjd)

@@ -37,9 +37,11 @@ Each rule lists exactly the calibrations the product's builder uses
 (tests/calibration/test_dependency_rules_match_builders.py checks this).
 "Reduction" means the valid dark, flat and BPM: builders that reduce
 exposures with ``process()`` need all three, as ``process`` reads
-apBPM-<darkid>.  "Its PSF" is the extraction PSF: the ``psfid`` option,
-none with ``librarypsf``, else the ``modelpsf`` option or the valid model
-PSF.
+apBPM-<darkid>.  "Its PSF" is the extraction PSF, as makecal's
+``_selected_psf`` chooses it: the ``psfid`` option, else the ``modelpsf``
+option or the valid model PSF.  On nights with no model PSF (the plate
+era) the builder uses the night's nearest existing PSF, which needs no
+building, so the rule then lists none.
 
 =============  ==============================================================
 detector       none
@@ -514,7 +516,7 @@ class CalibrationDependencyResolver:
         the graph.  Default None: treat everything as missing.
     options : dict, optional
         ``makecal`` options that change which PSF a product uses
-        (``psfid``, ``modelpsf``, ``librarypsf``) and so change its
+        (``psfid``, ``modelpsf``) and so change its
         prerequisites.  Default None.
     """
 
@@ -624,15 +626,13 @@ class CalibrationDependencyResolver:
 
     def _extraction_psf(self, mjd: int, *, use_psfid: bool = True):
         """The PSF a builder extracts with, as makecal's ``_selected_psf``:
-        the ``psfid`` option, none with ``librarypsf`` (the builder picks
-        one from the library), else the ``modelpsf`` option or the model
-        PSF valid at ``mjd``.
+        the ``psfid`` option, else the ``modelpsf`` option or the model
+        PSF valid at ``mjd`` (none in the plate era: the builder then uses
+        an existing PSF of the night).
         """
         psfid = self.options.get("psfid", self.options.get("psf"))
         if use_psfid and psfid is not None:
             return self.node("psf", psfid)
-        if self.options.get("librarypsf"):
-            return None
         modelpsf = self.options.get("modelpsf")
         return (self.node("modelpsf", modelpsf) if modelpsf is not None
                 else self._valid("modelpsf", mjd))
@@ -766,12 +766,11 @@ class CalibrationDependencyResolver:
             dependencies = [
                 self._valid("bpm", mjd), self._valid("fiber", mjd),
             ]
-            if not self.options.get("librarypsf"):
-                modelpsf = self.options.get("modelpsf")
-                dependencies.append(
-                    self.node("modelpsf", modelpsf)
-                    if modelpsf is not None else self._valid("modelpsf", mjd)
-                )
+            modelpsf = self.options.get("modelpsf")
+            dependencies.append(
+                self.node("modelpsf", modelpsf)
+                if modelpsf is not None else self._valid("modelpsf", mjd)
+            )
             return self._clean(dependencies)
         if kind == "fpi":
             # The night's FPI exposures are reduced with process(); the

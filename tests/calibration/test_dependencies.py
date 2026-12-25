@@ -158,17 +158,17 @@ def test_dailywave_dependencies_include_psf_model_by_default():
     }
 
 
-def test_library_psf_omits_model_psf_dependencies():
-    resolver = CalibrationDependencyResolver(
-        sample_caldict_with_additional_types(), FakeLoad(),
-        options={"librarypsf": True},
-    )
+def test_no_model_psf_on_the_night_lists_no_psf():
+    # Plate era: no modelpsf row is valid, so the builder uses an existing
+    #  PSF of the night and the rule lists no PSF to build
+    caldict = sample_caldict_with_additional_types()
+    caldict["modelpsf"] = caldict["modelpsf"][:0]
+    resolver = CalibrationDependencyResolver(caldict, FakeLoad())
 
     daily = resolver.direct_dependencies(CalibrationNode("dailywave", "12"))
     fpi = resolver.direct_dependencies(CalibrationNode("fpi", "12001"))
 
-    assert CalibrationNode("modelpsf", "18001") not in daily
-    assert CalibrationNode("modelpsf", "18001") not in fpi
+    assert not any(node.caltype in ("modelpsf", "psf") for node in daily | fpi)
     assert CalibrationNode("dailywave", "12") in fpi
 
 

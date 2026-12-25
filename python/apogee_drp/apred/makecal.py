@@ -135,7 +135,6 @@ class CalibrationContext:
     clobber: bool = False
     unlock: bool = False
     verbose: bool = False
-    librarypsf: bool = False
     psfid: Any = None
     modelpsf: Any = None
     nofit: bool = False
@@ -168,7 +167,6 @@ class CalibrationContext:
 
         options = dict(self.extra)
         options.update({
-            "librarypsf": self.librarypsf,
             "psfid": self.psfid,
             "modelpsf": self.modelpsf,
         })
@@ -275,12 +273,19 @@ def _context_from_arguments(apred, telescope, options) -> CalibrationContext:
     if allcaldict is None:
         allcaldict = readcal(calfile)
 
+    # The PSF library is no longer used for calibrations: say so rather
+    #  than ignore the option
+    if values.pop("librarypsf", False):
+        raise ValueError(
+            "librarypsf is no longer supported: calibrations are extracted "
+            "with the model PSF (or psfid/modelpsf)")
+
     # The standard options get their own context fields; anything else
     #  goes to context.extra (read with context.option())
     standard = {}
     for key, default in (
         ("clobber", False), ("unlock", False), ("verbose", False),
-        ("librarypsf", False), ("psfid", None), ("modelpsf", None),
+        ("psfid", None), ("modelpsf", None),
         ("nofit", False), ("full", False), ("newwave", False),
         ("doplot", False), ("dependencies", False),
         ("return_graph", False),
@@ -469,9 +474,6 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
             the master calibration file.
         modelpsf : int or str
             For the same types: use this model PSF for extraction.
-        librarypsf : bool
-            For the same types: pick a PSF from the PSF library rather than
-            the calibration list.  Default False.
         nofit : bool
             For ``"wave"`` and ``"dailywave"``: only measure the arc lines
             (write apLines files) and skip the wavelength fit.  Default
@@ -848,21 +850,34 @@ def modelpsf(name: str, context: CalibrationContext) -> None:
     )
 
 
-def _selected_psf(context: CalibrationContext, calibrations):
-    """Choose the PSF for extraction: (psfid, modelpsf) from the explicit
-    option, the library or the calibration list.
+def _selected_psf(context: CalibrationContext, calibrations, number):
+    """Choose the PSF to extract exposure ``number`` with: (psfid, modelpsf).
+
+    The one rule for every builder that extracts (a wave or lsf row's own
+    psfid is applied by its builder first):
+
+    1. the ``psfid`` option;
+    2. the model PSF: the ``modelpsf`` option, else the one valid on this
+       MJD in the master file (``process`` traces with the night's PSF);
+    3. no model PSF (the plate era): the night's PSF closest to
+       ``number`` (:func:`~apogee_drp.apred.cal.utils.nearest_night_psf`).
+
+    Raises RuntimeError if none of these gives a PSF.
     """
-    # An explicit psfid wins; with librarypsf the builder picks a PSF from
-    #  the library itself; otherwise the model PSF (given, or valid on
-    #  this MJD in the master file)
     if context.psfid is not None:
         return context.psfid, None
-    if context.librarypsf:
-        return None, None
     model = context.modelpsf
     if model is None:
         model = context.calid(calibrations, "modelpsf", "modelpsfid")
-    return None, model
+    if model is not None:
+        return None, model
+    from .cal.utils import nearest_night_psf
+    psfid = nearest_night_psf(context.load, int(number))
+    if psfid is None:
+        raise RuntimeError(
+            f"No PSF to extract exposure {int(number):08d} with: no model PSF "
+            "is valid on its MJD and its night has no complete PSF")
+    return psfid, None
 
 
 @calibration_builder("fpi")
@@ -870,14 +885,14 @@ def fpi(name: str, context: CalibrationContext) -> None:
     """Build the FPI wavelength solution of exposure ``name`` (apWaveFPI)."""
     from .cal.fpi import build_fpi
     calibrations = context.calibrations(context.mjd(name))
-    psfid, model = _selected_psf(context, calibrations)
+    psfid, model = _selected_psf(context, calibrations, name)
     build_fpi(
         name, name=name, darkid=calibrations.get("darkid"),
         flatid=calibrations.get("flatid"), psfid=psfid,
         modelpsf=model, fiberid=calibrations.get("fiberid"),
         apred=context.apred, telescope=context.telescope,
         clobber=context.clobber, unlock=context.unlock,
-        librarypsf=context.librarypsf, verbose=context.verbose,
+        verbose=context.verbose,
     )
 
 
@@ -936,7 +951,7 @@ def flux(name: str, context: CalibrationContext) -> None:
     """
     from .cal.fluxcal import build_flux
     calibrations = context.calibrations(context.mjd(name))
-    psfid, model = _selected_psf(context, calibrations)
+    psfid, model = _selected_psf(context, calibrations, name)
     build_flux(
         [int(name)], apred=context.apred, telescope=context.telescope,
         cmjd=context.load.cmjd(int(name)),
@@ -984,7 +999,7 @@ def wave(name: str, context: CalibrationContext) -> None:
     if row_psfid not in (None, 0, "0", ""):
         psfid, model = row_psfid, None
     else:
-        psfid, model = _selected_psf(context, calibrations)
+        psfid, model = _selected_psf(context, calibrations, frames[0])
     build_wave(
         frames, apred=context.apred, telescope=context.telescope,
         name=output_name, darkid=calibrations.get("darkid"),
@@ -1020,8 +1035,8 @@ def multiwave(name: str, context: CalibrationContext) -> None:
             if all(Path(_lines_file(context.load, f)).is_file() for f in pair):
                 continue
             calibrations = context.calibrations(context.mjd(pair[0]))
-            psfid, model = _selected_psf(deps, calibrations)
             try:
+                psfid, model = _selected_psf(deps, calibrations, pair[0])
                 if model and not context.load.product_exists("modelpsf", model):
                     modelpsf(model, deps)
                 build_wave(
@@ -1048,16 +1063,12 @@ def dailywave(name: str, context: CalibrationContext) -> None:
     (apWave-<chip>-<mjd>).
     """
     from .cal.wavecal import build_dailywave
+    # It reads the night's arcs as the nightly run extracted them (with the
+    #  model PSF), so it needs no calibration IDs of its own
     mjd = int(name)
-    calibrations = context.calibrations(mjd)
-    psfid, model = _selected_psf(context, calibrations)
     build_dailywave(
-        mjd, darkid=calibrations.get("darkid"),
-        flatid=calibrations.get("flatid"), psfid=psfid,
-        modelpsf=model, fiberid=calibrations.get("fiberid"),
-        clobber=context.clobber, nofit=context.nofit,
-        unlock=context.unlock, librarypsf=context.librarypsf,
-        dependencies=context.dependencies, apred=context.apred,
+        mjd, clobber=context.clobber, nofit=context.nofit,
+        unlock=context.unlock, dependencies=context.dependencies, apred=context.apred,
         telescope=context.telescope, verbose=context.verbose,
         nproc=int(context.option("nproc", 1)),
     )

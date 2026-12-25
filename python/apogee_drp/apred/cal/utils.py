@@ -18,9 +18,12 @@ What a builder does with :func:`product_build_lock`::
 registered product (e.g. apLinearity-<id>.dat), and
 :func:`calibration_lock` is the bare lock.  :func:`average_calibration_frames`
 averages the frames of a calibration exposure set.
+:func:`nearest_night_psf` finds the night's PSF to trace an exposure with.
 """
 
 from contextlib import contextmanager
+from glob import glob
+import os
 from pathlib import Path
 import numpy as np
 
@@ -30,8 +33,43 @@ __all__ = [
     "average_calibration_frames",
     "calibration_lock",
     "file_build_lock",
+    "nearest_night_psf",
     "product_build_lock",
 ]
+
+
+def nearest_night_psf(load, number):
+    """The complete PSF of the same night closest in number to an exposure.
+
+    This is how ``mkplan`` picks the PSF for an exposure: from the apPSF
+    files of the night (the first four digits of the exposure number), the
+    one whose ID is closest to ``number`` and whose files all exist.  An
+    extraction with a model PSF still takes its traces from this PSF; on
+    nights with no model PSF (the plate era) it is the PSF extracted with.
+
+    Parameters
+    ----------
+    load : ApLoad
+        Loader of the reduction.
+    number : int
+        Exposure number.
+
+    Returns
+    -------
+    int or None
+        The PSF ID, or None if the night has no complete PSF.
+    """
+    base = "%08d" % int(number)
+    directory = os.path.dirname(str(load.filename("PSF", num=int(number), chip="b")))
+    prefix = getattr(load, "prefix", "ap")
+    candidates = []
+    for filename in glob(os.path.join(directory, f"{prefix}PSF-b-{base[:4]}????.fits")):
+        stem = os.path.basename(filename)[len(prefix) + 6:len(prefix) + 14]
+        if stem.isdigit() and load.product_exists("psf", int(stem)):
+            candidates.append(int(stem))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda value: abs(value - int(number)))
 
 
 def average_calibration_frames(frames):

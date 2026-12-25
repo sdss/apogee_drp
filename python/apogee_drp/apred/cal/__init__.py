@@ -25,7 +25,7 @@ Daily calibrations (made from one night's exposures)
     :mod:`.psfcal`         fiber traces, sparse, apPSF/apEPSF, model PSF
     :mod:`.fluxcal`        apFlux, apResponse
     :mod:`.wavecal`        arc, daily and multi-night apWave
-    :mod:`.fpi`            apWaveFPI, and the PSF-library choice (getpsfcal)
+    :mod:`.fpi`            apWaveFPI (the FPI wavelength solution)
     :mod:`.telluric`       apTelluric
     :mod:`.dailylsf`       daily apLSF (off by default)
 

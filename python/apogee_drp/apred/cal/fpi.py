@@ -12,17 +12,12 @@ What :func:`build_fpi` does
 ---------------------------
 1. Finds all the FPI exposures of the night (:func:`fpi_exposures`, from
    the exposure log); the requested one must be among them.
-2. Chooses the PSF to extract with: the given ``psfid`` or ``modelpsf``,
-   or with ``librarypsf`` the best match from the PSF library
-   (:func:`getpsfcal`).
+2. Takes the PSF to extract with: the given ``psfid`` or ``modelpsf``
+   (``makecal`` chooses it; see ``_selected_psf`` in
+   :mod:`apogee_drp.apred.makecal`).
 3. Reduces all of them to 1D.
 4. Fits the solution with :func:`apogee_drp.apred.fpi.dailyfpiwave`, and
    checks that apWaveFPI-<chip>-<mjd>-<expnum> was written.
-
-The module also has :func:`getpsfcal` (IDL ``getpsfcal``), which picks the
-PSF calibration for an exposure: since the FPS era (MJD >= 59556) from the
-``psflibrary`` command, otherwise the nearest existing PSF, otherwise it
-builds one from the nearest quartz flat.
 
 Example
 -------
@@ -33,8 +28,6 @@ Example
 
 from __future__ import annotations
 
-import re
-import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +37,7 @@ from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
 
-__all__ = ["CHIPS", "build_fpi", "fpi_exposures", "getpsfcal"]
+__all__ = ["CHIPS", "build_fpi", "fpi_exposures"]
 
 
 def fpi_exposures(rows):
@@ -99,16 +92,6 @@ def _discover_exposures(*, observatory, mjd, verbose=False):
         fieldinfo=False))
 
 
-def _select_library_psf(number, *, mjd, telescope, unlock=False):
-    """Library PSF matching an exposure (via getpsfcal); raise if none."""
-    selected = getpsfcal(
-        number, mjd=mjd, telescope=telescope, psflibrary=True,
-        unlock=unlock)
-    if selected is None or int(selected) <= 0:
-        raise RuntimeError(f"No library PSF was found for exposure {int(number):08d}")
-    return int(selected)
-
-
 def _process_exposures(exposures, *, load, darkid, flatid, psfid,
                        modelpsf, clobber, unlock, verbose):
     """Reduce the FPI exposures to ap1D with the given calibrations."""
@@ -131,7 +114,7 @@ def _run_fpi_solution(mjd, *, observatory, apred, number, clobber, verbose):
 
 def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
               darkid=None, flatid=None, psfid=None, modelpsf=None,
-              fiberid=None, librarypsf=False, clobber=False, unlock=False,
+              fiberid=None, clobber=False, unlock=False,
               verbose=False, night_exposures=None):
     """Build the FPI wavelength solution (apWaveFPI) of one night.
 
@@ -141,7 +124,7 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
     1. Finds the night's FPI exposures in the exposure list (or uses
        ``night_exposures``) and checks that ``fpiid`` is one of them.
     2. Processes them all to ap1D (``process``) with the given dark,
-       flat and PSF, model PSF or library PSF.
+       flat and PSF or model PSF.
     3. Runs :func:`apogee_drp.apred.fpi.dailyfpiwave`: it measures the
        FPI line positions in exposure ``fpiid``, gets their wavelengths
        from the daily arc solution, and refits the wavelength solution of
@@ -171,11 +154,6 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
         Model PSF used for extraction instead of ``psfid``.
     fiberid : int, optional, keyword-only
         Ignored.
-    librarypsf : bool, optional, keyword-only
-        Pick the best-matching PSF from the PSF library
-        (:func:`getpsfcal`).  Cannot be used with ``psfid`` or
-        ``modelpsf``.  One of the three PSF options is required.  Default
-        False.
     clobber : bool, optional, keyword-only
         Rebuild, and reprocess the exposures, even if they exist.
         Default False.
@@ -196,9 +174,9 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
     ValueError
         If ``fpiid`` is empty or not an FPI exposure of its night, ``name``
         differs from it, no FPI exposures are found, or the PSF options are
-        missing or conflict.
+        both missing.
     RuntimeError
-        If no library PSF matches, or the solution files were not written.
+        If the solution files were not written.
 
     Notes
     -----
@@ -242,20 +220,13 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
                   + ", ".join(f"{value:08d}" for value in exposures))
 
         # 2. The PSF to extract with
-        selected_psf = psfid
-        if librarypsf:
-            if psfid is not None or modelpsf is not None:
-                raise ValueError(
-                    "librarypsf cannot be combined with psfid or modelpsf")
-            selected_psf = _select_library_psf(
-                number, mjd=mjd, telescope=telescope, unlock=unlock)
-        if selected_psf is None and modelpsf is None:
-            raise ValueError("psfid, modelpsf, or librarypsf is required")
+        if psfid is None and modelpsf is None:
+            raise ValueError("psfid or modelpsf is required")
 
         # 3. Reduce them to 1D, and 4. fit the FPI solution
         _process_exposures(
             exposures, load=load, darkid=darkid, flatid=flatid,
-            psfid=selected_psf, modelpsf=modelpsf, clobber=clobber,
+            psfid=psfid, modelpsf=modelpsf, clobber=clobber,
             unlock=unlock, verbose=verbose)
         _run_fpi_solution(
             mjd, observatory=observatory, apred=apred, number=number,
@@ -265,131 +236,3 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
         if missing:
             raise RuntimeError(
                 "FPI wavelength solution did not create: " + ", ".join(missing))
-
-
-# ----------------------------------------------------------------------
-# PSF library selection (IDL getpsfcal), formerly getpsfcal.py
-# ----------------------------------------------------------------------
-
-def _parse_psflibrary(output):
-    """Parse the PSF ID from the "PSF FLAT RESULTS:" block of the psflibrary
-    output (None if absent).
-    """
-    lines = output.splitlines()
-    try:
-        start = next(i for i, line in enumerate(lines)
-                     if line.startswith("PSF FLAT RESULTS:"))
-    except StopIteration:
-        return None
-    for line in lines[start + 1 :]:
-        if not line.strip():
-            break
-        fields = line.split()
-        if len(fields) >= 2 and fields[1].isdigit():
-            return int(fields[1])
-    return None
-
-
-def getpsfcal(
-    num,
-    *,
-    mjd,
-    telescope,
-    psf_files=(),
-    psflibrary=None,
-    exposure_rows=(),
-    makecal_func=None,
-    verify_files_func=None,
-    unlock=False,
-):
-    """Choose the PSF calibration to extract an exposure with.
-
-    Python version of IDL ``getpsfcal.pro``.  Since the FPS era (MJD >=
-    59556) the fiber positions change from field to field, so the PSF
-    has to match the exposure.  The choice is made in this order:
-
-    1. If ``psflibrary`` (by default, for MJD >= 59556): run the
-       ``psflibrary <observatory> --ims <num>`` command, which picks the
-       library dome flat whose traces best match the exposure, and return
-       the ID from its "PSF FLAT RESULTS:" output.
-    2. Otherwise, or if that fails: of the existing PSF files in
-       ``psf_files``, the one whose ID is closest to ``num``.
-    3. Otherwise: the QUARTZFLAT exposure in ``exposure_rows`` closest to
-       ``num``.  Its PSF is built with ``makecal_func`` and checked with
-       ``verify_files_func``.
-
-    The caller supplies the file list, exposure list and functions, so
-    this function does no database or path lookups itself and can be
-    tested on its own.
-
-    Parameters
-    ----------
-    num : int or array-like of int
-        Exposure number; only the first value is used.
-    mjd : int, keyword-only
-        MJD of the exposure.
-    telescope : str, keyword-only
-        ``"apo25m"`` or ``"lco25m"``; the first three letters are passed
-        to ``psflibrary``.
-    psf_files : sequence of str, optional, keyword-only
-        Paths of existing apPSF files to choose from (step 2).
-    psflibrary : bool, optional, keyword-only
-        Use the PSF library (step 1).  Default None: True for MJD >=
-        59556.
-    exposure_rows : sequence of mapping, optional, keyword-only
-        The night's exposures, with ``num`` and ``exptype`` (step 3).
-    makecal_func : callable, optional, keyword-only
-        ``makecal_func(psf=id, unlock=unlock)`` to build the chosen PSF in
-        step 3.  Without it step 3 returns -1.
-    verify_files_func : callable, optional, keyword-only
-        ``verify_files_func(id) -> bool``: check the PSF was built.
-    unlock : bool, optional, keyword-only
-        Passed to ``makecal_func``.  Default False.
-
-    Returns
-    -------
-    psfid : int
-        The chosen PSF calibration ID, or -1 if none was found or built.
-    """
-    num = int(np.atleast_1d(num)[0])
-    # FPS era (MJD >= 59556): ask the PSF library first
-    fps = int(mjd) >= 59556
-    if psflibrary is None:
-        psflibrary = fps
-    if psflibrary:
-        observatory = telescope[:3].lower()
-        result = subprocess.run(
-            ["psflibrary", observatory, "--ims", str(num)],
-            capture_output=True, text=True, check=False,
-        )
-        if result.returncode == 0:
-            selected = _parse_psflibrary(result.stdout)
-            if selected is not None:
-                return selected
-
-    # Otherwise the existing PSF closest in exposure number
-    candidates = []
-    for item in psf_files:
-        path = Path(item)
-        match = re.search(r"PSF-[abc]-([0-9]{8})", path.name, re.IGNORECASE)
-        if match:
-            candidates.append((int(match.group(1)), item))
-    if candidates:
-        ids = np.array([item[0] for item in candidates])
-        return int(ids[np.argmin(np.abs(ids - num))])
-
-    # Otherwise build one from the nearest quartz flat (-1 if none)
-    rows = [
-        row for row in exposure_rows
-        if str(row["exptype"]).upper() == "QUARTZFLAT"
-    ]
-    if not rows:
-        return -1
-    ids = np.asarray([int(row["num"]) for row in rows])
-    selected = int(ids[np.argmin(np.abs(ids - num))])
-    if makecal_func is None:
-        return -1
-    makecal_func(psf=selected, unlock=unlock)
-    if verify_files_func is not None and not verify_files_func(selected):
-        return -1
-    return selected
