@@ -269,7 +269,45 @@ account, doppler env, `PYTHONNOUSERSITE=1`); inputs copied from SAS.*
 
 ## 5. Recommendation and open questions
 
-*To be written.*
+**Decision (user, 2026-12-26): parked. Not adopted, not run on real data.**
+
+Reasons:
+- **Resolution:** essentially no gain. Reconvolving with R returns the native resolution,
+  0.4% sharper from the tilt (§3.2a). The dither pair improves sampling, not width.
+- **Speed:** roughly 2–4× slower than production ap2d in equal core-time (§4.1), before
+  background, CR masking and a real PSF are added.
+- **The PSF is the real cost.** A full 2D PSF (spatial profile × LSF, plus tilt) would have to
+  be measured and validated across fibers and columns, for every era.
+- **The remaining gains are real but modest and unmeasured:**
+  - an exact R per spectrum;
+  - uncorrelated errors;
+  - proper sampling of dither pairs;
+  - tilt-aware crosstalk.
+  None is known to limit science today.
+- **No help with the chip-a RV offset.** It traces to the templates (RV test bed).
+
+What stays on the branch (`claude/spectroperfectionism-995799`):
+- the working sparse extractor `apred/specperfect.py`, with tests;
+- the review of the 2023 prismatic code, with its R-normalisation bug;
+- the measured PSF tilt (ρ ≈ 0.14, LCO chip b).
+
+Revisit if any of these happens:
+1. The §3.4 simulation (today's `ap2dproc` on frames with a tilted 2D PSF) shows flux, LSF
+   or RV biases above the noise or the RV floor.
+2. Doppler or ASPCAP need an exact per-spectrum, per-pixel R, or honest uncorrelated errors,
+   for a science goal.
+3. Today's dither combination or apStar resampling turns out to broaden the LSF measurably.
+4. A cheap way appears to measure the full 2D PSF from FPI/arc frames, so the PSF cost
+   drops.
+
+Open questions, unanswered when parked:
+- Is the PSF tilt the same on every chip and across the detector? Only one LCO chip-b frame
+  was measured.
+- How does SDSS-V dither today? This decides whether a joint dither solve is possible.
+- A full-chip benchmark against `ap2dproc` on the same core count was not run.
+- About 1.5% of the Monte Carlo error scatter is unexplained (§4.1).
+- DESI timings and citations (`specter`, `gpu_specter`, the DESI pipeline paper) were not
+  checked.
 
 ## References
 
