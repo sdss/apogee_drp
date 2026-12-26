@@ -415,3 +415,51 @@ def test_next_trace_index_crossed_traces_follow_idl_scan():
     k2 = psfcal._next_trace_index(centers, rows)
     np.testing.assert_array_equal(k2, _idl_scan(centers, rows))
     assert np.all(np.diff(k2) >= 0)
+
+
+def _trace_frame(rows=(40.0, 46.0, 80.0), amplitudes=(300.0, 3000.0, 1000.0),
+                 ny=120, nx=400, sigma=1.2):
+    """Straight Gaussian traces on a flat-field-like chip."""
+    y = np.arange(ny, dtype=float)[:, None]
+    flux = np.zeros((ny, nx))
+    for row, amplitude in zip(rows, amplitudes):
+        flux += amplitude * np.exp(-0.5 * ((y - row) / sigma) ** 2)
+    return flux, np.zeros((ny, nx), dtype=np.int64)
+
+
+def test_find_traces_follows_straight_traces():
+    flux, mask = _trace_frame()
+    solution = psfcal.find_traces({"flux": flux, "mask": mask},
+                                  [40.0, 46.0, 80.0], average=10)
+    np.testing.assert_array_equal(solution.fibers, [0, 1, 2])
+    np.testing.assert_allclose(solution.trace,
+                               np.array([[40.0], [46.0], [80.0]]) + 0 * flux[:3],
+                               atol=0.05)   # the bright neighbour's wing
+
+
+def test_find_traces_masked_rows_do_not_pull_a_faint_trace_onto_its_neighbour():
+    # LCO chip a fibers 0/1 and APO chip c fiber 164: a faint trace next
+    # to a bright one, with bad pixels on its far side over many columns.
+    # Skipping the bad pixels biased each centroid toward the bright
+    # neighbour, and the trace walked onto it (0 px apart).  As in IDL, a
+    # column whose window has a bad pixel must give no centroid instead.
+    flux, mask = _trace_frame()
+    mask[36:40, 20:180] = 1
+    solution = psfcal.find_traces({"flux": flux, "mask": mask},
+                                  [40.0, 46.0, 80.0], average=10,
+                                  bad_pixel_bits=1)
+    assert np.max(np.abs(solution.trace[0] - 40.0)) < 0.05
+    assert np.min(np.diff(solution.trace, axis=0)) > 5.5
+
+
+def test_follow_traces_keeps_position_across_fully_masked_columns():
+    flux, mask = _trace_frame()
+    flux[:, 120:150] = np.nan
+    trace = psfcal._follow_traces(flux, mask, np.array([40.0, 46.0, 80.0]),
+                                  average=10)
+    # Columns within ``average`` of the edges are not followed
+    assert np.all(np.isnan(trace[:, :10])) and np.all(np.isnan(trace[:, 390:]))
+    good = np.isfinite(trace)
+    np.testing.assert_allclose(trace[good],
+                               np.broadcast_to([[40.0], [46.0], [80.0]],
+                                               trace.shape)[good], atol=0.05)

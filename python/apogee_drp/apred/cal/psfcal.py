@@ -127,6 +127,73 @@ def _match_peaks(peaks, reference, tolerance=2.0):
     return fibers, positions, distances
 
 
+def _follow_traces(flux, mask, centers, *, average=50, wind=2):
+    """Follow traces across the chip from the middle column, as IDL does.
+
+    Port of the trace-following loops of IDL ``apmkpsf_epsf.pro``.
+
+    1. Smooth each row with a running median over ``average`` columns
+       (IDL ``zap``), skipping NaN (bad) pixels.  Rows that are entirely
+       bad (mask bit 0), except the first and last 4, are set to 0 so they
+       do not stop the traces next to them.
+    2. Step from the middle column to column ``nx - 1 - average``, and from
+       the column left of the middle to column ``average``.  In each
+       column the centroid of a trace is the flux-weighted mean row of the
+       rows within ``wind`` of the previous position, rounded (IDL
+       ``TOTAL(y*psf)/TOTAL(psf)``: all pixels count, negative ones too).
+    3. A NaN in the window makes the centroid NaN: the column is left
+       out of the fit and the trace keeps its previous position.  (The
+       old port skipped NaN and negative pixels instead, so part-masked
+       windows biased the centroid and the trace walked onto a
+       neighbour.)
+
+    Parameters
+    ----------
+    flux : ndarray, shape (ny, nx)
+        Image with bad pixels already set to NaN.
+    mask : ndarray, shape (ny, nx)
+        Pixel mask (bit 0 marks an entirely bad row).
+    centers : ndarray, shape (ntrace,)
+        Row of each trace at the middle column.
+    average : int, optional, keyword-only
+        Running-median width, and the number of edge columns not
+        followed.  Default 50.
+    wind : int, optional, keyword-only
+        Half width in rows of the centroid window.  Default 2.
+
+    Returns
+    -------
+    trace : ndarray, shape (ntrace, nx)
+        Centroid of each trace in each column; NaN where not measured.
+    """
+    ny, nx = flux.shape
+    smooth = numerics.zap(flux, (2 * (int(average) // 2), 1))
+    rowbad = np.all((mask.astype(np.int64) & 1) != 0, axis=1)
+    rowbad[:4] = rowbad[ny - 4:] = False
+    smooth[rowbad] = 0.0
+
+    ntrace = len(centers)
+    trace = np.full((ntrace, nx), np.nan, dtype=float)
+    offsets = np.arange(-wind, wind + 1)
+    for columns in (range(nx // 2, nx - average),
+                    range(nx // 2 - 1, average - 1, -1)):
+        position = np.asarray(centers, float).copy()
+        for column in columns:
+            # IDL nint (round half away from zero) on rows >= 0, clipped
+            middle = np.clip(np.floor(position + 0.5).astype(int), 0, ny - 1)
+            rows = middle[:, None] + offsets[None, :]
+            inside = (rows >= 0) & (rows <= ny - 1)
+            rows = np.clip(rows, 0, ny - 1)
+            values = np.where(inside, smooth[rows, column], 0.0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                measured = (np.sum(values * rows, axis=1)
+                            / np.sum(values, axis=1))
+            trace[:, column] = measured
+            good = np.isfinite(measured)
+            position[good] = measured[good]
+    return trace
+
+
 def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
                 match_tolerance=2.0, bad_pixel_bits=None):
     """Find the fiber traces on one chip of a flat-field exposure.
@@ -143,10 +210,15 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
        Unmatched peaks are dropped, and fibers with no peak (e.g. dead
        fibers) are left out.
     4. Each trace is followed column by column outward from the middle,
-       with a flux-weighted centroid in a 5-pixel window around the
-       previous column's position.
-    5. A quadratic in x is fit to each trace's centroids, ignoring
-       ``min(average, nx/4)`` columns at each edge.
+       as IDL ``apmkpsf_epsf`` does (see :func:`_follow_traces`): on a
+       running median of each row over ``average`` columns (IDL ``zap``),
+       a flux-weighted centroid of the 5 rows around the previous
+       column's position.  A column whose window has a masked pixel gives
+       no centroid, and the trace keeps its last position, so masked
+       regions can not pull a trace onto its neighbour.  Columns within
+       ``average`` of the edges are not followed.
+    5. A quadratic in x is fit to each trace's centroids between columns
+       ``average`` and ``nx - 1 - average`` (exclusive).
 
     Parameters
     ----------
@@ -216,29 +288,15 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
     if fibers.size > reference.size:
         raise ValueError("More traces were matched than reference fibers")
 
-    trace = np.full((fibers.size, nx), np.nan, dtype=float)
-    trace[:, center] = centers
-    previous = centers.copy()
-    for column in range(center + 1, nx):
-        for index in range(fibers.size):
-            measured = peakfit.centroid(smooth[:, column], previous[index])
-            if np.isfinite(measured):
-                trace[index, column] = measured
-                previous[index] = measured
-    previous = centers.copy()
-    for column in range(center - 1, -1, -1):
-        for index in range(fibers.size):
-            measured = peakfit.centroid(smooth[:, column], previous[index])
-            if np.isfinite(measured):
-                trace[index, column] = measured
-                previous[index] = measured
+    trace = _follow_traces(flux, mask, centers, average=average)
 
     x = np.arange(nx, dtype=float)
     coefficients = np.zeros((fibers.size, 3), dtype=float)
     fitted = np.empty_like(trace)
-    edge = min(average, max(nx // 4, 1))
     for index in range(fibers.size):
-        good = np.isfinite(trace[index]) & (x > edge) & (x < nx - edge)
+        # IDL: gd = where(y gt average and y lt 2047-average and finite(trace))
+        good = (np.isfinite(trace[index]) & (x > average)
+                & (x < nx - 1 - average))
         if good.sum() < 3:
             raise ValueError(f"Insufficient valid centroids for fiber {fibers[index]}")
         coefficients[index] = np.polynomial.polynomial.polyfit(
