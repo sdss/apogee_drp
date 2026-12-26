@@ -178,8 +178,10 @@ wavelengths. Rough cost per chip, with 300 × 2048 = 614k unknowns (one core, nu
 | R: local eigen-decomposition per fiber, in overlapping windows of about 96 | ≈ 10⁴ small matrices | ≈ 10 s |
 | each extra iteration (masks, background) | | as above |
 
-For comparison, `extractwing` already spends about 176 s per chip building the EPSF grid
-(code comment). The solve is not the bottleneck. **The cost is the 2D PSF model**: measuring and
+For comparison, production ap2d takes about 200 s per exposure for all three chips: one
+core, two numpy threads, including I/O and flux calibration (production logs, in
+TEMPEST_DAILY_FEASIBILITY.md). The "176 s" comment in `extractwing` is stale: the EPSF grid
+build has since been moved to numba (`build_epsf_grid`). The solve is not the bottleneck. **The cost is the 2D PSF model**: measuring and
 validating P(Δx, Δy; fiber, λ), including its tilt, well enough that its errors stay below the
 noise.
 
@@ -242,8 +244,17 @@ This is a fixed, sparse, multi-fiber rewrite of the 2023 prismatic code, with te
 | R / flux / ivar patches | 12 s | ≈ 60 s (independent patches, so it parallelises) |
 | **total** | ≈ 20 s | **≈ 100 s per chip, ≈ 5 min per exposure** on one machine |
 
-That is similar to today's `extractwing`, which spends about 176 s per chip on the EPSF grid
-alone. A full-chip benchmark belongs on Tempest.
+That is **slower than today**. Production ap2d takes about 200 s per exposure for all three
+chips (one core, two threads, everything included), so under about 65 s per chip. The
+prototype's about 100 s per chip used all the Mac's BLAS threads, so in equal core-time it is
+roughly 2–4× slower than today's extraction. Within reach:
+- run the patches in parallel;
+- move the footprint and A build to numba;
+- reuse A and the patch factorisations between exposures with the same traces (A depends
+  only on the PSF and traces, not on the data; but M changes with ivar).
+
+A full-chip benchmark on Tempest, timed against `ap2dproc` on the same core count, should
+settle it. The "176 s" comment in `extractwing` is stale: the EPSF grid build is now numba.
 
 Not yet in the extractor:
 - a background / scattered-light term;
