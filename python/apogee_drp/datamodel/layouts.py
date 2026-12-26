@@ -190,9 +190,9 @@ _add(Layout("EPSF", EPSF, (
     EMPTY,
     HDU("fibers", kind="table", repeat=True, case="lower"),
 ), description="empirical PSF, one table per fiber"))
-_add(Layout("ETrace", Trace, (HDU("trace", "TRACE", dtype="f4"),),
+_add(Layout("ETrace", Trace, (HDU("trace", "TRACE", aliases=("ETRACE",), dtype="f4"),),
             description="trace positions of a dome flat"))
-_add(Layout("Fiber", Trace, (HDU("trace", "TRACE", dtype="f4"),),
+_add(Layout("Fiber", Trace, (HDU("trace", "TRACE", aliases=("ETRACE",), dtype="f4"),),
             description="trace positions with a row for every fiber"))
 _add(Layout("PSFModel", PSFModel, (
     HDU("profiles", "DATA", dtype="f8"),

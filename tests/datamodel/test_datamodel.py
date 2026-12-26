@@ -358,3 +358,20 @@ def test_from_hdus_lsf_parameters_in_primary_and_extra_tables(tmp_path):
     assert back.io.primary_offset == -1
     assert np.array_equal(back.lsfcoef, pars.T) and back.lsfcoef.dtype.itemsize == 8
     assert np.array_equal(back.lsfarray, cube)
+
+
+@pytest.mark.parametrize("kind", ["ETrace", "Fiber"])
+def test_trace_with_etrace_name_reads_back(tmp_path, kind):
+    # psfcal._write_trace writes apETrace/apFiber with EXTNAME = ETRACE;
+    # IDL files have no EXTNAME.  Both must read (a plate-era sparse build
+    # failed reading an apFiber the fiber builder had just written).
+    from apogee_drp.datamodel.calibration import Trace
+    trace = np.arange(6 * 2048, dtype="f4").reshape(6, 2048)
+    hdr = fits.Header()
+    hdr["EXTNAME"] = "ETRACE"
+    f = dm.write_files(Trace(trace=trace, header=hdr), kind,
+                       tmp_path / f"ap{kind}-a-1.fits")[0]
+    assert fits.getheader(f)["EXTNAME"] == "ETRACE"
+    np.testing.assert_array_equal(dm.read_files(kind, f).trace, trace)
+    idl = _write(tmp_path / "idl.fits", [fits.PrimaryHDU(trace)])
+    np.testing.assert_array_equal(dm.read_files(kind, idl).trace, trace)
