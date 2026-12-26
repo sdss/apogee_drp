@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import copy
+import warnings
 import numpy as np
 import os
 import shutil
@@ -924,6 +925,51 @@ def avgprofile(fibs,cols,hdulist,fiber2hdu):
     return data, xbin, ybin, ybinsm
 
 
+def sparse_column_profile(sim, column, ncbin):
+    """Median row profile of a sparse image over ``ncbin`` columns.
+
+    The profile ``makeprofilegrid`` finds the sparse traces in: the median
+    of each row (4-2043) over columns ``column`` to ``column+ncbin``, with
+    rows 0-3 and 2044-2047 left at zero.  A row that is NaN in every one of
+    those columns (masked by the bad pixel mask) is filled by linear
+    interpolation from its neighbors.  Without this, one masked row made
+    ``np.max`` of the profile NaN, so no peak passed the threshold and the
+    model PSF build failed.
+
+    Parameters
+    ----------
+    sim : ndarray, shape (2048, 2048)
+        Sparse image of one chip, scattered light subtracted.
+    column : int
+        First column of the chunk.
+    ncbin : int
+        Number of columns in the chunk.
+
+    Returns
+    -------
+    sflux : ndarray of float, shape (2048,)
+        The row profile.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> sim = np.ones((2048, 2048)); sim[100, :50] = np.nan
+    >>> prof = sparse_column_profile(sim, 0, 50)
+    >>> bool(np.isfinite(prof).all()), float(prof[100]), float(prof[0])
+    (True, 1.0, 0.0)
+    """
+    sflux = np.zeros(2048, float)
+    with warnings.catch_warnings():
+        # An all-NaN row warns; it is filled below
+        warnings.simplefilter("ignore", RuntimeWarning)
+        sflux[4:2044] = np.nanmedian(sim[4:2044, column:column+ncbin], axis=1)
+    bad = ~np.isfinite(sflux)
+    if bad.any() and (~bad).any():
+        rows = np.arange(2048)
+        sflux[bad] = np.interp(rows[bad], rows[~bad], sflux[~bad])
+    return sflux
+
+
 def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False):
     """
     Construct a grid in X and Y across the detector of average
@@ -1020,9 +1066,8 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False):
     # Column loop
     for i,c in enumerate(columns):
         
-        # Get sparse profile
-        sflux = np.zeros(2048,float)
-        sflux[4:2044] = np.nanmedian(sim[4:2044,c:c+ncbin],axis=1)
+        # Get sparse profile (masked rows filled from their neighbors)
+        sflux = sparse_column_profile(sim, c, ncbin)
         # Find the peaks
         maxind, = argrelextrema(sflux, np.greater)
         gd, = np.where(sflux[maxind] > 0.1*np.max(sflux))

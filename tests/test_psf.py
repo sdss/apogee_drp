@@ -625,3 +625,20 @@ class TestExtractionRegression:
 
         del oldmodel, newmodel, oldout, newout
         gc.collect()
+
+
+def test_sparse_column_profile_fills_a_masked_row():
+    # A plate-era BPM masks chip c row 1842 in the first column chunk; the
+    # NaN row made makeprofilegrid find no sparse traces at all.
+    rows = np.arange(2048, dtype=float)
+    sim = np.tile(np.exp(-0.5 * ((rows - 1840) / 1.5) ** 2)[:, None], (1, 2048))
+    sim[1842, 10:210] = np.nan
+    prof = psf.sparse_column_profile(sim, 10, 200)
+    assert np.isfinite(prof).all()
+    assert prof[:4].sum() == 0 and prof[2044:].sum() == 0
+    expected = 0.5 * (sim[1841, 0] + sim[1843, 0])
+    assert prof[1842] == pytest.approx(expected)
+    assert np.argmax(prof) == 1840
+    # An unmasked chunk is unchanged
+    np.testing.assert_array_equal(psf.sparse_column_profile(sim, 400, 200)[4:2044],
+                                  sim[4:2044, 400])
