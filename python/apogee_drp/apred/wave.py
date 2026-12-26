@@ -2088,35 +2088,33 @@ def getgroup(groups) :
 
 # The FPI version of this calibration program is in the fpi.py module
     
-def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='airglow',vers=None,nosky=False,plot=None):
-    """ Determine positions of skylines for all frames in input planfile
+def sky_rows(p,load,fps=None,nosky=False,inst=None):
+    """ Rows of the sky fibers (300 - fiberid) of a plan.
+
+    Parameters
+    ----------
+    p : dict
+       The plan (as plan.load gives it): platetype, telescope, plateid
+       (the configid for FPS), plugmap (plates), mjd, fixfiberid and
+       APEXP (apo1m).
+    load : ApLoad
+       For the confSummary file name (FPS).
+    fps : bool, optional
+       FPS era.  Default: mjd > 59556.
+    nosky : bool, optional
+       Passed through; set True if an FPS configuration has no sky fibers.
+    inst : str, optional
+       Instrument.  Default p['instrument'] or apogee-n.
+
+    Returns
+    -------
+    skyrows : ndarray
+       Sorted rows of the sky fibers (all 300 for a sky plan).
+    nosky : bool
     """
-    # read planfile
-    if type(planfile) is dict :
-        p = planfile
-        dirname = '.'
-    else :
-        p = plan.load(planfile,np=True)
-        dirname = os.path.dirname(planfile)
-    if dirname == '' : dirname = '.'
     if inst is None : inst = p['instrument'].strip("'") if p.get('instrument') else 'apogee-n'
-    if vers is None : vers = p['apred_vers'].strip("'") if p.get('apred_vers') else 'current'
-    if waveid is None : waveid = int(str(p['waveid']).strip("'")) if p.get('waveid') else None
-    if int(p['mjd'])>59556:
-        fps = True
-    else:
-        fps = False
-    telescope = {'apogee-n':'apo25m','apogee-s':'lco25m'}[inst]
-    observatory = telescope[0:3]
-
-    # set up file reader
-    load = apload.ApLoad(apred=vers,telescope=telescope,instrument=inst,verbose=False)
-
-    # open output line data?
-    if out is not None : f=open(out,'a') 
-    else : f=None
-
-    # get the plugmap to get the sky fibers
+    if fps is None : fps = int(p['mjd'])>59556
+    skyrows = None
     if p['platetype'].strip("'") == 'sky' : 
         skyrows = np.arange(300)
     elif p['platetype'].strip("'") == 'single' : 
@@ -2166,25 +2164,206 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
                               (np.array(plugmap['PLUGMAPOBJ']['spectrographId']) == 2) )[0]
             skyfibers = np.array(plugmap['PLUGMAPOBJ']['fiberId'])[skyind]
             skyrows = np.sort(300-skyfibers)
+    return skyrows, nosky
+
+
+def load_wave_solution(waveid,load,vers):
+    """ Read the wavelength solution of waveid (a DailyWave MJD if < 100000,
+    else an apWave).
+
+    Returns
+    -------
+    waveframe : dict
+       The three chip HDULists.
+    npoly : int
+    allpars : ndarray
+       Solution parameters (refined when the file has 6 HDUs).
+    waves : dict
+       Wavelength array (300, 2048) of each chip.
+    reduxdir : str or None
+       $APOGEE_REDUX/vers/ for a DailyWave, else None.
+    """
+    reduxdir = None
+    #use wavelength solution from specified wavecal
+    print('loading waveid: ', waveid)
+    if int(waveid) < 100000:
+        reduxdir = os.environ['APOGEE_REDUX']+'/'+vers+'/'
+        wavefile = reduxdir+'cal/'+load.instrument+'/wave/'+load.prefix+'Wave-%5d.fits' % waveid
+        waveframe = load._readchip(wavefile,load.prefix+'Wave')
+    else:
+        waveframe = load.apWave(waveid)
+    npoly = waveframe['a'][0].header['NPOLY']
+    allpars = waveframe['a'][3].data
+    if len(waveframe['a']) == 6 : allpars,waves=refine(waveframe['a'][3].data)
+    else : 
+        waves={}
+        for chip in chips : waves[chip]=waveframe[chip][2].data
+    return waveframe, npoly, allpars, waves, reduxdir
+
+
+def group_waves(allpars,group):
+    """ Wavelength arrays of each chip for one dither group of a
+    multi-group solution (npoly=4)."""
+    waves = {}
+    x = np.zeros([3,2048])
+    for ichip,chip in enumerate(chips) :
+        x[0,:] = np.arange(2048)
+        x[1,:] = ichip+1
+        x[2,:] = group
+        waves[chip] = np.zeros([300,2048])
+        for row in np.arange(300) :
+            waves[chip][row,:] = func_multi_poly(x,*allpars[:,row],npoly=4)
+    return waves
+
+
+def skyshift(frame,skyrows,waves,skylines,out=None,telescope='apo25m',mjd=None,
+             instrument='apogee-n'):
+    """ Fit the sky-line pixel shift of one exposure.
+
+    The fit is dpixel = w[0]*row + w[1+chip]: a global slope with row and
+    one offset per chip, from the airglow lines with USEWAVE=1 found in
+    the sky fibers.  The line search is widened (estsig x1.15, up to 5
+    tries) until 90% of the lines are found in more than 5 fibers.
+
+    Parameters
+    ----------
+    frame : dict
+       The three chip HDULists of the ap1D (flux in HDU 1), as
+       ApLoad.ap1D gives them.
+    skyrows : ndarray
+       Rows of the sky fibers (sky_rows).
+    waves : dict
+       Wavelength array (300, 2048) of each chip of the base solution.
+    skylines : Table
+       The sky line list (data/skylines/airglow.txt).
+    out : file, optional
+       Line data are written to it.
+    telescope : str
+       apo1m: no slope is fitted.
+    mjd : int
+       Before 56860 (apogee-n), fibers on rows > 200 of chip c are not
+       used (persistence).
+    instrument : str
+
+    Returns
+    -------
+    dict
+       ok : bool
+          False when too few lines were found; w is then None.
+       w : ndarray (4) or None
+          The fit, or None when it failed.
+       linestr : ndarray
+          The lines found (findlines).
+       use : ndarray
+          Indices of linestr used, before outlier rejection.
+       nuse, nlines : int
+          Lines found in more than 5 fibers, and lines with USEWAVE=1.
+    """
+    # Only use USEWAVE=1 lines for fit (can output others to derive wavelengths)
+    gd = np.where(skylines['USEWAVE'] == 1)[0]
+    nuse = 0
+    fact = 1.
+    niter = 0
+    while (nuse < 0.9*len(gd)) & (niter < 5) :
+        linestr = findlines(frame,skyrows,waves,skylines,out=out,estsig=1.*fact)
+        use = []
+        nuse = 0
+        for line in skylines['WAVE'][gd] :
+            j = np.where((linestr['wave'] == line) & (linestr['peak'] > 500.) )[0]
+            print(line,len(j),linestr['wave_found'][j].mean(),linestr['wave_found'][j].std())
+            use.extend(j)
+            # If we found this line in more than 5 fibers, count it
+            if len(j) > 5: nuse+=1
+        use = np.array(use)
+        print('fact : {:f} nuse: {:d}  ngd: {:d}'.format(fact,nuse,len(gd)))
+        fact *= 1.15
+        niter += 1
+        
+    # Not enough lines to use
+    nlines = len(gd)
+    if nuse < 0.9*len(gd):
+        return {'ok':False,'w':None,'linestr':linestr,'use':use,'nuse':nuse,'nlines':nlines}
+
+    # Remove persistence affected fibers
+    if mjd is not None and int(mjd) < 56860 and instrument == 'apogee-n' :
+        mask = np.ones(len(use), dtype=bool) # all elements included/True.
+        bd = np.where((linestr['row'][use] > 200) & (linestr['chip'][use] == 3) )[0]
+        mask[bd] = False              # Set unwanted elements to False
+        use = use[mask]
+
+    # Solve for 4 parameter fit to dpixel, with linear trend with row, plus 2 chip offsets
+    design = np.zeros([len(use),4])
+    # Global slope with rows
+    design[:,0] = linestr['row'][use]
+    # Offset of each chip
+    for ichip in range(3) :
+        gd = np.where(linestr['chip'][use] == ichip+1)[0]
+        design[gd,ichip+1] = 1.
+    y = linestr['dpixel'][use]
+    # Reject outliers
+    med = np.median(y)
+    gd = np.where(np.abs(y-med) < 2.5)[0]
+    gd = np.where(np.abs(y-med) < 0.5)[0]
+    design = design[gd,:]
+    y = y[gd]
+    # If 1m, don't solve for a slope, not enough information
+    if telescope == 'apo1m' : design = design[:,1:4]
+    # Solve
+    w = None
+    try : w = np.linalg.solve(np.dot(design.T,design), np.dot(design.T, y))
+    except :
+        traceback.print_exc()
+        print('fit failed ....')
+        #pdb.set_trace()
+    if telescope == 'apo1m' and w is not None : w=np.append([0.],w)
+    return {'ok':True,'w':w,'linestr':linestr,'use':use,'nuse':nuse,'nlines':nlines}
+
+
+def shift_wave_pars(allpars,w,npoly=4):
+    """ Wavelength-solution parameters shifted by a sky-line fit w
+    (skyshift): each chip's pixel offset decreases by w[0]*row + w[1+chip]."""
+    newpars = copy.copy(allpars)
+    for ichip in range(3) :
+        newpars[npoly+ichip,:] -= (w[0]*np.arange(300) + w[ichip+1])
+    return newpars
+
+
+def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='airglow',vers=None,nosky=False,plot=None):
+    """ Determine positions of skylines for all frames in input planfile
+    """
+    # read planfile
+    if type(planfile) is dict :
+        p = planfile
+        dirname = '.'
+    else :
+        p = plan.load(planfile,np=True)
+        dirname = os.path.dirname(planfile)
+    if dirname == '' : dirname = '.'
+    if inst is None : inst = p['instrument'].strip("'") if p.get('instrument') else 'apogee-n'
+    if vers is None : vers = p['apred_vers'].strip("'") if p.get('apred_vers') else 'current'
+    if waveid is None : waveid = int(str(p['waveid']).strip("'")) if p.get('waveid') else None
+    if int(p['mjd'])>59556:
+        fps = True
+    else:
+        fps = False
+    telescope = {'apogee-n':'apo25m','apogee-s':'lco25m'}[inst]
+    observatory = telescope[0:3]
+
+    # set up file reader
+    load = apload.ApLoad(apred=vers,telescope=telescope,instrument=inst,verbose=False)
+
+    # open output line data?
+    if out is not None : f=open(out,'a') 
+    else : f=None
+
+    # get the plugmap to get the sky fibers
+    skyrows, nosky = sky_rows(p,load,fps=fps,nosky=nosky,inst=inst)
     if not nosky :
         skylines = ascii.read(os.environ['APOGEE_DRP_DIR']+'/data/skylines/'+skyfile+'.txt')
 
     # if we have a wavecal, get the wavelength array
     if waveid > 0 :
-        #use wavelength solution from specified wavecal
-        print('loading waveid: ', waveid)
-        if int(waveid) < 100000:
-            reduxdir = os.environ['APOGEE_REDUX']+'/'+vers+'/'
-            wavefile = reduxdir+'cal/'+load.instrument+'/wave/'+load.prefix+'Wave-%5d.fits' % waveid
-            waveframe = load._readchip(wavefile,load.prefix+'Wave')
-        else:
-            waveframe = load.apWave(waveid)
-        npoly = waveframe['a'][0].header['NPOLY']
-        allpars = waveframe['a'][3].data
-        if len(waveframe['a']) == 6 : allpars,waves=refine(waveframe['a'][3].data)
-        else : 
-            waves={}
-            for chip in chips : waves[chip]=waveframe[chip][2].data
+        waveframe, npoly, allpars, waves, reduxdir = load_wave_solution(waveid,load,vers)
     
     # loop over all frames in the planfile and assess skylines in each
     grid = []
@@ -2197,15 +2376,7 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
             if not nosky : plot = dirname+'/plots/skypixshift-'+name+'-'+skyfile
             if group >= 0 :
                 allpars = waveframe['a'][3].data
-                waves = {}
-                x = np.zeros([3,2048])
-                for ichip,chip in enumerate(chips) :
-                    x[0,:] = np.arange(2048)
-                    x[1,:] = ichip+1
-                    x[2,:] = group
-                    waves[chip] = np.zeros([300,2048])
-                    for row in np.arange(300) :
-                        waves[chip][row,:] = func_multi_poly(x,*allpars[:,row],npoly=4)
+                waves = group_waves(allpars,group)
         else :
             # Use existing wavelength solution from ap1D file after ap1dwavecal has been run
             for chip in chips : waves[chip] = frame[chip][4].data
@@ -2216,70 +2387,21 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
             linestr = None
         else :
 
-            # Only use USEWAVE=1 lines for fit (can output others to derive wavelengths)
-            gd = np.where(skylines['USEWAVE'] == 1)[0]
-            nuse = 0
-            fact = 1.
-            niter = 0
-            while (nuse < 0.9*len(gd)) & (niter < 5) :
-                linestr = findlines(frame,skyrows,waves,skylines,out=f,estsig=1.*fact)
-                use = []
-                nuse = 0
-                for line in skylines['WAVE'][gd] :
-                    j = np.where((linestr['wave'] == line) & (linestr['peak'] > 500.) )[0]
-                    print(line,len(j),linestr['wave_found'][j].mean(),linestr['wave_found'][j].std())
-                    use.extend(j)
-                    # If we found this line in more than 5 fibers, count it
-                    if len(j) > 5: nuse+=1
-                use = np.array(use)
-                print('fact : {:f} nuse: {:d}  ngd: {:d}'.format(fact,nuse,len(gd)))
-                fact *= 1.15
-                niter += 1
-                
+            res = skyshift(frame,skyrows,waves,skylines,out=f,
+                           telescope=p['telescope'].strip("'"),mjd=int(p['mjd']),instrument=inst)
+            linestr, use = res['linestr'], res['use']
             # Not enough lines to use
-            if nuse < 0.9*len(gd):
+            if not res['ok']:
                 print('Not enough lines to use for frame ',name)
                 continue
-
-            # Remove persistence affected fibers
-            if int(p['mjd']) < 56860 and inst == 'apogee-n' :
-                mask = np.ones(len(use), dtype=bool) # all elements included/True.
-                bd = np.where((linestr['row'][use] > 200) & (linestr['chip'][use] == 3) )[0]
-                mask[bd] = False              # Set unwanted elements to False
-                use = use[mask]
-
-            # Solve for 4 parameter fit to dpixel, with linear trend with row, plus 2 chip offsets
-            design = np.zeros([len(use),4])
-            # Global slope with rows
-            design[:,0] = linestr['row'][use]
-            # Offset of each chip
-            for ichip in range(3) :
-                gd = np.where(linestr['chip'][use] == ichip+1)[0]
-                design[gd,ichip+1] = 1.
-            y = linestr['dpixel'][use]
-            # Reject outliers
-            med = np.median(y)
-            gd = np.where(np.abs(y-med) < 2.5)[0]
-            gd = np.where(np.abs(y-med) < 0.5)[0]
-            design = design[gd,:]
-            y = y[gd]
-            # If 1m, don't solve for a slope, not enough information
-            if p['telescope'].strip("'") == 'apo1m' : design = design[:,1:4]
-            # Solve
-            try : w = np.linalg.solve(np.dot(design.T,design), np.dot(design.T, y))
-            except :
-                traceback.print_exc()
-                print('fit failed ....')
-                #pdb.set_trace()
-            if p['telescope'].strip("'") == 'apo1m' : w=np.append([0.],w)
+            # A failed fit keeps the previous frame's parameters (as before)
+            if res['w'] is not None:
+                w = res['w']
             print('fit parameters: ', w)
 
         if waveid > 0 :
             # Adjust wavelength solution based on skyline fit
-            newpars = copy.copy(allpars)
-            for ichip in range(3) :
-                newpars[npoly+ichip,:] -= (w[0]*np.arange(300) + w[ichip+1])
-            allhdu = save_apWave(newpars,npoly=npoly)
+            allhdu = save_apWave(shift_wave_pars(allpars,w,npoly=npoly),npoly=npoly)
 
             # Rewrite out 1D file with adjusted wavelength information
             outname = load.filename('1D',num=int(name),mjd=load.cmjd(int(name)))
