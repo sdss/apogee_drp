@@ -71,3 +71,24 @@ def test_production_round_trip(kind, directory, pattern, tmp_path):
     data = dm.read_files(kind, source)
     written = dm.write_files(data, kind, tmp_path / source.name)[0]
     assert compare_files(source, written) == []
+
+
+# The exposure spectra that are written compressed (.fits.fz, design
+# M2/M6), and the other large files that could be.
+COMPRESSED = ["2D", "1D", "Cframe", "Plate", "Visit", "Flux", "Wave", "LSF"]
+
+
+@pytest.mark.parametrize("kind", COMPRESSED)
+def test_production_compressed_round_trip(kind, tmp_path):
+    """Written compressed (.fits.fz) and read back: the same file, the
+    images bit for bit; and written uncompressed again from the compressed
+    file: identical to the original."""
+    _, directory, pattern = next(c for c in CASES if c[0] == kind)
+    source = _newest(directory, pattern)
+    data = dm.read_files(kind, source)
+    packed = dm.write_files(data, kind, tmp_path / (source.name + ".fz"))[0]
+    assert compare_files(source, packed, compressed=True) == []
+    again = dm.write_files(dm.read_files(kind, packed), kind,
+                           tmp_path / source.name)[0]
+    assert compare_files(source, again) == []
+    print(f"{source.name}: {source.stat().st_size / Path(packed).stat().st_size:.2f}x")

@@ -8,7 +8,7 @@ the older variants found in production (see :mod:`.fitsio`):
 - files without EXTNAMEs (IDL), matched by position;
 - old apLSF with LSFPARS in the primary HDU;
 - old apWave with fewer, unnamed HDUs and no GROUPS TABLE;
-- ap1D with or without WAVELENGTH/WAVEPARS/FPITABLE;
+- ap1D with or without WAVELENGTH/WAVEPARS/FPITABLE (and FLUXCAL, new);
 - apVisit with HDU 11 the visit table (IDL) or FLUX CONVERSION (Python).
 
 Names (``extname``) and header cards here are what is written for new
@@ -120,7 +120,21 @@ _add(Layout("1D", ChipFrame, (
                  " 7 Polynomial parameters (first is a zero-point offset",
                  "                     in addition to the pixel offset)")),
     HDU("fpitable", "FPITABLE", kind="table", optional=True, case="lower"),
-), description="extracted spectra of one exposure (ap2d)"))
+    HDU("fluxcal", "FLUXCAL", dtype="f4", optional=True,
+        cards=_PIXEL_FIBER + (("BUNIT", "Flux calibration (apFlux)"),)),
+), description="calibrated extracted spectra of one exposure (calib1d; ap2d until M6)"))
+
+_add(Layout("1X", ChipFrame, (
+    EMPTY,
+    HDU("flux", "FLUX", dtype="f4",
+        cards=_PIXEL_FIBER + (("BUNIT", "Flux (ADU)"),)),
+    HDU("err", "ERROR", dtype="f4",
+        cards=_PIXEL_FIBER + (("BUNIT", "Error (ADU)"),)),
+    HDU("mask", "MASK", dtype="i2",
+        cards=_PIXEL_FIBER + (("BUNIT", "Flag Mask (bitwise)"),),
+        history=_MASK_HISTORY),
+), description="extracted spectra of one exposure, not flux-calibrated and "
+               "without wavelengths (2d)"))
 
 _add(Layout("Cframe", ChipFrame, (EMPTY,) + _spectra(coef_axes=_PIXEL_FIBER, history=True) + (
     HDU("plugmap", "PLUGMAP", kind="table"),
