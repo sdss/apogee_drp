@@ -124,6 +124,7 @@ Found in M1, in `mkplan.make_mjd5_yaml`. `plan/recipe.py` reproduces all three f
 | HDUs 4–6 | – | WAVELENGTH, WAVECOEF, FPITABLE (as today; FPITABLE empty when sky lines were used) |
 | HDU 7 | – | **FLUXCAL**: the apFlux array that was divided in |
 | Size, uncompressed | ~18 MB per exposure | ~36 MB per exposure (ap2D: ~126 MB) |
+| Size, compressed (measured) | ~12 MB per exposure | ~24 MB per exposure (ap2D: ~84 MB) |
 
 The ap1D keeps today's HDUs 0–6 in the same order. FLUXCAL is added at the end, so readers that go by HDU number still work. The name `ap1X` doesn't begin with `ap1D`, so a pattern like `ap1D*` or `*1D*` can't pick up an uncalibrated extraction. There was one such pattern in the pipeline (`cal/mklittrow.py:121`, an unused module now deleted), and users' scripts will have more.
 
@@ -143,7 +144,17 @@ The ap1D keeps today's HDUs 0–6 in the same order. FLUXCAL is added at the end
 
 The files are written in-process by the datamodel writer, as astropy `CompImageHDU`s; no `fpack` program is needed. The data come back bit for bit, headers stay uncompressed (fast header reads), and single HDUs can be read without decompressing the rest. astropy and fitsio read these files directly. Command-line and IDL users need `funpack` (from cfitsio). The `.fits.fz` name follows the ap2Dmodel precedent (`ap2d.py:1385`; ApLoad adds the suffix, `apload.py:1225`).
 
-Lossy quantization would save more, but it changes every pixel by a fraction of the noise, and on arc and FPI ap1X spectra that could move the line centres that set the wavelength zero point. The real compression ratios are not measured yet (open question 1). The estimate is about 2× overall: the mask and the smooth WAVELENGTH and FLUXCAL arrays compress well, and noisy flux and errors only about 1.2–1.5×. WAVELENGTH stays float64. float32 spacing at 16000 Å is ~0.002 Å, ~0.04 km/s, too coarse for RVs.
+Lossy quantization would save more, but it changes every pixel by a fraction of the noise, and on arc and FPI ap1X spectra that could move the line centres that set the wavelength zero point. **Measured** (2026-12-25, read-only at Utah, compressed copies in scratch; astropy `CompImageHDU`, GZIP_2 with `quantize_level=0` for floats, RICE_1 for masks). Every image HDU read back bit for bit, on ap1D, apCframe and ap2D from three eras:
+
+| File | Ratio |
+|---|---|
+| ap1D, FPS APO (61381; chips a, b, c of 58190020, and arc 58190004) | 1.49–1.56 |
+| ap1D, plate era (59218) | 1.55 |
+| as1D, LCO (60000) | 1.56 |
+| apCframe (61381, 59218; binary table not compressed) | 1.43–1.44 |
+| ap2D (61381, science and arc) | 1.48–1.51 |
+
+Per HDU of an ap1D chip: FLUX 1.26, ERROR 1.29, MASK 5.4, WAVELENGTH (float64) 1.54, WAVECOEF 1.9. So it is about 1.5×, not the 2× estimated: the noisy FLUX and ERROR dominate. ap1X (FLUX, ERROR, MASK) is also about 1.5×. Together the compressed ap1X and ap1D (~36 MB) take about what today's uncompressed ap1D does. Writing one chip takes ~0.5 s; reading one HDU ~0.05 s more than uncompressed. (The test's copy of the apCframe binary table changed only the trailing-space padding of string columns; the datamodel writer, which writes these tables today, keeps them as they are.) WAVELENGTH stays float64. float32 spacing at 16000 Å is ~0.002 Å, ~0.04 km/s, too coarse for RVs.
 
 ### 4.2 Recipes: resolved in the `2d` driver
 
@@ -261,7 +272,7 @@ For an OBJECT recipe with an fpiid, `calib1d` measures that exposure's own FPI-f
 - **FPI lit: the FPI shift is used.** FPI is the better reference, so one dark frame doesn't take it away from the others. This fixes B1, where the last frame decides for the whole visit.
 - **FPI unlit: sky lines are used.**
 - **For every FPI exposure the sky shift is fitted too, as a check.** Object exposures always have sky fibers. The difference FPI − sky goes in the header (`FPISKY`) and the recipe row.
-- **A visit that mixes FPI and sky exposures** is flagged in the visit summary when the FPI − sky difference exceeds a threshold, to be set from real data (open question 2). Both methods tie back to the same arc zero point, so mixing should be fine if the differences are small. If they turn out to be systematically large, mixed visits can be switched to "all sky" later; that is a one-line rule change.
+- **A visit that mixes FPI and sky exposures** is flagged in the visit summary when the FPI − sky difference exceeds a threshold, to be set from real data (open question 1). Both methods tie back to the same arc zero point, so mixing should be fine if the differences are small. If they turn out to be systematically large, mixed visits can be switched to "all sky" later; that is a one-line rule change.
 
 The measured flux and the decision go in the header (`FPIFLUX`, `WSHIFT`).
 
@@ -470,9 +481,9 @@ From a grep of `origin/daily` (`ap2d`, `ap2dproc`, `ap1dwavecal`, `skycal`, `fpi
 | `python/apogee_drp/utils/plan.py` | Tolerate plans without the removed keys. |
 | `python/apogee_drp/utils/platedata.py`, `database/catalogdb.py`, `utils/apload.py` | One DB session per visit passed to every `catalogdb` function; the confSummary parsed once (`apfield` reads the field ID from the header lines); the bright-neighbour check and the fallback loop (`platedata.py:955-972`) batched within the visit. |
 | `python/apogee_drp/apred/ap1dvisit.py`, `apred/visit/read.py` | The visit task makes its apPlateData (`platedata.getdata`) before ap1dvisit, or reads it if it exists. |
-| `python/apogee_drp/utils/apload.py` | `1X` as a file type; `.fz` for 1D and 1X (as `2Dmodel`, `:1225`); look for `.fits.fz` then `.fits`. |
-| SDSS `tree` (external repo) | New species `ap1X`; `ap1D` path with `.fz`. A tree PR and release; until then ApLoad carries the templates locally. |
-| `python/apogee_drp/datamodel/{layouts,fitsio,products}.py` | New `1X` layout; `1D` gains optional FLUXCAL; a per-type `compress` setting; the engine writes and reads `CompImageHDU` (its image test, `fitsio.py:205`, must accept them); `products.py` entry for 1X. |
+| `python/apogee_drp/utils/apload.py` | Done in M2: `1X` named as `1D` with `1X` for `1D`; for 1D and 1X (`FZ_ROOTS`) `filename()` gives the `.fits.fz` file if it exists, else the `.fits` one, else the new name: `.fits.fz` for the roots in `ApLoad.fz_write` (1X now; 1D added in M6). `fz=True/False` chooses. `ap1X()` reader. |
+| SDSS `tree` (external repo) | Not needed by the pipeline: ApLoad derives the ap1X name and adds `.fz` itself (as for `2Dmodel`). A `tree` entry for `ap1X` is only for `sdss_access` downloads, after a data release. |
+| `python/apogee_drp/datamodel/{layouts,fitsio}.py`, `__init__.py` | Done in M2: new `1X` layout; `1D` gains optional FLUXCAL (HDU 7); a name ending in `.fz` is written compressed (`compressed_hdu`; `compress=` overrides); `dm.write` names 1D/1X by `fz_write`; compressed images are never matched as tables (in astropy 5, at Utah, `CompImageHDU` is a `BinTableHDU` subclass). `products.py` stays the `makecal` products only. |
 | `python/apogee_drp/database/apogeedb.py` + DB server | `exposure_recipe` table; QA columns on `exposure_status` (schema on the server); ingest. |
 | `python/apogee_drp/astra/` (whole subpackage) | Deleted. Nothing imports it; `astra/ap2d.py` runs IDL on yanny plans. Can be its own small PR at any time. |
 | `bin/ap2d` | New command line (section 4.11); `--planfile` shim; `--num` no longer makes a 2DPlan through `mkplan` (`bin/ap2d:68-109`). |
@@ -512,7 +523,7 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 | M0 | Fix B2, B3, B4, B5, B7 in today's `ap2d()` (it is what production runs until M6). | `visit-ap2d-28742`, `visit-apred-28742` identical. Unit test with per-frame psfids. |
 | M0b | QA in ap3d headers; `check.py` measure/threshold split; `queue_wait`'s `on_progress`; the ap3d gather callback replaces `check_ap3d`'s loop; QA columns in `exposure_status` (test DB first). Independent of the rest. | QA masks from the headers equal `check.check()` on the same exposures for 61381; ap2D data identical (only new cards); gather test with killed tasks. |
 | M1 | `plan/recipe.py`: rule table, resolver, build list; `mkplan` imports the grouping. Nothing calls it yet. | No compute: resolve MJD 61381 and a sample of nights (plate era, FPS before/after 59604, LCO, a night without dome flats) and compare to those nights' plan files, to `rundailycals`' selections, and to the settings in the existing apFlux/apWave/apWaveFPI headers. Every difference gets a reason or a rule fix. |
-| M2 | Datamodel: `1X` layout, FLUXCAL, compressed read/write, ApLoad `.fz` and `1X`, the `tree` entry. Measure compression on production files. | Round-trip tests (compressed and back, bit-identical) on the newest production ap1D of each era; the measured ratios recorded here. |
+| M2 | Datamodel: `1X` layout, FLUXCAL, compressed read/write, ApLoad `.fz` and `1X`. (Compression measured, section 4.1.) | Round-trip tests (compressed and back, bit-identical) on the newest production ap1D of each era. **Done** (2026-12-25, branch `claude/ap2d-m2-datamodel`): at Utah (astropy 5.0) the newest production ap2D, ap1D, apCframe, apPlate, apVisit, apFlux, apWave and apLSF were written compressed, read back bit for bit, and written uncompressed again identical to the original (1.26–3.1×); `tests/datamodel/test_compression.py` passes under astropy 5.0 and 7.2. Nothing writes `.fits.fz` in production yet. |
 | M3 | `skyshift`/`fpishift` split out of `skycal`/`fpi1dwavecal`. | `visit-ap2d-28742`, a sky plan (28529/61370) and an FPI plan: ap1D identical. |
 | M4 | `2d` and `calib1d` as functions (`ap2d --substeps`), with `ap2d --planfile` as a shim over them; the FPI decision in "plan-compatible" mode (last frame decides). | `visit-ap2d-28742` through the shim vs old: ap1D WAVELENGTH, WAVECOEF, FPITABLE and MASK identical, FLUX/ERROR within 1e-6 relative; ap2Dmodel identical. `rerun-calib1d` case added. |
 | M5 | Cal builders read ap1X; `cal/lsf.py` and Littrow use work directories. | `cal-flux-58190013`, `cal-wave-58190004`, `cal-dailywave-61381`, `cal-fpi-58190009`, `cal-lsf-53780015`, `cal-littrow-13400052`: products identical; no extra files left in the exposures directory. |
@@ -530,8 +541,8 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 | The resolver differs from `mkplan`/`rundailycals` on an edge case (no dome flats, plug groups at LCO, where the gang-state logic is known not to work, `mkplan.py:938`; apo1m; plate-era sky frames). | M1's no-compute comparison over many nights; `mkplan` imports the same grouping code. |
 | The model-PSF extraction isn't bit-reproducible, so identical-output checks are noisy. | Old and new in one Slurm job; the harness's existing tolerance for ap2Dmodel. |
 | The ~1e-7 flux change hides a real difference. | The tolerance check applies to FLUX/ERROR only; everything else must be identical; the ratio new/old is checked to be ~1 per pixel, not just within tolerance. |
-| The `tree` release lags the code. | ApLoad carries the ap1X and `.fz` templates locally until the release. |
-| Disk: two 1D files per exposure. | Both compressed; ap1X (~15% of the ap2D's size) can be deleted once a night is final. |
+| The `tree` release lags the code. | Not a dependency: ApLoad names ap1X and `.fz` itself. |
+| Disk: two 1D files per exposure. | Both compressed (measured ~1.5×): together about today's uncompressed ap1D. ap1X (~15% of the ap2D's size) can be deleted once a night is final. |
 | External readers of `.fits` ap1D paths (`sdss_access` users, scripts) and IDL. | Few users of ap1D outside the pipeline; old reductions unchanged; IDL users can `funpack`. |
 | `calib1d` must wait for all of `cal`; one failed product could hold back the night. | The `calib1d` driver falls back to the next product (section 4.2); exposures with no usable calibration are reported, not blocking. |
 | The gather misses or double-counts an exposure. | `queue_wait` passes each task on once and makes a final call with everything left; rows are appended and the latest wins (`exposure_status`) or updated in place (`exposure_recipe`); tested with killed tasks (M0b). |
@@ -573,7 +584,6 @@ Each step merges on its own after a check. Comparisons are HDU by HDU, including
 
 ### Still open
 
-1. **Compression ratios.** These need a read-only test on about 10 production ap1D/apCframe files at Utah: write compressed copies to scratch and check they read back bit-identical. It is not run yet and is waiting for your OK.
-2. **The FPI − sky threshold** for flagging mixed visits, to be set from M7's data.
-3. **Compressing ap2D** (~126 MB per exposure, uncompressed today) with the same mechanism, as a follow-up.
-4. **Quick fixes to today's `mkplan`** (section 4.10.1, and the three bugs found in M1, section 3): worth doing before the redesign, given full reruns take days?
+1. **The FPI − sky threshold** for flagging mixed visits, to be set from M7's data.
+2. **Compressing ap2D** (~126 MB per exposure, uncompressed today) with the same mechanism, as a follow-up. Measured 1.48–1.51× (section 4.1): ~42 MB saved per exposure.
+3. **Quick fixes to today's `mkplan`** (section 4.10.1, and the three bugs found in M1, section 3): worth doing before the redesign, given full reruns take days?
