@@ -6,7 +6,7 @@ Every file type has a layout (:mod:`.layouts`), and one engine
 ======================  ==================================================
 Container               File types
 ======================  ==================================================
-:class:`ChipFrame`      ap2D, ap1D, apCframe, apPlate (one chip each);
+:class:`ChipFrame`      ap2D, ap1X, ap1D, apCframe, apPlate (one chip each);
                         three chips make a :class:`Frame`
 :class:`StarSpectrum`   apVisit
 calibration classes     apBPM, apDark, apDarkRate, apDetector, apFlat,
@@ -17,7 +17,10 @@ calibration classes     apBPM, apDark, apDarkRate, apDetector, apFlat,
                         files make a :class:`ChipSet`
 ======================  ==================================================
 
-File names come from ``ApLoad`` (sdss-tree) and :mod:`.products`.
+File names come from ``ApLoad`` (sdss-tree) and :mod:`.products`.  A
+name ending in ``.fz`` is written tile-compressed, losslessly
+(:func:`~apogee_drp.datamodel.fitsio.compressed_hdu`); compressed files
+are read like any other.
 
 Examples
 --------
@@ -97,7 +100,8 @@ def read_files(kind: str, files: PathLike | Sequence[PathLike], *, fields=None):
 
 
 def write_files(data: Any, kind: str, files: PathLike | Sequence[PathLike], *,
-                overwrite: bool = True, checksum: bool = False) -> List[str]:
+                overwrite: bool = True, checksum: bool = False,
+                compress: bool | None = None) -> List[str]:
     """Write a container, or the chips of a Frame/ChipSet, to files.
 
     Parameters
@@ -111,6 +115,9 @@ def write_files(data: Any, kind: str, files: PathLike | Sequence[PathLike], *,
         Default True.
     checksum : bool, optional, keyword-only
         Add CHECKSUM/DATASUM.  Default False.
+    compress : bool, optional, keyword-only
+        Tile-compress the images losslessly.  Default: for names ending in
+        ``.fz``.
 
     Returns
     -------
@@ -129,7 +136,8 @@ def write_files(data: Any, kind: str, files: PathLike | Sequence[PathLike], *,
     items = list(data) if isinstance(data, (Frame, ChipSet, list, tuple)) else [data]
     if len(items) != len(files):
         raise ValueError(f"{len(items)} containers but {len(files)} file names")
-    return [write_layout(item, f, lay, overwrite=overwrite, checksum=checksum)
+    return [write_layout(item, f, lay, overwrite=overwrite, checksum=checksum,
+                         compress=compress)
             for item, f in zip(items, files)]
 
 
@@ -211,8 +219,20 @@ def write(data: Any, kind: str, load=None, *, apred: str | None = None,
           checksum: bool = False, **kwargs) -> List[str]:
     """Write a file type under its pipeline names (see :func:`filenames`
     and :func:`write_files`).
+
+    The exposure spectra that may be compressed (``ApLoad`` ``FZ_ROOTS``:
+    1D, 1X) are written as ``.fits.fz`` when their root is in
+    ``load.fz_write``, else as ``.fits``, whichever file exists; pass
+    ``fz=True`` or ``fz=False`` to choose.  A ``.fits.fz`` name gives a
+    compressed file.
     """
-    names = filenames(kind, load, apred=apred, telescope=telescope, **kwargs)
+    from ..utils.apload import FZ_ROOTS, ApLoad
+    if load is None:
+        load = ApLoad(apred=apred, telescope=telescope)
+    root = layout(kind).filename_root
+    if root in FZ_ROOTS and "fz" not in kwargs:
+        kwargs["fz"] = root in load.fz_write
+    names = filenames(kind, load, **kwargs)
     return write_files(data, kind, _one_or_all(names), overwrite=overwrite,
                        checksum=checksum)
 

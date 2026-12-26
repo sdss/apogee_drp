@@ -33,12 +33,31 @@ def _same_values(a, b):
     return bool(np.all(a == b))
 
 
-def compare_files(original, written):
+def _is_table(hdu):
+    # In older astropy CompImageHDU is a BinTableHDU subclass.
+    return isinstance(hdu, fits.BinTableHDU) and not isinstance(hdu, fits.CompImageHDU)
+
+
+def _same_bits(a, b):
+    """Same values bit for bit (byte order aside): NaN payloads, -0."""
+    a, b = np.asarray(a), np.asarray(b)
+    if a.shape != b.shape or a.dtype.kind != b.dtype.kind or a.itemsize != b.itemsize:
+        return False
+    a = a.astype(a.dtype.newbyteorder("=")).view(f"u{a.itemsize}")
+    b = b.astype(b.dtype.newbyteorder("=")).view(f"u{b.itemsize}")
+    return bool(np.array_equal(a, b))
+
+
+def compare_files(original, written, *, compressed=False):
     """Differences between two FITS files, as a list of strings (empty if
     the same): HDU count and types, header cards (any order; HISTORY and
     COMMENT in order; BITPIX of an HDU without data and a SIMPLE card in an
     extension are ignored; strings are compared without trailing padding), image
     dtype/shape/values, table column names, formats, dims and values.
+
+    With ``compressed``, ``written`` may hold compressed images where
+    ``original`` has plain ones: their header and data must be the same
+    (the data bit for bit, byte order aside).
     """
     out = []
     with fits.open(original, memmap=False, uint=True) as a, \
@@ -46,7 +65,9 @@ def compare_files(original, written):
         if len(a) != len(b):
             out.append(f"{len(a)} HDUs vs {len(b)}")
         for i, (ha, hb) in enumerate(zip(a, b)):
-            if type(ha) is not type(hb):
+            plain_vs_comp = compressed and i > 0 and not _is_table(ha) \
+                and isinstance(hb, fits.CompImageHDU)
+            if type(ha) is not type(hb) and not plain_vs_comp:
                 out.append(f"HDU {i}: {type(ha).__name__} vs {type(hb).__name__}")
                 continue
             pa, na = _cards(ha.header)
@@ -55,7 +76,7 @@ def compare_files(original, written):
                 # IDL leaves SIMPLE = T in some extension headers; it is
                 # invalid there and is not written back.
                 pa.pop("SIMPLE", None)
-            if ha.header.get("NAXIS", 0) == 0 and not isinstance(ha, fits.BinTableHDU):
+            if ha.header.get("NAXIS", 0) == 0 and not _is_table(ha):
                 # BITPIX means nothing without data, and astropy always
                 # writes 8 for an empty primary HDU (IDL writes 16).
                 pa.pop("BITPIX", None)
@@ -65,7 +86,7 @@ def compare_files(original, written):
                 out.append(f"HDU {i}: header cards differ: {keys[:12]}")
             if na != nb:
                 out.append(f"HDU {i}: HISTORY/COMMENT differ")
-            if isinstance(ha, fits.BinTableHDU):
+            if _is_table(ha):
                 ca, cb = ha.columns, hb.columns
                 sa = [(c.name, str(c.format), c.dim) for c in ca]
                 sb = [(c.name, str(c.format), c.dim) for c in cb]
@@ -79,6 +100,10 @@ def compare_files(original, written):
                 da, db = ha.data, hb.data
                 if (da is None) != (db is None):
                     out.append(f"HDU {i}: data present in one only")
+                elif da is not None and plain_vs_comp:
+                    if not _same_bits(da, db):
+                        out.append(f"HDU {i}: compressed image differs: "
+                                   f"{da.dtype}{da.shape} vs {db.dtype}{db.shape}")
                 elif da is not None:
                     if da.dtype != db.dtype:
                         out.append(f"HDU {i}: dtype {da.dtype} vs {db.dtype}")

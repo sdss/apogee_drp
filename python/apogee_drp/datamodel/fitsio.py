@@ -205,13 +205,19 @@ def _is_image(hdu) -> bool:
     return isinstance(hdu, (fits.PrimaryHDU, fits.ImageHDU, fits.CompImageHDU))
 
 
+def _is_table(hdu) -> bool:
+    # In older astropy (5.x, as at Utah) CompImageHDU is a subclass of
+    # BinTableHDU, as it is stored as one: a compressed image is not a table.
+    return isinstance(hdu, fits.BinTableHDU) and not isinstance(hdu, fits.CompImageHDU)
+
+
 def _has_data(hdu) -> bool:
     return hdu.header.get("NAXIS", 0) > 0 if _is_image(hdu) else True
 
 
 def _kind_matches(hdu, kind: str) -> bool:
     if kind == "table":
-        return isinstance(hdu, fits.BinTableHDU)
+        return _is_table(hdu)
     return _is_image(hdu) and _has_data(hdu)
 
 
@@ -477,7 +483,7 @@ def read_layout(filename: str | Path, layout: Layout, container=None, *,
 def _copy_hdu(hdu):
     """An independent copy of an extension HDU."""
     header = hdu.header.copy()
-    if isinstance(hdu, fits.BinTableHDU):
+    if _is_table(hdu):
         return fits.BinTableHDU(data=None if hdu.data is None else hdu.data.copy(),
                                 header=header)
     return fits.ImageHDU(data=None if hdu.data is None else np.array(hdu.data),
@@ -494,7 +500,25 @@ def empty_container(cls):
     return cls(**kwargs)
 
 
-def _image_hdu(value, spec: HDU, info: IOInfo, name: str, header, *, primary=False):
+def compressed_hdu(data, header=None):
+    """A lossless tile-compressed image HDU, fpack style.
+
+    Floats use GZIP_2 (byte-shuffled gzip) without quantization, so they
+    come back bit for bit; integers up to 32 bits use RICE_1.  64-bit
+    integers are returned as a plain ImageHDU (astropy 5, as at Utah, can't
+    compress them).  The header is kept uncompressed.
+    """
+    data = np.ascontiguousarray(data)
+    if data.dtype.kind in "iu":
+        if data.dtype.itemsize > 4:
+            return fits.ImageHDU(data, header=header)
+        return fits.CompImageHDU(data, header=header, compression_type="RICE_1")
+    return fits.CompImageHDU(data, header=header, compression_type="GZIP_2",
+                             quantize_level=0.0)
+
+
+def _image_hdu(value, spec: HDU, info: IOInfo, name: str, header, *, primary=False,
+               compress=False):
     data = np.asarray(value)
     if spec.transpose and data.ndim == 2:
         data = data.T
@@ -513,6 +537,8 @@ def _image_hdu(value, spec: HDU, info: IOInfo, name: str, header, *, primary=Fal
         header = _clean_header(header)
     if primary:
         return fits.PrimaryHDU(data, header=header)
+    if compress and data.ndim > 0 and data.size > 0:
+        return compressed_hdu(data, header)
     return fits.ImageHDU(data, header=header)
 
 
@@ -571,14 +597,15 @@ def _table_hdu(value, spec: HDU, info: IOInfo, name: str, header) -> fits.BinTab
     return hdu
 
 
-def _hdu_for(value, spec: HDU, info: IOInfo, name: str, header):
+def _hdu_for(value, spec: HDU, info: IOInfo, name: str, header, compress=False):
     if spec.kind == "table":
         return _table_hdu(value, spec, info, name, header)
-    return _image_hdu(value, spec, info, name, header)
+    return _image_hdu(value, spec, info, name, header, compress=compress)
 
 
 def write_layout(container, filename: str | Path, layout: Layout, *,
-                 overwrite: bool = True, checksum: bool = False) -> str:
+                 overwrite: bool = True, checksum: bool = False,
+                 compress: Optional[bool] = None) -> str:
     """Write a container as one file.
 
     Parameters
@@ -593,6 +620,10 @@ def write_layout(container, filename: str | Path, layout: Layout, *,
         Overwrite an existing file.  Default True.
     checksum : bool, optional, keyword-only
         Add CHECKSUM/DATASUM cards.  Default False.
+    compress : bool, optional, keyword-only
+        Tile-compress the image extensions losslessly
+        (:func:`compressed_hdu`); tables and the primary HDU stay
+        uncompressed.  Default: when the name ends in ``.fz``.
 
     Returns
     -------
@@ -605,6 +636,8 @@ def write_layout(container, filename: str | Path, layout: Layout, *,
         part.
     """
     info = container.io
+    if compress is None:
+        compress = str(filename).endswith(".fz")
     if info.partial:
         raise ValueError(f"{layout.kind}: {info.filename} was read only in part "
                          "(fields=...) and can't be written")
@@ -645,10 +678,15 @@ def write_layout(container, filename: str | Path, layout: Layout, *,
             saved = saved or []
             for k, item in enumerate(value):
                 h = saved[k] if k < len(saved) else None
-                hdus.append(_hdu_for(item, spec, info, f"{spec.field}[{k}]", h))
+                hdus.append(_hdu_for(item, spec, info, f"{spec.field}[{k}]", h, compress))
             continue
-        hdus.append(_hdu_for(value, spec, info, spec.field, saved))
-    hdus.extend(copy.deepcopy(info.extra_hdus))
+        hdus.append(_hdu_for(value, spec, info, spec.field, saved, compress))
+    for extra in info.extra_hdus:
+        extra = copy.deepcopy(extra)
+        if compress and _is_image(extra) and not isinstance(extra, fits.CompImageHDU) \
+                and _has_data(extra):
+            extra = compressed_hdu(extra.data, _clean_header(extra.header))
+        hdus.append(extra)
     # EXTEND as in the file read (IDL writes EXTEND = T even in a
     # single-HDU file; astropy adds it only when there are extensions).
     first = hdus[0].header

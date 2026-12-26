@@ -147,7 +147,16 @@ class ApDataArr(object):
 
 
 
+# Exposure spectra that can be tile-compressed (.fits.fz).  Their names are
+# looked up: the .fits.fz file if it exists, else a legacy .fits one.
+FZ_ROOTS = ("1D", "1X")
+
+
 class ApLoad:
+
+    # Roots that new files are written for as .fits.fz (see filename()).
+    # 1D joins when the calib1d stage writes it (design M6).
+    fz_write = ("1X",)
 
     def __init__(self,dr=None,apred='r8',apstar='stars',aspcap='l31c',results='l31c.2',
                  telescope='apo25m',instrument=None,verbose=False,pathfile=None):
@@ -429,6 +438,24 @@ class ApLoad:
                 self.printerror()
     
     
+    def ap1X(self,*args,**kwargs) :
+        """
+        NAME: apload.ap1X
+        PURPOSE:  read ap1X file (the uncalibrated extraction)
+        USAGE:  ret = apload.ap1X(imagenumber[,hdu=N,tuple=True])
+        RETURNS: as ap1D
+        """
+        if len(args) != 1 :
+            print('Usage: ap1X(imagenumber)')
+        else :
+            try :
+                file = self.allfile(
+                   '1X',num=args[0],mjd=self.cmjd(args[0]))
+                return self._readchip(file,'1X',**kwargs)
+            except :
+                self.printerror()
+
+
     def ap2D(self,*args,**kwargs) :
         """
         NAME: apload.ap2D
@@ -1038,7 +1065,7 @@ class ApLoad:
                  location=None, obj=None, reduction=None, plate=None,
                  mjd=None, num=None,
                  fiber=None, chip=None, field=None, configid=None, fps=None,
-                 directory=False):
+                 directory=False, fz=None):
         """Return one or more APOGEE product filenames.
 
         Parameters
@@ -1051,6 +1078,12 @@ class ApLoad:
             chip-independent pathname.
         directory : bool, optional
             Only return the directory.
+        fz : bool, optional
+            For the roots that may be compressed (``FZ_ROOTS``: 1D, 1X):
+            True gives the ``.fits.fz`` name, False the ``.fits`` one.
+            Default: the file that exists, ``.fits.fz`` first; for a file
+            that doesn't exist yet, ``.fits.fz`` if the root is in
+            ``fz_write``.  Ignored for other roots.
         
         Returns
         -------
@@ -1061,7 +1094,7 @@ class ApLoad:
         filename_kwargs = {"location":location, "obj":obj,
                            "reduction":reduction, "plate":plate,
                            "mjd":mjd, "num":num, "fiber":fiber, "field":field,
-                           "configid":configid, "fps":fps}
+                           "configid":configid, "fps":fps, "fz":fz}
 
         # A product's chip files live in the same directory. Generate the
         # chip-independent pathname and return its parent directory.
@@ -1129,27 +1162,33 @@ class ApLoad:
     def allfile(self,root,
                 location=None,obj=None,reduction=None,plate=None,mjd=None,num=None,
                 fiber=None,chip=None,field=None,
-                healpix=None,configid=None,fps=None,download=False,fz=False):
+                healpix=None,configid=None,fps=None,download=False,fz=None):
         '''
         Uses sdss_access to create filenames
+
+        fz: for FZ_ROOTS (1D, 1X), see filename(); for other roots True
+        adds the .fz suffix.
         '''
 
         if self.instrument == 'apogee-n' : prefix='ap'
         else : prefix='as'
-        if fz : suffix = '.fz'
+        lookup = root in FZ_ROOTS
+        if fz and not lookup : suffix = '.fz'
         else : suffix = ''
 
         # get the sdss_access root file name appropriate for telescope and file 
         # usually just 'ap'+root, but not for "all" files, raw files, and 1m files, since
         # those require different directory paths
+        # ap1X has no tree entry yet: it is named as ap1D with 1X for 1D.
+        treeroot = '1D' if root=='1X' else root
         if 'all' in root or 'aspcap' in root or 'cannon' in root :
             sdssroot = root 
-        elif root=='R' or root=='2D' or root=='1D':
+        elif root=='R' or root=='2D' or root=='1D' or root=='1X':
             if mjd is None:
                 mjd = self.cmjd(num)
             if root=='R' and 'lco' in self.telescope: sdssroot = 'as'+root
-            elif 'apo1m' in self.telescope: sdssroot = 'ap'+root+'-1m'
-            else : sdssroot = 'ap'+root
+            elif 'apo1m' in self.telescope: sdssroot = 'ap'+treeroot+'-1m'
+            else : sdssroot = 'ap'+treeroot
         elif (self.telescope == 'apo1m' and 
            (root == 'Plan' or root == 'PlateSum' or root == 'Visit' or root == 'VisitSum' or root == 'Tellstar' or 
             root == 'Cframe' or root == 'Plate') ) :
@@ -1199,13 +1238,28 @@ class ApLoad:
         path_kwargs["chip"] = path_chip
 
         file_path = self.sdss_path.full(sdssroot, **path_kwargs) + suffix
+        if root == '1X':
+            directory_name, basename = os.path.split(file_path)
+            file_path = os.path.join(directory_name, basename.replace('1D-', '1X-', 1))
+        if lookup:
+            # .fits.fz or .fits: the one that exists (judged by chip a for
+            # the chip-independent name), else as fz_write says.
+            if fz is None:
+                if os.path.exists(file_path + '.fz'):
+                    fz = True
+                elif os.path.exists(file_path):
+                    fz = False
+                else:
+                    fz = root in self.fz_write
+            if fz:
+                file_path += '.fz'
 
         if chip is None:
             directory_name, basename = os.path.split(file_path)
             basename = basename.replace("-a-", "-", 1)
             file_path = os.path.join(directory_name, basename)
 
-        if not os.path.exists(file_path) and download:
+        if not os.path.exists(file_path) and download and root != '1X':
             if self.verbose:
                 download_path = self.sdss_path.url(sdssroot, **path_kwargs)
                 print("downloadPath:", download_path)
