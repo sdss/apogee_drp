@@ -75,6 +75,9 @@ __all__ = ["TrapModel", "TrapState", "idle", "read_dark", "read_lit",
            "emission_amplitudes", "read_model", "model_from_file",
            "model_to_file", "LIT_TYPES"]
 
+# Seconds per read (APOGEE detectors, all eras).
+READTIME = 10.6
+
 # Exposure types (IMAGETYP) that put light on the detector.
 LIT_TYPES = ("INTERNALFLAT", "QUARTZFLAT", "DOMEFLAT", "ARCLAMP", "OBJECT")
 

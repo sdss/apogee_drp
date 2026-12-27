@@ -1528,6 +1528,34 @@ class TestFullDetectorSynthetic:
         assert np.all(np.isfinite(result.error))
         assert "Up-the-ramp sampling" in list(result.header["HISTORY"])
 
+    def test_trap_model_persistence_removed_per_read(self):
+        """Persistence injected read by read from a trap state is removed
+        before the ramp fit, and its total goes to the persistence HDU."""
+        from apogee_drp.apred.cal import persisttrap as pt
+
+        model = pt.TrapModel(taus=[60.0, 600.0], pops=[(300.0, 2.0, 300.0)],
+                             N=np.full((1, 2, 3), 40.0),
+                             yy=[10, 500, 2000], xx=[20, 1500, 7])
+        state = pt.read_lit(pt.TrapState.empty(model, 0.0), model,
+                            np.full(3, 5000.0), 10, pt.READTIME)
+        amps = pt.emission_amplitudes(state, model)
+        nread = 6
+        charge = pt.read_model(amps, model, nread, pt.READTIME)
+        signal = np.full((2048, 2048), 5.0, dtype=np.float32)
+        clean = np.stack([500 + read * signal for read in range(nread)])
+        cube = clean.copy()
+        cube[:, model.yy, model.xx] += charge
+        kwargs = dict(gain=2.0, readnoise=10.0, detect_cosmic_rays=False,
+                      up_the_ramp=True, use_reference=False)
+        header = fits.Header({"CHIP": "b", "NFRAMES": nread})
+        with_p = ap3d.process_array(cube, header.copy(), **kwargs)
+        fixed = ap3d.process_array(cube, header.copy(),
+                                   persistence_trap=(model, amps), **kwargs)
+        assert np.all(with_p.flux[model.yy, model.xx] > (nread - 1) * 5.0 + 1)
+        np.testing.assert_allclose(fixed.flux, (nread - 1) * signal, atol=1e-3)
+        np.testing.assert_allclose(fixed.persistence_model[model.yy, model.xx],
+                                   charge[-1], rtol=1e-6)
+
     def test_reference_correction_shapes_and_masks(self):
         """Reference correction removes or retains the 512 reference columns."""
 

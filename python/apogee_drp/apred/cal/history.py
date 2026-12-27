@@ -54,7 +54,7 @@ from . import persisttrap as pt
 
 __all__ = ["list_exposures", "exposure_rate", "run_night", "build_history"]
 
-READTIME = 10.6  # s per read (APOGEE detectors, all eras)
+READTIME = pt.READTIME  # s per read (APOGEE detectors, all eras)
 
 
 # ---------------------------------------------------------------------------
