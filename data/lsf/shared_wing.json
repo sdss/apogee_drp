@@ -1,5 +1,5 @@
 {
- "description": "Fixed per-chip LSF wing (fraction, sigma in native pixels) for chips a, b, c, by LSF era (reference apLSF frame). Measured on stacked sky-fiber airglow with the clean line list (data/skylines/airglow_lsf_clean.txt): grid of shared wings, core free per fiber and 512-column bin, 2026-12-22. Stacked profiles show no flux beyond +-6 px on clean lines, so the wing only shapes the near core. APO: since 2026-12-23 a Lorentzian (wing_type 2) wing; arc lines show its 1/x^2 tail to >=40 px. Fractions are the S/N ~100 values (see wing_source). LCO: still the Gaussian airglow wing (no arc measurement yet).",
+ "description": "Fixed per-chip LSF wing (fraction, sigma in native pixels) for chips a, b, c, by LSF era (reference apLSF frame). Measured on stacked sky-fiber airglow with the clean line list (data/skylines/airglow_lsf_clean.txt): grid of shared wings, core free per fiber and 512-column bin, 2026-12-22. Stacked profiles show no flux beyond +-6 px on clean lines, so the wing only shapes the near core. APO: since 2026-12-23 a Lorentzian (wing_type 2) wing; arc lines show its 1/x^2 tail to >=40 px. Fractions are the S/N ~100 values (see wing_source). LCO: Lorentzian since 2026-12-27 (lsf_wing measurement; previous Gaussian wing kept as gaussian_wing_previous).",
  "apo": {
   "53780015": {
    "mjd": [
@@ -73,16 +73,16 @@
    ],
    "wing": [
     [
-     0.1,
-     1.8
+     0.05,
+     1.47
     ],
     [
-     0.2,
-     1.5
+     0.062,
+     1.42
     ],
     [
-     0.2,
-     1.5
+     0.037,
+     1.35
     ]
    ],
    "nights": [
@@ -97,7 +97,23 @@
     61070,
     61210,
     61350
-   ]
+   ],
+   "gaussian_wing_previous": [
+    [
+     0.1,
+     1.8
+    ],
+    [
+     0.2,
+     1.5
+    ],
+    [
+     0.2,
+     1.5
+    ]
+   ],
+   "wing_type": 2,
+   "wing_source": "Lorentzian (fraction, HWHM px), measured with apogee_drp.utils.lsf_wing on the era's 40 multiwave arcs (nights 60466-60470; gamma = median of free H6-core + Lorentzian fits) and the LSF sky frame 49060033 plus the SKY fibers of 20 science exposures (f from the stacked airglow bin nearest S/N 100: a S/N 103, b 94, c 176; the chip-c S/N 75-150 airglow bin fits badly), 2026-12-27. Errors f 0.004/0.005/0.001, gamma 0.03/0.04/0.04."
   }
  }
 }

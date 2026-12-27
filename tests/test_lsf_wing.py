@@ -38,7 +38,7 @@ def test_measure_wing_recovers_injected_wing(f_true):
     rng = np.random.default_rng(1)
     gamma_true = 1.4
     arc = synthetic(25, 250, f_true, gamma_true, half=60, source="arc", rng=rng)
-    air = synthetic(25, 110, f_true, gamma_true, half=16, source="air", rng=rng)
+    air = synthetic(60, 110, f_true, gamma_true, half=16, source="air", rng=rng)
     empty = W.Windows()
     result = W.measure_wing([arc, empty, empty], [air, empty, empty], TABLE,
                             min_arc_lines=20)
@@ -69,22 +69,17 @@ def test_too_few_lines_falls_back_to_table():
 
 
 def test_f_at_snr_rules():
-    row = dict(red_chi2=1.0, f_err=0.01)
-    # straight line through S/N 100 and 300
-    rows = [dict(row, med_snr=100.0, f=0.08), dict(row, med_snr=300.0, f=0.14)]
-    f0, err, f1 = W.f_at_snr(rows)
-    assert f0 == pytest.approx(0.08, abs=1e-6) and f1 > 0
-    # bins with bad fits are ignored; nothing near S/N 100 -> None
-    assert W.f_at_snr([dict(row, med_snr=300.0, f=0.14)]) is None
-    assert W.f_at_snr([dict(row, med_snr=100.0, f=0.08, red_chi2=5.0)]) is None
-    # one bin in range: its value
-    assert W.f_at_snr([dict(row, med_snr=110.0, f=0.07)])[0] == pytest.approx(0.07)
-    # faint bins (f = 0 whatever the wing) and badly fitting bins are left out
-    rows = [dict(row, med_snr=36.0, f=0.0, f_err=0.001),
-            dict(row, med_snr=110.0, f=0.0, f_err=0.001, red_chi2=5.5),
-            dict(row, med_snr=120.0, f=0.08), dict(row, med_snr=280.0, f=0.12)]
-    f0, err, f1 = W.f_at_snr(rows)
-    assert f0 == pytest.approx(0.08 + 0.04 / np.log10(280 / 120) * np.log10(100 / 120))
+    row = dict(red_chi2=1.0, f_err=0.01, n=300, source="air")
+    # the airglow bin near S/N 100 wins over arcs and brighter bins
+    rows = [dict(row, med_snr=110.0, f=0.07), dict(row, med_snr=170.0, f=0.09),
+            dict(row, med_snr=95.0, f=0.12, source="arc")]
+    assert W.f_at_snr(rows) == (0.07, 0.01, "air")
+    # a bad or thin airglow bin -> the arc bin
+    for bad in (dict(red_chi2=5.5), dict(n=20)):
+        rows = [dict(row, med_snr=110.0, f=0.0, **bad), dict(row, med_snr=120.0, f=0.08, source="arc")]
+        assert W.f_at_snr(rows)[0] == 0.08 and W.f_at_snr(rows)[2] == "arc"
+    # nothing in 50-200 -> None
+    assert W.f_at_snr([dict(row, med_snr=300.0, f=0.14), dict(row, med_snr=36.0, f=0.0)]) is None
 
 
 def test_arc_windows_reject_bright_neighbours():

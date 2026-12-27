@@ -1470,6 +1470,10 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                         joint_options["observatory"], load.cmjd(frames[0]),
                         with_type=True)
                     if wing == "measure":
+                        if wing_type != 2:
+                            raise ValueError(
+                                "wing='measure' falls back to the era's table, which must be "
+                                "Lorentzian (wing_type 2 in data/lsf/shared_wing.json)")
                         wing_result = _measure_era_wing(
                             load, frames, wing_arcs, wing_nights, table_wing,
                             observatory=joint_options["observatory"],

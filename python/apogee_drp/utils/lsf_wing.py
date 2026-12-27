@@ -14,9 +14,9 @@ measures those values for an LSF era:
    (H6 core, H1 tied, H2 = 0, linear background).
 4. **f** per chip at S/N 100: in bins of line peak S/N, each line keeps its
    own core and the bin shares one ``f`` (gamma fixed), scanned on a grid;
-   then ``f = f0 + f1 log10(S/N / 100)`` across arc and airglow bins with
-   reduced chi^2 < 3.  ``f0`` is the wing.  The fitted fraction rises with
-   S/N (about x2 from S/N 100 to 300 on chip a), so S/N 100 is fixed by
+   ``f`` is the S/N 75-150 bin's (airglow if it fits, else arcs; see
+   :func:`f_at_snr`).  The fitted fraction rises with S/N on some chips
+   (about x2 from S/N 100 to 300 on APO chip a), so S/N 100 is fixed by
    definition, matching ``data/lsf/shared_wing.json``.
 
 Checks fall back, per chip, to the era's ``shared_wing.json`` entry.  The
@@ -56,8 +56,8 @@ NPER_BIN = 300                      # lines per S/N bin in the stacked fits
 MIN_BIN_LINES = 15
 MAX_RED_CHI2 = 3.0
 TARGET_SNR = 100.0
-TARGET_RANGE = (50.0, 200.0)        # a bin here is needed for f at S/N 100
-MIN_FIT_SNR = 50.0                  # fainter bins are not used for f
+TARGET_RANGE = (50.0, 200.0)        # the bin giving f at S/N 100 has its median here
+MIN_F_LINES = 50                    # lines needed in that bin
 F_LIMITS = (0.0, 0.3)
 GAMMA_LIMITS = (0.5, 4.0)
 NO_WING_F = 0.01                    # below this f, gamma is not measured
@@ -596,44 +596,28 @@ def stacked_bins(win: Windows, gamma: float, *, rng, nproc=1, nper=NPER_BIN,
     return rows
 
 
-def f_at_snr(rows, target=TARGET_SNR):
-    """f at S/N ``target`` from the stacked bins.
+def f_at_snr(rows):
+    """f at S/N ~100 from the stacked bins.
 
-    Uses bins with reduced chi^2 < 3 and median S/N >= 50 (fainter bins
-    give f = 0 whatever the wing).  Each bin's error is the larger of the
-    bootstrap spread and the Delta chi^2 = 1 width, so a bin at the grid
-    edge keeps a usable error.  With two or more such bins and one inside
-    :data:`TARGET_RANGE`, a weighted straight line in log10(S/N / target),
-    its error scaled up by the line's reduced chi^2 when above 1; with only
-    bins inside the range, their weighted mean.  Otherwise None (an
-    extrapolation is not trusted).
+    The S/N 75-150 bin (median S/N inside :data:`TARGET_RANGE`) with at
+    least :data:`MIN_F_LINES` lines and reduced chi^2 < 3: airglow, the
+    science spectra's own lines, when it qualifies, else arcs.  No line in
+    S/N is fitted: f rises with brightness on some chips, and bins with few
+    lines made such fits unstable (LCO validation, 2026-12-27).  Its error
+    is the larger of the bootstrap spread and the Delta chi^2 = 1 width.
 
     Returns
     -------
-    (f0, f0_err, f1) or None
+    (f0, f0_err, source) or None
     """
-    good = [r for r in rows if r["red_chi2"] < MAX_RED_CHI2 and np.isfinite(r["f"])
-            and r["med_snr"] >= MIN_FIT_SNR]
-    if not good:
-        return None
-    s = np.array([r["med_snr"] for r in good])
-    f = np.array([r["f"] for r in good])
-    w = 1.0 / np.array([r["f_err"] for r in good]) ** 2
-    inside = (s >= TARGET_RANGE[0]) & (s <= TARGET_RANGE[1])
-    if not inside.any():
-        return None
-    x = np.log10(s / target)
-    if len(good) >= 2 and np.ptp(x) > 0.1:
-        A = np.vstack([np.ones_like(x), x]).T * np.sqrt(w)[:, None]
-        coef, *_ = np.linalg.lstsq(A, f * np.sqrt(w), rcond=None)
-        cov = np.linalg.inv(A.T @ A)
-        scale = 1.0
-        if len(good) > 2:
-            resid = (f - coef[0] - coef[1] * x) * np.sqrt(w)
-            scale = max(1.0, float(np.sqrt(np.sum(resid ** 2) / (len(good) - 2))))
-        return float(coef[0]), float(scale * np.sqrt(cov[0, 0])), float(coef[1])
-    mean = float(np.sum(w[inside] * f[inside]) / np.sum(w[inside]))
-    return mean, float(1.0 / np.sqrt(np.sum(w[inside]))), 0.0
+    for src in ("air", "arc"):
+        ok = [r for r in rows if r["source"] == src and r["red_chi2"] < MAX_RED_CHI2
+              and np.isfinite(r["f"]) and r["n"] >= MIN_F_LINES
+              and TARGET_RANGE[0] <= r["med_snr"] <= TARGET_RANGE[1]]
+        if ok:
+            r = min(ok, key=lambda q: abs(np.log10(q["med_snr"] / TARGET_SNR)))
+            return float(r["f"]), float(r["f_err"]), src
+    return None
 
 
 # ---------------------------------------------------------------- per era
@@ -767,7 +751,7 @@ def measure_wing(arc: Sequence[Windows], air: Sequence[Windows], table, *,
         fit = f_at_snr(rows)
         if fit is None:
             problems.append("no good S/N bin near 100")
-        f0, f0err, f1 = fit if fit is not None else (np.nan, np.nan, np.nan)
+        f0, f0err, fsrc = fit if fit is not None else (np.nan, np.nan, None)
         no_wing = fit is not None and f0 < NO_WING_F
         if fit is not None and not (F_LIMITS[0] <= f0 <= F_LIMITS[1]):
             problems.append(f"f {f0:.3f} out of range")
@@ -780,13 +764,13 @@ def measure_wing(arc: Sequence[Windows], air: Sequence[Windows], table, *,
         if problems:
             source.append("table")
             warns.append("; ".join(problems))
-            slopes.append(np.nan if fit is None else f1)
+            slopes.append(np.nan)
         else:
             source.append("measured")
             wing[c] = (f0, gamma)
             err[c] = (f0err, gerr)
-            slopes.append(f1)
-            note = []
+            slopes.append(np.nan)
+            note = [] if fsrc == "air" else ["f from arcs"]
             if abs(f0 - table[c, 0]) > 3 * max(f0err, 1e-3):
                 note.append(f"f differs from table {table[c, 0]:.3f}")
             if gerr > 0 and abs(gamma - table[c, 1]) > 3 * gerr:
