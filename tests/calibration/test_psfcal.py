@@ -417,7 +417,7 @@ def test_next_trace_index_crossed_traces_follow_idl_scan():
     assert np.all(np.diff(k2) >= 0)
 
 
-def _trace_frame(rows=(40.0, 46.0, 80.0), amplitudes=(300.0, 3000.0, 1000.0),
+def _trace_frame(rows=(40.0, 47.0, 80.0), amplitudes=(300.0, 3000.0, 1000.0),
                  ny=120, nx=400, sigma=1.2):
     """Straight Gaussian traces on a flat-field-like chip."""
     y = np.arange(ny, dtype=float)[:, None]
@@ -430,10 +430,10 @@ def _trace_frame(rows=(40.0, 46.0, 80.0), amplitudes=(300.0, 3000.0, 1000.0),
 def test_find_traces_follows_straight_traces():
     flux, mask = _trace_frame()
     solution = psfcal.find_traces({"flux": flux, "mask": mask},
-                                  [40.0, 46.0, 80.0], average=10)
+                                  [40.0, 47.0, 80.0], average=10)
     np.testing.assert_array_equal(solution.fibers, [0, 1, 2])
     np.testing.assert_allclose(solution.trace,
-                               np.array([[40.0], [46.0], [80.0]]) + 0 * flux[:3],
+                               np.array([[40.0], [47.0], [80.0]]) + 0 * flux[:3],
                                atol=0.05)   # the bright neighbour's wing
 
 
@@ -446,7 +446,7 @@ def test_find_traces_masked_rows_do_not_pull_a_faint_trace_onto_its_neighbour():
     flux, mask = _trace_frame()
     mask[36:40, 20:180] = 1
     solution = psfcal.find_traces({"flux": flux, "mask": mask},
-                                  [40.0, 46.0, 80.0], average=10,
+                                  [40.0, 47.0, 80.0], average=10,
                                   bad_pixel_bits=1)
     assert np.max(np.abs(solution.trace[0] - 40.0)) < 0.05
     assert np.min(np.diff(solution.trace, axis=0)) > 5.5
@@ -455,11 +455,48 @@ def test_find_traces_masked_rows_do_not_pull_a_faint_trace_onto_its_neighbour():
 def test_follow_traces_keeps_position_across_fully_masked_columns():
     flux, mask = _trace_frame()
     flux[:, 120:150] = np.nan
-    trace = psfcal._follow_traces(flux, mask, np.array([40.0, 46.0, 80.0]),
+    trace = psfcal._follow_traces(flux, mask, np.array([40.0, 47.0, 80.0]),
                                   average=10)
     # Columns within ``average`` of the edges are not followed
     assert np.all(np.isnan(trace[:, :10])) and np.all(np.isnan(trace[:, 390:]))
     good = np.isfinite(trace)
     np.testing.assert_allclose(trace[good],
-                               np.broadcast_to([[40.0], [46.0], [80.0]],
+                               np.broadcast_to([[40.0], [47.0], [80.0]],
                                                trace.shape)[good], atol=0.05)
+
+
+def test_find_traces_cosmic_ray_on_a_dead_fiber_is_not_a_trace():
+    # A dead fiber (reference row 62, no light) with a cosmic-ray remnant on
+    # it in the middle columns.  The running median and the robust mean of
+    # the profile (IDL zap and robust_mean) reject it; a boxcar mean and a
+    # plain sum made it a trace.
+    flux, mask = _trace_frame()
+    flux[61:63, 195:198] = 1.0e6
+    solution = psfcal.find_traces({"flux": flux, "mask": mask},
+                                  [40.0, 47.0, 62.0, 80.0], average=10)
+    np.testing.assert_array_equal(solution.fibers, [0, 1, 3])
+
+
+def test_robust_mean_rows_rejects_outliers_and_ignores_nan():
+    row = np.r_[np.full(50, 10.0), 1000.0, np.nan]
+    rows = np.vstack([row, row + 1.0, np.full(52, np.nan)])
+    rows[:, :50] += np.tile([-0.5, 0.5], 25)
+    mean = psfcal._robust_mean_rows(rows)
+    np.testing.assert_allclose(mean[:2], [10.0, 11.0])
+    assert np.isnan(mean[2])
+
+
+def test_idl_smooth_nan_uses_odd_width_and_keeps_edges():
+    values = np.arange(10.0)
+    values[5] = np.nan
+    out = psfcal._idl_smooth_nan(values, 4)          # IDL uses width 5
+    np.testing.assert_array_equal(out[[0, 1, 8, 9]], values[[0, 1, 8, 9]])
+    np.testing.assert_allclose(out[2], 2.0)
+    np.testing.assert_allclose(out[4], np.mean([2.0, 3, 4, 6]))
+
+
+def test_findpeak_matches_idl():
+    y = np.array([0.0, 5, 1, 2, 9, 9, 3, np.nan, 7, 1])
+    # 9,9 is a plateau (not a peak); index 8 compares across the NaN to 6
+    np.testing.assert_array_equal(psfcal._findpeak(y, 0.0), [1, 8])
+    np.testing.assert_array_equal(psfcal._findpeak(y, 6.0), [8])

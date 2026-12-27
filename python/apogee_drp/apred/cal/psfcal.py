@@ -54,13 +54,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import warnings
 from pathlib import Path
 from typing import Mapping, Sequence
 
 import numpy as np
 from astropy.io import fits
 from scipy.ndimage import uniform_filter1d
-from scipy.signal import find_peaks
 
 from ... import datamodel as dm
 from ...datamodel.calibration import PSFCal, PSFModel, Sparse, Trace
@@ -68,7 +68,7 @@ from .. import ap3d
 from ..psf import loadepsf, makeprofilegrid, saveepsf
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
-from ...utils import numerics, peakfit
+from ...utils import numerics
 from .utils import average_calibration_frames, product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -127,7 +127,112 @@ def _match_peaks(peaks, reference, tolerance=2.0):
     return fibers, positions, distances
 
 
-def _follow_traces(flux, mask, centers, *, average=50, wind=2):
+def _robust_mean_rows(values, maxiter=20):
+    """IDL ``robust_mean`` (no ``sig``) of each row of a 2-D array.
+
+    Starts from the median and the MAD sigma, then iterates: keep the
+    values within 2.5 sigma of the mean (3, then 4 sigma if none are left),
+    and take their mean and standard deviation, until the mean, the sigma
+    and the number kept stop changing.  NaNs are ignored.
+
+    Parameters
+    ----------
+    values : ndarray, shape (nrow, ncol)
+    maxiter : int, optional
+        Most iterations, as IDL (20).
+
+    Returns
+    -------
+    mean : ndarray, shape (nrow,)
+        NaN for a row with no finite values.
+    """
+    data = np.asarray(values, float)
+    finite = np.isfinite(data)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mean = np.nanmedian(data, axis=1)
+        sigma = numerics.mad(data, axis=1)
+        nkeep = finite.sum(axis=1)
+        for _ in range(maxiter + 1):
+            dev = np.abs(data - mean[:, None])
+            keep = finite & (dev <= 2.5 * sigma[:, None])
+            for nsig in (3.0, 4.0):
+                empty = keep.sum(axis=1) == 0
+                keep[empty] = (finite & (dev <= nsig * sigma[:, None]))[empty]
+            nosigma = ~(sigma > 0)
+            keep[nosigma] = finite[nosigma]
+            n = keep.sum(axis=1)
+            new_mean = np.where(n > 0, np.nansum(np.where(keep, data, 0.0), axis=1)
+                                / np.maximum(n, 1), np.nan)
+            resid = np.where(keep, data - new_mean[:, None], 0.0)
+            new_sigma = np.where(n > 1, np.sqrt(np.sum(resid**2, axis=1)
+                                                / np.maximum(n - 1, 1)), 0.0)
+            done = (np.abs(new_mean - mean) < 1e-24) & \
+                (np.abs(new_sigma - sigma) < 1e-24) & (n == nkeep)
+            mean, sigma, nkeep = new_mean, new_sigma, n
+            if np.all(done | ~np.isfinite(mean)):
+                break
+    return mean
+
+
+def _idl_smooth_nan(values, width):
+    """IDL ``SMOOTH(values, width, /NAN)`` in 1-D.
+
+    A boxcar mean of the finite values in a window of ``width`` (one more
+    if ``width`` is even, as IDL); the first and last ``width // 2``
+    values are left as they are (IDL with no ``/EDGE_*`` keyword).
+    """
+    data = np.asarray(values, float)
+    width = int(width) + (1 - int(width) % 2)
+    half = width // 2
+    good = np.isfinite(data)
+    total = uniform_filter1d(np.where(good, data, 0.0), width, mode="constant") * width
+    count = uniform_filter1d(good.astype(float), width, mode="constant") * width
+    out = data.copy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        inner = slice(half, len(data) - half)
+        out[inner] = np.where(count[inner] > 0.5, total[inner] / count[inner], np.nan)
+    return out
+
+
+def _findpeak(y, level):
+    """IDL ``findpeak(y, level=level)``: indices higher than both neighbours.
+
+    Where a neighbour difference is not finite the next-but-one neighbour
+    is used.  Neighbours wrap around at the ends (IDL ``SHIFT``).  Only
+    peaks above ``level`` are kept.
+    """
+    y = np.asarray(y, float)
+    with np.errstate(invalid="ignore"):
+        d0 = y - np.roll(y, 1)
+        bad = ~np.isfinite(d0)
+        d0[bad] = (y - np.roll(y, 2))[bad]
+        d1 = y - np.roll(y, -1)
+        bad = ~np.isfinite(d1)
+        d1[bad] = (y - np.roll(y, -2))[bad]
+        peaks = np.flatnonzero((d0 > 0) & (d1 > 0))
+        return peaks[y[peaks] > level]
+
+
+def _refine_peak(profile, index):
+    """IDL 3-point quadratic refinement of a peak, as ``apmkpsf_epsf``.
+
+    The vertex of the parabola through ``profile[index-1:index+2]``; the
+    integer index when the vertex falls outside that window (or the peak is
+    at an edge).
+    """
+    if index < 1 or index > len(profile) - 2:
+        return float(index)
+    ym, y0, yp = profile[index - 1:index + 2]
+    b = 0.5 * (yp - ym)
+    c = 0.5 * (yp + ym) - y0
+    if c == 0 or not np.isfinite(b / c):
+        return float(index)
+    center = index - b / (2 * c)
+    return float(center) if abs(center - index) <= 1 else float(index)
+
+
+def _follow_traces(flux, mask, centers, *, average=50, wind=2, smooth=None):
     """Follow traces across the chip from the middle column, as IDL does.
 
     Port of the trace-following loops of IDL ``apmkpsf_epsf.pro``.
@@ -160,6 +265,9 @@ def _follow_traces(flux, mask, centers, *, average=50, wind=2):
         followed.  Default 50.
     wind : int, optional, keyword-only
         Half width in rows of the centroid window.  Default 2.
+    smooth : ndarray, shape (ny, nx), optional, keyword-only
+        The running-median image, if already made (``find_traces`` makes
+        it once for both the peak search and the trace following).
 
     Returns
     -------
@@ -167,7 +275,9 @@ def _follow_traces(flux, mask, centers, *, average=50, wind=2):
         Centroid of each trace in each column; NaN where not measured.
     """
     ny, nx = flux.shape
-    smooth = numerics.zap(flux, (2 * (int(average) // 2), 1))
+    if smooth is None:
+        smooth = numerics.zap(flux, (2 * (int(average) // 2), 1))
+    smooth = np.array(smooth, float, copy=True)
     rowbad = np.all((mask.astype(np.int64) & 1) != 0, axis=1)
     rowbad[:4] = rowbad[ny - 4:] = False
     smooth[rowbad] = 0.0
@@ -198,12 +308,15 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
                 match_tolerance=2.0, bad_pixel_bits=None):
     """Find the fiber traces on one chip of a flat-field exposure.
 
-    1. Masked pixels are set to NaN and each row is boxcar smoothed over
-       ``average`` columns, ignoring NaNs.
-    2. A vertical profile is made by summing the 201 middle columns, and
-       peaks above ``threshold`` x the highest peak (and at least 5000
-       counts) are found and refined to sub-pixel positions with a
-       parabola.
+    1. Masked pixels are set to NaN and each row is smoothed with a running
+       median over ``average`` columns (IDL ``zap``), which also rejects
+       cosmic-ray remnants and hot pixels.
+    2. As IDL ``apmkpsf_epsf``: a vertical profile is the robust
+       (2.5-sigma clipped) mean of columns 900-1100 of each row, times 201,
+       smoothed over 5 rows (IDL ``smooth(p,4,/nan)``).  Peaks higher than
+       both neighbours and above ``threshold`` x the highest peak (and at
+       least 5000) are found (IDL ``findpeak``) and refined with a
+       3-point parabola.
     3. Each peak is matched to the nearest reference position within
        ``match_tolerance`` pixels; this gives the fiber row of the trace.
        When two peaks match the same fiber, the closer one is kept.
@@ -230,7 +343,7 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
         order (usually 300 values).  From the Fiber calibration or the
         default fiber positions file.
     average : int, optional, keyword-only
-        Width in columns of the boxcar smoothing.  Default 50.
+        Width in columns of the running median.  Default 50.
     threshold : float, optional, keyword-only
         Smallest peak to keep, as a fraction of the highest peak.
         Default 0.05.
@@ -264,23 +377,20 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
         raise ValueError("average is incompatible with the detector width")
     bits = PixelBitMask().badval() if bad_pixel_bits is None else bad_pixel_bits
     flux[(mask.astype(np.uint64) & int(bits)) != 0] = np.nan
-    values = np.where(np.isfinite(flux), flux, 0.0)
-    weights = np.isfinite(flux).astype(float)
-    smooth_values = uniform_filter1d(values, average, axis=1, mode="nearest")
-    smooth_weights = uniform_filter1d(weights, average, axis=1, mode="nearest")
-    smooth = np.full_like(flux, np.nan)
-    np.divide(smooth_values, smooth_weights, out=smooth,
-              where=smooth_weights > 0)
+    # IDL: psf = zap(red,[average,1]), a running median along each row
+    smooth = numerics.zap(flux, (2 * (int(average) // 2), 1))
 
+    # IDL: p[i] = robust_mean(psf[900:1100,i])*201; ps = smooth(p,4,/nan);
+    # ploc = findpeak(ps,level=max([thresh*high,5000.]))
     nx = flux.shape[1]
     center = nx // 2
-    lo, hi = max(center - 100, 0), min(center + 101, nx)
-    profile = np.nansum(smooth[:, lo:hi], axis=1)
+    lo, hi = max(center - 124, 0), min(center + 77, nx)    # columns 900-1100
+    profile = _robust_mean_rows(smooth[:, lo:hi]) * (hi - lo)
+    profile = _idl_smooth_nan(profile, 4)
     high = float(np.nanmax(profile))
     minimum = max(threshold * high, 5000.0)
-    peak_indices, _ = find_peaks(profile, height=minimum, distance=3)
-    refined = np.array([peakfit.quadratic_peak(profile, index)
-                        for index in peak_indices])
+    peak_indices = _findpeak(profile, minimum)
+    refined = np.array([_refine_peak(profile, index) for index in peak_indices])
     fibers, centers, distances = _match_peaks(
         refined, reference, tolerance=match_tolerance)
     if fibers.size == 0:
@@ -288,7 +398,7 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
     if fibers.size > reference.size:
         raise ValueError("More traces were matched than reference fibers")
 
-    trace = _follow_traces(flux, mask, centers, average=average)
+    trace = _follow_traces(flux, mask, centers, average=average, smooth=smooth)
 
     x = np.arange(nx, dtype=float)
     coefficients = np.zeros((fibers.size, 3), dtype=float)
