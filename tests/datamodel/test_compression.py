@@ -165,18 +165,9 @@ def test_ap1d_without_fluxcal_reads_as_before(tmp_path):
 # 5. ApLoad names
 
 @pytest.fixture
-def load(tmp_path, monkeypatch):
-    import scipy.signal
-    if not hasattr(scipy.signal, "boxcar"):          # for apred.wave on new scipy
-        import scipy.signal.windows
-        monkeypatch.setattr(scipy.signal, "boxcar", scipy.signal.windows.boxcar,
-                            raising=False)
-    monkeypatch.setenv("APOGEE_REDUX", str(tmp_path))
-    try:
-        from apogee_drp.utils.apload import ApLoad
-        return ApLoad(apred="t", telescope="apo25m")
-    except Exception as exc:                         # no sdss tree here
-        pytest.skip(f"ApLoad unavailable: {exc}")
+def load(tmp_load):
+    """ApLoad with every file under the test's tmp_path (conftest)."""
+    return tmp_load
 
 
 def test_apload_1x_named_like_1d(load):

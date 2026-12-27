@@ -2328,6 +2328,125 @@ def shift_wave_pars(allpars,w,npoly=4):
     return newpars
 
 
+class SkyShiftPlots:
+    """ The sky-line QA plots of a plan's frames, as skycal makes them.
+
+    For each frame, frame() makes plots/skypixshift-NUM-SKYFILE.png (pixel
+    shift of each line against row, with the fit) and its _wave.png, and
+    plots/skydithershift-NUM.png (the shift of each line relative to the
+    first frame).  finish() writes html/skywavecal.html.  Frames are
+    passed in plan order; the first one passed is the reference.
+
+    Parameters
+    ----------
+    dirname : str
+       The plan's directory; plots/ and html/ are made in it.
+    """
+    def __init__(self,dirname):
+        self.dirname = dirname
+        self.grid = []
+        self.ytit = []
+        self.linestr0 = None
+
+    def frame(self,iframe,name,linestr,use,w,waveid,plot):
+        """ Plots of one frame.
+
+        Parameters
+        ----------
+        iframe : int
+           Index of the frame in the plan.
+        name : str
+           Frame number.
+        linestr, use : ndarray
+           Lines found and the ones used (skyshift).  linestr['pixel'] is
+           changed in place to the shift relative to the reference frame.
+        w : ndarray
+           The fit applied.
+        waveid : int
+           Base wavelength solution (for the label; <=0: delta from ap1dwavecal).
+        plot : str or None
+           Base name of the pixel-shift plots; None for no plots.
+        """
+        dirname = self.dirname
+        if plot is not None:
+            try: os.mkdir(dirname+'/plots')
+            except: pass
+            # plot the pixel shift for each chip derived from the airglow lines
+            fig,ax = plots.multi(1,1)
+            wfig,wax = plots.multi(1,3)
+            for ichip in range(3) :
+                gd=np.where(linestr['chip'][use] == ichip+1)[0]
+                med=np.median(linestr['dpixel'][use[gd]])
+                x = linestr['row'][use[gd]]
+                y = linestr['dpixel'][use[gd]]
+                plots.plotp(ax,x,y,color=colors[ichip],xr=[0,300],yr=[med-0.2,med+0.2],
+                            size=12,xt='Row',yt='Pixel shift')
+                plots.plotc(wax[ichip],linestr['wave'][use[gd]],y,linestr['row'][use[gd]],zr=[0,300],yr=[med-0.5,med+0.5],
+                            xr=xlim[ichip],size=12,xt='Wavelength',yt='Pixel shift')
+                gdfit = np.where(np.abs(y-med) < 0.5)[0]
+                xx = np.arange(300)
+                yy = w[0]*xx
+                yy += w[ichip+1]
+                plots.plotl(ax,xx,yy,color=colors[ichip])
+                if waveid > 0 : label = 'Frame: {:s}  Waveid: {:8d}'.format(name,waveid)
+                else : label = 'Frame: {:s}  Delta from ap1dwavecal'.format(name)
+                ax.text(0.1,0.9,label,transform=ax.transAxes)
+            if type(plot) is str: 
+                wfig.tight_layout()
+                wfig.savefig(plot+'_wave.png')
+                fig.savefig(plot+'.png')
+                self.grid.append(['../plots/'+os.path.basename(plot)+'.png','../plots/'+os.path.basename(plot)+'_wave.png'])
+                self.ytit.append(name)
+            else: 
+                plt.show()
+                plt.draw()
+                pdb.set_trace()
+            plt.close('all')
+
+        # Get shifts relative to first frame for each line/fiber
+        if linestr is not None:
+            if self.linestr0 is None:
+                self.linestr0 = copy.copy(linestr)
+                self.use0 = copy.copy(use)
+                self.refnum = int(name)
+            linestr0, use0 = self.linestr0, self.use0
+            print(iframe,len(linestr0),len(linestr))
+            for line in range(len(use)):
+                ref = np.where((linestr0['chip'][use0] == linestr['chip'][use[line]]) & 
+                               (linestr0['row'][use0] == linestr['row'][use[line]]) &
+                               (linestr0['wave'][use0] == linestr['wave'][use[line]]))[0]
+                if len(ref) > 0:
+                    linestr['pixel'][use[line]] -= linestr0['pixel'][use0[ref]].mean()
+                else : linestr['pixel'][use[line]] = -999
+            med = np.median(linestr['pixel'][use])
+
+        # plot shifts relative to first frame, i.e. dithershift via sky lines
+        if plot is not None:
+            fig,ax=plots.multi(1,1)
+            for ichip in range(3) :
+                gd = np.where(linestr['chip'][use] == ichip+1)[0]   
+                x = linestr['row'][use[gd]]
+                y = linestr['pixel'][use[gd]]
+                plots.plotp(ax,x,y, size=12,xr=[0,300],yr=[med-0.1,med+0.1],
+                            xt='Row',yt='Pixel Shift',color=colors[ichip])
+                gdfit=np.where(np.abs(y-med) < 0.5)[0]
+                if len(gdfit) > 1 :
+                    pfit=np.polyfit(x[gdfit],y[gdfit],1)
+                    xx=np.arange(300)
+                    plots.plotl(ax,xx,pfit[0]*xx+pfit[1],color=colors[ichip])
+                label = 'Frame: {:8d}  Waveid: {:8d}'.format(int(name),self.refnum)
+                ax.text(0.1,0.9,label,transform=ax.transAxes)
+            fig.savefig(dirname+'/plots/skydithershift-'+name+'.png')
+            plt.close()
+
+    def finish(self,plot):
+        """ Write html/skywavecal.html (when plot is not None)."""
+        if plot is not None : 
+            try: os.mkdir(self.dirname+'/html')
+            except: pass
+            html.htmltab(self.grid,file=self.dirname+'/html/skywavecal.html',ytitle=self.ytit)
+
+
 def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='airglow',vers=None,nosky=False,plot=None):
     """ Determine positions of skylines for all frames in input planfile
     """
@@ -2366,8 +2485,7 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
         waveframe, npoly, allpars, waves, reduxdir = load_wave_solution(waveid,load,vers)
     
     # loop over all frames in the planfile and assess skylines in each
-    grid = []
-    ytit = []
+    plots_ = SkyShiftPlots(dirname)
     for iframe,name in enumerate(p['APEXP']['name']) :
         name = str(name)  # make sure it's a string
         print('frame: ', name)
@@ -2437,83 +2555,8 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
                 hdu.writeto(outname.replace('1D-','1D-'+chip+'-'),overwrite=True)
 
         # Plots
-        if plot is not None:
-            try: os.mkdir(dirname+'/plots')
-            except: pass
-            # plot the pixel shift for each chip derived from the airglow lines
-            fig,ax = plots.multi(1,1)
-            wfig,wax = plots.multi(1,3)
-            for ichip in range(3) :
-                gd=np.where(linestr['chip'][use] == ichip+1)[0]
-                med=np.median(linestr['dpixel'][use[gd]])
-                x = linestr['row'][use[gd]]
-                y = linestr['dpixel'][use[gd]]
-                plots.plotp(ax,x,y,color=colors[ichip],xr=[0,300],yr=[med-0.2,med+0.2],
-                            size=12,xt='Row',yt='Pixel shift')
-                plots.plotc(wax[ichip],linestr['wave'][use[gd]],y,linestr['row'][use[gd]],zr=[0,300],yr=[med-0.5,med+0.5],
-                            xr=xlim[ichip],size=12,xt='Wavelength',yt='Pixel shift')
-                gdfit = np.where(np.abs(y-med) < 0.5)[0]
-                xx = np.arange(300)
-                #if len(gdfit) > 1 :
-                #    p=np.polyfit(x[gdfit],y[gdfit],1)
-                #    xx=np.arange(300)
-                #    plots.plotl(ax,xx,p[0]*xx+p[1],color=colors[ichip])
-                yy = w[0]*xx
-                yy += w[ichip+1]
-                plots.plotl(ax,xx,yy,color=colors[ichip])
-                if waveid > 0 : label = 'Frame: {:s}  Waveid: {:8d}'.format(name,waveid)
-                else : label = 'Frame: {:s}  Delta from ap1dwavecal'.format(name)
-                ax.text(0.1,0.9,label,transform=ax.transAxes)
-            if type(plot) is str or type(plot) is unicode: 
-                wfig.tight_layout()
-                wfig.savefig(plot+'_wave.png')
-                fig.savefig(plot+'.png')
-                grid.append(['../plots/'+os.path.basename(plot)+'.png','../plots/'+os.path.basename(plot)+'_wave.png'])
-                ytit.append(name)
-            else: 
-                plt.show()
-                plt.draw()
-                pdb.set_trace()
-            plt.close('all')
-
-        # Get shifts relative to first frame for each line/fiber
-        if not nosky:
-            if iframe == 0: 
-                linestr0 = copy.copy(linestr)
-                use0 = copy.copy(use)
-                refnum = int(name)
-            print(iframe,len(linestr0),len(linestr))
-            for line in range(len(use)):
-                ref = np.where((linestr0['chip'][use0] == linestr['chip'][use[line]]) & 
-                               (linestr0['row'][use0] == linestr['row'][use[line]]) &
-                               (linestr0['wave'][use0] == linestr['wave'][use[line]]))[0]
-                if len(ref) > 0:
-                    linestr['pixel'][use[line]] -= linestr0['pixel'][use0[ref]].mean()
-                else : linestr['pixel'][use[line]] = -999
-            med = np.median(linestr['pixel'][use])
-
-        # plot shifts relative to first frame, i.e. dithershift via sky lines
-        if plot is not None:
-            fig,ax=plots.multi(1,1)
-            for ichip in range(3) :
-                gd = np.where(linestr['chip'][use] == ichip+1)[0]   
-                x = linestr['row'][use[gd]]
-                y = linestr['pixel'][use[gd]]
-                plots.plotp(ax,x,y, size=12,xr=[0,300],yr=[med-0.1,med+0.1],
-                            xt='Row',yt='Pixel Shift',color=colors[ichip])
-                gdfit=np.where(np.abs(y-med) < 0.5)[0]
-                if len(gdfit) > 1 :
-                    pfit=np.polyfit(x[gdfit],y[gdfit],1)
-                    xx=np.arange(300)
-                    plots.plotl(ax,xx,pfit[0]*xx+pfit[1],color=colors[ichip])
-                label = 'Frame: {:8d}  Waveid: {:8d}'.format(int(name),refnum)
-                ax.text(0.1,0.9,label,transform=ax.transAxes)
-            fig.savefig(dirname+'/plots/skydithershift-'+name+'.png')
-            plt.close()
-    if plot is not None : 
-        try: os.mkdir(dirname+'/html')
-        except: pass
-        html.htmltab(grid,file=dirname+'/html/skywavecal.html',ytitle=ytit)
+        plots_.frame(iframe,name,linestr,use,w,waveid,plot)
+    plots_.finish(plot)
 
     return linestr
 

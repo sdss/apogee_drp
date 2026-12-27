@@ -124,14 +124,16 @@ _add(Layout("1D", ChipFrame, (
         cards=_PIXEL_FIBER + (("BUNIT", "Flux calibration (apFlux)"),)),
 ), description="calibrated extracted spectra of one exposure (calib1d; ap2d until M6)"))
 
+# The FLUX, ERROR and MASK headers are those of the 1D layout, so calib1d
+# carries them into the ap1D unchanged.
 _add(Layout("1X", ChipFrame, (
     EMPTY,
     HDU("flux", "FLUX", dtype="f4",
-        cards=_PIXEL_FIBER + (("BUNIT", "Flux (ADU)"),)),
+        cards=_PIXEL_FIBER + (("BUNIT", "Flux (ADU)"), ("EXTNAME", "FLUX"))),
     HDU("err", "ERROR", dtype="f4",
-        cards=_PIXEL_FIBER + (("BUNIT", "Error (ADU)"),)),
+        cards=_PIXEL_FIBER + (("BUNIT", "Error (ADU)"), ("EXTNAME", "ERROR"))),
     HDU("mask", "MASK", dtype="i2",
-        cards=_PIXEL_FIBER + (("BUNIT", "Flag Mask (bitwise)"),),
+        cards=_PIXEL_FIBER + (("EXTNAME", "MASK"), ("BUNIT", "Flag Mask (bitwise)")),
         history=_MASK_HISTORY),
 ), description="extracted spectra of one exposure, not flux-calibrated and "
                "without wavelengths (2d)"))
