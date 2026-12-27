@@ -203,7 +203,7 @@ def patch_builder(monkeypatch, tmp_path, *, model_in_return=True):
                         lambda image: (image, 5.0))
     monkeypatch.setattr(lit, "make_littrow_mask",
                         lambda *args, **kwargs: np.zeros(shape, dtype=np.int16))
-    monkeypatch.setattr(lit, "_move_auxiliary_files", lambda *args: [])
+    monkeypatch.setattr(lit, "_move_auxiliary_files", lambda *args, **kwargs: [])
     return load, lock_calls, psf_calls
 
 

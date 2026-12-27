@@ -1377,230 +1377,215 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
         # 1. Reduce the exposures to 1D, with the wavelengths shifted onto
         #  the sky lines (skywave), and the FPI exposure if one is given
         from ..process import process
-        process(
-            frames,
-            load=load,
-            darkid=darkid,
-            flatid=flatid,
-            psfid=int(psfid),
-            waveid=waveid,
-            fluxid=None,
-            doproc=True,
-            skywave=True,
-            clobber=clobber,
-            onedclobber=clobber,
-            unlock=unlock,
-            verbose=verbose,
-        )
+        from .extraction import BuilderSpectra, read_spectrum
+        # 3D as before (skipped where the ap2D exists, unless clobber)
+        process(frames, load=load, darkid=darkid, flatid=flatid,
+                doap3dproc=True, clobber=clobber, unlock=unlock, verbose=verbose)
+        # Extracted with wavelengths (the sky-line shift for the arcs), which
+        # the 2d step's ap1X does not have: into lsf/work/<lsfid>/, removed
+        # at the end
+        with BuilderSpectra(load, "lsf", frames[0], unlock=unlock,
+                            verbose=verbose) as builder:
+            lsf_files = builder.private(frames, psfid=int(psfid), waveid=waveid, skywave=True)
 
-        fpi_frames = None
-        fpi_spectra = None
-        if fpiid is not None:
-            fpi_frames = [int(value) for value in np.atleast_1d(fpiid)]
-            if not fpi_frames:
-                raise ValueError("No FPI exposure IDs supplied")
-            process(
-                fpi_frames,
-                load=load,
-                darkid=darkid,
-                flatid=flatid,
-                psfid=int(psfid),
-                waveid=waveid,
-                fluxid=None,
-                doproc=True,
-                skywave=False,
-                clobber=clobber,
-                onedclobber=clobber,
-                unlock=unlock,
-                verbose=verbose,
-            )
-            fpi_spectra = [load.spectrum(frame) for frame in fpi_frames]
-        spectra = [load.spectrum(frame) for frame in frames]
-        # 3a. The default: one fit per fiber across all three chips.  The
-        #  summed spectra of each chip are written to temporary ap1D files,
-        #  the input format of NativeLSFCalibration.
-        if global_fit:
-            from tempfile import TemporaryDirectory
-            from ...utils.native_lsf import NativeLSFCalibration
-            # Same exposure preparation and same-dither summation as the
-            # per-chip builder, but all three chips are fit jointly per fiber.
-            with TemporaryDirectory(prefix="apogee-native-lsf-") as temporary:
-                inputs = []
-                # Wavelengths of the first exposure's ap1D: the multiwave
-                # solution shifted to the sky lines (process(..., skywave=True)),
-                # as IDL mklsf uses.
-                onedfile = load.filename("1D", num=frames[0], mjd=load.cmjd(frames[0]))
-                def _fiber_pixel(array):
-                    # [fiber, pixel], whichever way the loader returns it
-                    array = np.asarray(array)
-                    return array.T if array.shape[0] != 300 else array
-                for chip in CHIPS:
-                    wavefile = onedfile.replace("1D-", "1D-" + chip + "-")
-                    combined = combine_frames([
-                        dict(header=sp[chip]["header"],
-                             flux=_fiber_pixel(sp[chip]["flux"]),
-                             err=_fiber_pixel(sp[chip]["err"]),
-                             mask=_fiber_pixel(sp[chip]["mask"]))
-                        for sp in spectra])
-                    with fits.open(wavefile) as hdul:
-                        if len(hdul) < 6:
-                            raise RuntimeError(f"{wavefile} has no wavelengths "
-                                               "(sky-line correction failed?)")
-                        wavelength = np.array(hdul[4].data, float)
-                        wavecoeff = np.array(hdul[5].data, float)
-                    if wavelength.shape[0] != 300 and wavelength.shape[1] == 300:
-                        wavelength = wavelength.T
-                    if wavelength.shape != combined["flux"].shape:
-                        raise ValueError("Wave calibration does not match the extraction")
-                    path = Path(temporary) / f"ap1D-{chip}.fits"
-                    head = combined["header"].copy()
-                    head["APRED"] = str(apred)
-                    head["LSFID"] = frames[0]
-                    fits.HDUList([
-                        fits.PrimaryHDU(header=head),
-                        fits.ImageHDU(combined["flux"]), fits.ImageHDU(combined["err"]),
-                        fits.ImageHDU(combined["mask"]), fits.ImageHDU(wavelength),
-                        fits.ImageHDU(wavecoeff)]).writeto(path)
-                    inputs.append(path)
-                fpi_inputs = fpi_files
-                if fpi_spectra is not None:
-                    fpi_inputs = []
-                    for chip, reference_file in zip(CHIPS, inputs):
-                        combined = combine_frames(
-                            [
-                                dict(
-                                    header=sp[chip]["header"],
-                                    flux=_fiber_pixel(sp[chip]["flux"]),
-                                    err=_fiber_pixel(sp[chip]["err"]),
-                                    mask=_fiber_pixel(sp[chip]["mask"]),
-                                )
-                                for sp in fpi_spectra
-                            ]
-                        )
-                        with fits.open(reference_file) as reference:
-                            hdus = fits.HDUList(
+            fpi_frames = None
+            fpi_spectra = None
+            if fpiid is not None:
+                fpi_frames = [int(value) for value in np.atleast_1d(fpiid)]
+                if not fpi_frames:
+                    raise ValueError("No FPI exposure IDs supplied")
+                process(fpi_frames, load=load, darkid=darkid, flatid=flatid,
+                        doap3dproc=True, clobber=clobber, unlock=unlock,
+                        verbose=verbose)
+                fpi_files_ = builder.private(fpi_frames, psfid=int(psfid), waveid=waveid,
+                                             skywave=False)
+                fpi_spectra = [read_spectrum(fpi_files_[frame]) for frame in fpi_frames]
+            spectra = [read_spectrum(lsf_files[frame]) for frame in frames]
+            # 3a. The default: one fit per fiber across all three chips.  The
+            #  summed spectra of each chip are written to temporary ap1D files,
+            #  the input format of NativeLSFCalibration.
+            if global_fit:
+                from tempfile import TemporaryDirectory
+                from ...utils.native_lsf import NativeLSFCalibration
+                # Same exposure preparation and same-dither summation as the
+                # per-chip builder, but all three chips are fit jointly per fiber.
+                with TemporaryDirectory(prefix="apogee-native-lsf-") as temporary:
+                    inputs = []
+                    # Wavelengths of the first exposure's ap1D: the multiwave
+                    # solution shifted to the sky lines (process(..., skywave=True)),
+                    # as IDL mklsf uses.
+
+                    def _fiber_pixel(array):
+                        # [fiber, pixel], whichever way the loader returns it
+                        array = np.asarray(array)
+                        return array.T if array.shape[0] != 300 else array
+                    for chip in CHIPS:
+                        wavefile = lsf_files[frames[0]][CHIPS.index(chip)]
+                        combined = combine_frames([
+                            dict(header=sp[chip]["header"],
+                                 flux=_fiber_pixel(sp[chip]["flux"]),
+                                 err=_fiber_pixel(sp[chip]["err"]),
+                                 mask=_fiber_pixel(sp[chip]["mask"]))
+                            for sp in spectra])
+                        with fits.open(wavefile) as hdul:
+                            if len(hdul) < 6:
+                                raise RuntimeError(f"{wavefile} has no wavelengths "
+                                                   "(sky-line correction failed?)")
+                            wavelength = np.array(hdul[4].data, float)
+                            wavecoeff = np.array(hdul[5].data, float)
+                        if wavelength.shape[0] != 300 and wavelength.shape[1] == 300:
+                            wavelength = wavelength.T
+                        if wavelength.shape != combined["flux"].shape:
+                            raise ValueError("Wave calibration does not match the extraction")
+                        path = Path(temporary) / f"ap1D-{chip}.fits"
+                        head = combined["header"].copy()
+                        head["APRED"] = str(apred)
+                        head["LSFID"] = frames[0]
+                        fits.HDUList([
+                            fits.PrimaryHDU(header=head),
+                            fits.ImageHDU(combined["flux"]), fits.ImageHDU(combined["err"]),
+                            fits.ImageHDU(combined["mask"]), fits.ImageHDU(wavelength),
+                            fits.ImageHDU(wavecoeff)]).writeto(path)
+                        inputs.append(path)
+                    fpi_inputs = fpi_files
+                    if fpi_spectra is not None:
+                        fpi_inputs = []
+                        for chip, reference_file in zip(CHIPS, inputs):
+                            combined = combine_frames(
                                 [
-                                    fits.PrimaryHDU(header=combined["header"]),
-                                    fits.ImageHDU(combined["flux"]),
-                                    fits.ImageHDU(combined["err"]),
-                                    fits.ImageHDU(combined["mask"]),
-                                    fits.ImageHDU(reference[4].data.copy()),
-                                    fits.ImageHDU(reference[5].data.copy()),
+                                    dict(
+                                        header=sp[chip]["header"],
+                                        flux=_fiber_pixel(sp[chip]["flux"]),
+                                        err=_fiber_pixel(sp[chip]["err"]),
+                                        mask=_fiber_pixel(sp[chip]["mask"]),
+                                    )
+                                    for sp in fpi_spectra
                                 ]
                             )
-                        path = Path(temporary) / f"fpi-ap1D-{chip}.fits"
-                        hdus.writeto(path)
-                        fpi_inputs.append(path)
-                joint_options = dict(fpi_options or {})
-                joint_options.setdefault(
-                    "observatory", "lco" if telescope.startswith("lco") else "apo"
-                )
-                # (optional) The LSF wing: the era table, or measured
-                wing_result = None
-                fallback_catalog = None
-                if wing != "free":
-                    from ...utils.native_lsf import default_line_catalog, shared_wing as wing_of
-                    table_wing, wing_type = wing_of(
-                        joint_options["observatory"], load.cmjd(frames[0]),
-                        with_type=True)
-                    if wing == "measure":
-                        wing_result = _measure_era_wing(
-                            load, frames, wing_arcs, wing_nights, table_wing,
-                            observatory=joint_options["observatory"],
-                            scratch=Path(outputs[3]).parent / f"wing-{frames[0]}",
-                            process=process, nproc=native_nproc,
-                            options=wing_options,
-                            calibration_ids=dict(
-                                darkid=darkid, flatid=flatid, psfid=int(psfid),
-                                waveid=waveid),
-                            unlock=unlock, verbose=verbose)
-                        table_wing, wing_type = wing_result.wing, 2
-                    joint_options.setdefault("fixed_wing", table_wing)
-                    joint_options.setdefault("wing_type", wing_type)
-                    joint_options.setdefault("centred", True)
-                    if line_catalog is None:
-                        # Clean list (no blends) for the fixed wing; the full
-                        # list where it leaves too few lines (single sky frames).
-                        line_catalog = default_line_catalog(clean=True)
-                        fallback_catalog = default_line_catalog(clean=False)
-                # Fit, and write apLSF-<chip>-<id> and the diagnostics file
-                calibration = NativeLSFCalibration.fit(
-                    inputs, fibers=fibers, degree=native_degree,
-                    horder=native_horder, line_catalog=line_catalog,
-                    fallback_catalog=fallback_catalog,
-                    min_snr=native_min_snr, on_error=on_error,
-                    coordinate=native_coordinate,
-                    degree_overrides=native_degree_overrides,
-                    fill_missing=native_fill_missing,
-                    fill_method=native_fill_method,
-                    fill_neighbors=native_fill_neighbors,
-                    check_filled_peaks=native_check_filled_peaks,
-                    sigma_options=native_sigma_options,
-                    fpi_files=fpi_inputs, fpi_catalog=fpi_catalog,
-                    fpi_options=joint_options, fpi_fallback=fpi_fallback,
-                    fpi_shared=fpi_shared, nproc=native_nproc)
-                calibration.provenance.update(
-                    exposures=frames, waveid=str(waveid), apred=apred,
-                    telescope=telescope, fpi_exposures=fpi_frames)
-                if wing_result is not None:
-                    calibration.provenance.update(wing=wing_result.summary())
-                calibration.write(
-                    inputs, outputs[:3], global_output=outputs[3],
-                    overwrite=True,
-                    halfwidth=16 if nlsfpix is None else int(nlsfpix) // 2,
-                    **({} if wing_result is None else dict(
-                        header_cards=wing_result.header_cards(),
-                        extra_hdus=[wing_result.hdu()])))
+                            with fits.open(reference_file) as reference:
+                                hdus = fits.HDUList(
+                                    [
+                                        fits.PrimaryHDU(header=combined["header"]),
+                                        fits.ImageHDU(combined["flux"]),
+                                        fits.ImageHDU(combined["err"]),
+                                        fits.ImageHDU(combined["mask"]),
+                                        fits.ImageHDU(reference[4].data.copy()),
+                                        fits.ImageHDU(reference[5].data.copy()),
+                                    ]
+                                )
+                            path = Path(temporary) / f"fpi-ap1D-{chip}.fits"
+                            hdus.writeto(path)
+                            fpi_inputs.append(path)
+                    joint_options = dict(fpi_options or {})
+                    joint_options.setdefault(
+                        "observatory", "lco" if telescope.startswith("lco") else "apo"
+                    )
+                    # (optional) The LSF wing: the era table, or measured
+                    wing_result = None
+                    fallback_catalog = None
+                    if wing != "free":
+                        from ...utils.native_lsf import default_line_catalog, shared_wing as wing_of
+                        table_wing, wing_type = wing_of(
+                            joint_options["observatory"], load.cmjd(frames[0]),
+                            with_type=True)
+                        if wing == "measure":
+                            wing_result = _measure_era_wing(
+                                load, frames, wing_arcs, wing_nights, table_wing,
+                                observatory=joint_options["observatory"],
+                                scratch=Path(outputs[3]).parent / f"wing-{frames[0]}",
+                                process=process, nproc=native_nproc,
+                                options=wing_options,
+                                calibration_ids=dict(
+                                    darkid=darkid, flatid=flatid, psfid=int(psfid),
+                                    waveid=waveid),
+                                unlock=unlock, verbose=verbose)
+                            table_wing, wing_type = wing_result.wing, 2
+                        joint_options.setdefault("fixed_wing", table_wing)
+                        joint_options.setdefault("wing_type", wing_type)
+                        joint_options.setdefault("centred", True)
+                        if line_catalog is None:
+                            # Clean list (no blends) for the fixed wing; the full
+                            # list where it leaves too few lines (single sky frames).
+                            line_catalog = default_line_catalog(clean=True)
+                            fallback_catalog = default_line_catalog(clean=False)
+                    # Fit, and write apLSF-<chip>-<id> and the diagnostics file
+                    calibration = NativeLSFCalibration.fit(
+                        inputs, fibers=fibers, degree=native_degree,
+                        horder=native_horder, line_catalog=line_catalog,
+                        fallback_catalog=fallback_catalog,
+                        min_snr=native_min_snr, on_error=on_error,
+                        coordinate=native_coordinate,
+                        degree_overrides=native_degree_overrides,
+                        fill_missing=native_fill_missing,
+                        fill_method=native_fill_method,
+                        fill_neighbors=native_fill_neighbors,
+                        check_filled_peaks=native_check_filled_peaks,
+                        sigma_options=native_sigma_options,
+                        fpi_files=fpi_inputs, fpi_catalog=fpi_catalog,
+                        fpi_options=joint_options, fpi_fallback=fpi_fallback,
+                        fpi_shared=fpi_shared, nproc=native_nproc)
+                    calibration.provenance.update(
+                        exposures=frames, waveid=str(waveid), apred=apred,
+                        telescope=telescope, fpi_exposures=fpi_frames)
+                    if wing_result is not None:
+                        calibration.provenance.update(wing=wing_result.summary())
+                    calibration.write(
+                        inputs, outputs[:3], global_output=outputs[3],
+                        overwrite=True,
+                        halfwidth=16 if nlsfpix is None else int(nlsfpix) // 2,
+                        **({} if wing_result is None else dict(
+                            header_cards=wing_result.header_cards(),
+                            extra_hdus=[wing_result.hdu()])))
+                if not load.product_exists("lsf", frames[0]):
+                    raise RuntimeError("Native LSF did not create all registered products")
+                if native_coordinate == "pixel":
+                    calibration.plot_diagnostics(
+                        Path(outputs[3]).with_suffix(".pdf"))
+                return calibration
+            # 3b. The per-chip fits (global_fit=False)
+            all_diagnostics = []
+            for chip, output in zip(CHIPS, outputs[:3]):
+                # ApLoad uses [pixel, fiber], while the LSF fitter uses
+                # [fiber, pixel].
+                chip_frames = [
+                    {
+                        "header": spectrum[chip]["header"],
+                        "flux": spectrum[chip]["flux"].T,
+                        "err": spectrum[chip]["err"].T,
+                        "mask": spectrum[chip]["mask"].T,
+                    }
+                    for spectrum in spectra
+                ]
+                combined = combine_frames(chip_frames)
+                if full:
+                    parameters, array, diagnostics = fit_gauss_hermite_chip(
+                        combined, fibers=fibers,
+                        threshold_sigma=threshold_sigma,
+                        continuum_width=continuum_width,
+                        porder=porder, wporder=wporder,
+                        wproftype=wproftype, binsize=binsize,
+                        nsigfit=nsigfit, nlsfpix=nlsfpix,
+                        max_nfev=max_nfev)
+                    method = "GAUSS-HERMITE"
+                else:
+                    parameters, array, diagnostics = fit_lsf_chip(
+                        combined, fibers=fibers,
+                        threshold_sigma=threshold_sigma,
+                        continuum_width=continuum_width,
+                        polynomial_order=polynomial_order,
+                        nlsfpix=nlsfpix)
+                    method = "GAUSSIAN"
+                _write_chip(output, parameters, array, combined["header"],
+                            apred=apred, frameid=frames[0], method=method)
+                if len(diagnostics):
+                    table = Table(diagnostics)
+                    table["chip"] = np.full(len(table), chip)
+                    all_diagnostics.append(table)
+            diagnostic_hdus = [fits.PrimaryHDU()]
+            for table in all_diagnostics:
+                diagnostic_hdus.append(fits.table_to_hdu(table))
+                diagnostic_hdus[-1].header["EXTNAME"] = f"LINES-{table['chip'][0]}"
+            fits.HDUList(diagnostic_hdus).writeto(outputs[3], overwrite=True)
             if not load.product_exists("lsf", frames[0]):
-                raise RuntimeError("Native LSF did not create all registered products")
-            if native_coordinate == "pixel":
-                calibration.plot_diagnostics(
-                    Path(outputs[3]).with_suffix(".pdf"))
-            return calibration
-        # 3b. The per-chip fits (global_fit=False)
-        all_diagnostics = []
-        for chip, output in zip(CHIPS, outputs[:3]):
-            # ApLoad uses [pixel, fiber], while the LSF fitter uses
-            # [fiber, pixel].
-            chip_frames = [
-                {
-                    "header": spectrum[chip]["header"],
-                    "flux": spectrum[chip]["flux"].T,
-                    "err": spectrum[chip]["err"].T,
-                    "mask": spectrum[chip]["mask"].T,
-                }
-                for spectrum in spectra
-            ]
-            combined = combine_frames(chip_frames)
-            if full:
-                parameters, array, diagnostics = fit_gauss_hermite_chip(
-                    combined, fibers=fibers,
-                    threshold_sigma=threshold_sigma,
-                    continuum_width=continuum_width,
-                    porder=porder, wporder=wporder,
-                    wproftype=wproftype, binsize=binsize,
-                    nsigfit=nsigfit, nlsfpix=nlsfpix,
-                    max_nfev=max_nfev)
-                method = "GAUSS-HERMITE"
-            else:
-                parameters, array, diagnostics = fit_lsf_chip(
-                    combined, fibers=fibers,
-                    threshold_sigma=threshold_sigma,
-                    continuum_width=continuum_width,
-                    polynomial_order=polynomial_order,
-                    nlsfpix=nlsfpix)
-                method = "GAUSSIAN"
-            _write_chip(output, parameters, array, combined["header"],
-                        apred=apred, frameid=frames[0], method=method)
-            if len(diagnostics):
-                table = Table(diagnostics)
-                table["chip"] = np.full(len(table), chip)
-                all_diagnostics.append(table)
-        diagnostic_hdus = [fits.PrimaryHDU()]
-        for table in all_diagnostics:
-            diagnostic_hdus.append(fits.table_to_hdu(table))
-            diagnostic_hdus[-1].header["EXTNAME"] = f"LINES-{table['chip'][0]}"
-        fits.HDUList(diagnostic_hdus).writeto(outputs[3], overwrite=True)
-        if not load.product_exists("lsf", frames[0]):
-            raise RuntimeError(
-                f"LSF {frames[0]} did not create all registered files")
+                raise RuntimeError(
+                    f"LSF {frames[0]} did not create all registered files")

@@ -262,7 +262,7 @@ def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=Fal
 @_single_thread_blas
 def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npoly=4,reject=3,
             plot=False,hard=True,verbose=False,clobber=False,init=False,nofit=False,test=False,
-            nosave=False,dependencies=False,nproc=1,rowplots=False):
+            nosave=False,dependencies=False,nproc=1,rowplots=False,spectra=None):
     """ 
     APOGEE wavelength calibration
 
@@ -311,6 +311,10 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
        Save a residual plot (wave_resid_<num>_fiber<row>.png, in the current
        directory) for each row with more than one group.  Default is False;
        they are also saved when plot and hard are both set.
+    spectra : dict, optional
+       Exposure number -> its a, b, c spectrum files (a builder's ap1X
+       files).  Exposures not in it are read from their ap1X, else their
+       ap1D (nights reduced before the ap1X existed).
 
     Returns
     -------
@@ -415,7 +419,9 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
             if verbose:
                 print('Skipping exposure with missing Lines file: '+linesfile)
             continue
-        frame = load.ap1D(num)
+        # The unfluxed extraction: the given files, else the ap1X, else the ap1D
+        from .cal.extraction import uncalibrated_frame
+        frame = uncalibrated_frame(load,num,None if spectra is None else spectra.get(int(num)))
         if frame==0:
             print(load.filename('1D',num=num)+' NOT FOUND')
             continue
@@ -2447,9 +2453,17 @@ class SkyShiftPlots:
             html.htmltab(self.grid,file=self.dirname+'/html/skywavecal.html',ytitle=self.ytit)
 
 
-def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='airglow',vers=None,nosky=False,plot=None):
+def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='airglow',vers=None,nosky=False,plot=None,
+           indir=None):
     """ Determine positions of skylines for all frames in input planfile
+
+    indir : str, optional
+       Read and rewrite the ap1D files in this directory instead of the
+       exposures directory (a builder's work directory).
     """
+    def _onedfile(name):
+        f = load.filename('1D',num=int(name),mjd=load.cmjd(int(name)))
+        return f if indir is None else os.path.join(indir,os.path.basename(f))
     # read planfile
     if type(planfile) is dict :
         p = planfile
@@ -2489,11 +2503,10 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
     for iframe,name in enumerate(p['APEXP']['name']) :
         name = str(name)  # make sure it's a string
         print('frame: ', name)
-        onedfile = p.get('onedfile')   # ap1D outside the exposures directory
-        if onedfile is not None :
-            frame = load._readchip(onedfile,load.prefix+'1D')
-        else :
+        if indir is None:
             frame = load.ap1D(int(name))
+        else:
+            frame = load._readchip(_onedfile(name),'1D')
         if waveid > 0 :
             if not nosky : plot = dirname+'/plots/skypixshift-'+name+'-'+skyfile
             if group >= 0 :
@@ -2526,7 +2539,7 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
             allhdu = save_apWave(shift_wave_pars(allpars,w,npoly=npoly),npoly=npoly)
 
             # Rewrite out 1D file with adjusted wavelength information
-            outname = onedfile if onedfile is not None else load.filename('1D',num=int(name),mjd=load.cmjd(int(name)))
+            outname = _onedfile(name)
             for ichip,chip in enumerate(chips) :
                 if int(waveid) < 100000:
                     chipwavefile = reduxdir+'cal/'+load.instrument+'/wave/'+load.prefix+'Wave-%s-%5d.fits' % (chip,waveid)
@@ -2560,14 +2573,13 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
 
     return linestr
 
-def getskywave(frame,waveid,group=-1,fpiid=None,vers='test',telescope='apo25m',plugmap=None,onedfile=None) :
+def getskywave(frame,waveid,group=-1,fpiid=None,vers='test',telescope='apo25m',plugmap=None,indir=None) :
     """ Given input frame and waveid/group for frame taken without dither move to waveid,
-        return skyline wavelengths.  onedfile (e.g. .../ap1D-12345678.fits, chip
-        files ap1D-[abc]-...) is read and rewritten instead of the frame's
-        exposures-directory ap1D.
+        return skyline wavelengths
+
+    indir : the directory of the ap1D (default: the exposures directory)
     """
     p={}
-    if onedfile is not None : p['onedfile'] = str(onedfile)
     p['APEXP']={}
     p['APEXP']['name']=[str(frame)]
     p['mjd'] = frame // 10000  + 55562
@@ -2582,7 +2594,7 @@ def getskywave(frame,waveid,group=-1,fpiid=None,vers='test',telescope='apo25m',p
     else : inst = 'apogee-n'
     p['apred_vers'] = vers
     p['instrument'] = inst
-    return skycal(p,group=group,fpiid=fpiid)
+    return skycal(p,group=group,fpiid=fpiid,indir=indir)
     
 def skywaves() :
     """ get skyline wavelengths from some particular frames, 16390029 and 22430033
