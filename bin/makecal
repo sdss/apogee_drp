@@ -61,6 +61,8 @@ if __name__ == '__main__' :
     parser.add_argument('--clobber', type=str, nargs='*', help='Overwrite files')
     parser.add_argument('--unlock', type=str, nargs='*', help='Remove lock file and start fresh')
     parser.add_argument('--librarypsf', type=str, nargs='*', help='Use PSF library')
+    parser.add_argument('--wing', type=str, choices=['free','table','measure'],
+                        help='LSF wing (Python only): free per fiber (default), the era table, or measured from the era\'s arcs and airglow')
     parser.add_argument('--pbskey', type=int, help='pbs/slurm key identifier')
     parser.add_argument('--idl', action='store_true', help='Force the IDL makecal')
     parser.add_argument('--python', action='store_true', help='Force the Python makecal')
@@ -164,6 +166,8 @@ if __name__ == '__main__' :
                     unlock=flagset('unlock'),verbose=True,librarypsf=flagset('librarypsf'),
                     nofit=flagset('nofit'),full=flagset('full'),newwave=flagset('newwave'),
                     doplot=flagset('pl'))
+        if args.wing is not None:
+            opts['wing'] = args.wing
         if args.file is not None:
             # As makecal.pro: a bare name is in the master calibration directory
             calfile = args.file
