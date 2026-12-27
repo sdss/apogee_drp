@@ -65,7 +65,7 @@ def loadmjd(mjd):
 
 # The reduction steps, in order (the 2D stage: psf, 2d, cal, calib1d, visit;
 #  design docs/design/ap2d-stage.md)
-ALLSTEPS = ['setup','master','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
+ALLSTEPS = ['setup','master','hist','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
 # The old step names: 'plan' (the plan files, now written by visit) and
 #  'apred' (ap2d and ap1dvisit on the plans, now 2d, calib1d and visit)
 STEP_ALIASES = {'plan':['visit'], 'apred':['2d','calib1d','visit']}
@@ -3270,6 +3270,107 @@ def _merge_ap3d_status(expinfo,gathered,pbskey,apred,telescope,logger=None):
     return rows[[index[int(n)] for n in expinfo['num']]]
 
 
+def runhist(load,mjds,slurmpars,clobber=False,logger=None):
+    """
+    Make the persistence histories (apHist, apTrapState) of a list of MJDs.
+
+    This must run after the master calibrations and before ap3d: ap3d
+    reads each exposure's apTrapState for the chips with a trap model.
+    Only nights whose calibration index entry has a trap-model
+    apPersistModel need it (chip c of APOGEE-1, chip b of SDSS-V APO once
+    its model is in the index); the other nights are skipped.
+
+    1. Find the nights that need a history (a trap model in the index, and
+       no apHist yet unless clobber).
+    2. Split them into runs of consecutive nights.  Each night is seeded by
+       the night before, so the nights of a run are done in order by one
+       makehist command; separate runs go to separate Slurm tasks (the first
+       night of a run is seeded from the previous night's apHist if it
+       already exists, else from empty traps).
+    3. Submit the makehist commands and wait for them.
+
+    Parameters
+    ----------
+    load : ApLoad object
+       ApLoad object that contains "apred" and "telescope".
+    mjds : list
+       List of MJDs to process.
+    slurmpars : dictionary
+       Dictionary of slurmpars settings.
+    clobber : boolean, optional
+       Remake existing histories.  Default is False.
+    logger : logger, optional
+       Logging object.
+
+    Returns
+    -------
+    nights : list
+       The MJDs a makehist command was run for.
+
+    Example
+    -------
+
+    runhist(load,mjds,slurmpars)
+
+    """
+    from ..apred.cal.history import night_calibrations, trap_chips, split_runs
+
+    if logger is None:
+        logger = dln.basiclogger()
+    apred = load.apred
+    telescope = load.telescope
+    logtime = datetime.now().strftime("%Y%m%d%H%M%S")
+
+    # 1. Nights that need a history
+    todo = []
+    chipcache = {}   # persistmodel ID -> chips with that trap model
+    for mjd in sorted(int(m) for m in mjds):
+        pmodel,dark = night_calibrations(load,mjd)
+        if pmodel not in chipcache:
+            chipcache[pmodel] = trap_chips(load,pmodel)
+        chips = chipcache[pmodel]
+        if not chips:
+            continue
+        if not clobber and all(os.path.exists(load.filename('Hist',mjd=mjd,chip=c)) for c in chips):
+            logger.info(str(mjd)+' apHist already exists and clobber==False')
+            continue
+        todo.append(mjd)
+    if len(todo)==0:
+        logger.info('No nights need a persistence history')
+        return []
+    logger.info(str(len(todo))+' nights to make persistence histories for')
+
+    # 2. Runs of consecutive nights, about one per Slurm task slot
+    runs = split_runs(todo,max(int(slurmpars.get('ppn',1)),1))
+
+    # 3. Submit and wait
+    tasks = Table(np.zeros(len(runs),dtype=np.dtype([('cmd',str,5000),('outfile',str,1000),
+                                                     ('errfile',str,1000),('dir',str,1000)])))
+    for i,run in enumerate(runs):
+        cmd1 = 'makehist '+' '.join(str(m) for m in run)+' --apred {0} --telescope {1}'.format(apred,telescope)
+        if clobber:
+            cmd1 += ' --clobber'
+        logfile1 = os.path.dirname(load.filename('Hist',mjd=run[0],chip='a'))
+        logfile1 = logfile1+'/logs/'+load.prefix+'Hist-'+str(run[0])+'_pbs.'+logtime+'.log'
+        os.makedirs(os.path.dirname(logfile1),exist_ok=True)
+        logger.info('Command : '+cmd1)
+        logger.info('Logfile : '+logfile1)
+        tasks['cmd'][i] = cmd1
+        tasks['outfile'][i] = logfile1
+        tasks['errfile'][i] = logfile1.replace('.log','.err')
+        tasks['dir'][i] = os.path.dirname(logfile1)
+    slurmpars1 = slurmpars.copy()
+    if len(runs)<slurmpars1['ppn']:
+        slurmpars1['cpus'] = len(runs)
+    key,jobid = slrm.submit(tasks,label='makehist',verbose=True,logger=logger,**slurmpars1)
+    slrm.queue_wait('makehist',key,jobid,sleeptime=60,verbose=True,logger=logger)
+    for m in todo:
+        for c in chipcache[night_calibrations(load,m)[0]]:
+            if not os.path.exists(load.filename('Hist',mjd=m,chip=c)):
+                logger.info('makehist did not make '+load.filename('Hist',mjd=m,chip=c))
+    return todo
+
+
 def runap3d(load,mjds,slurmpars,clobber=False,logger=None,inputlist=None,sparsegrid=None):
     """
     Run AP3D on all exposures for a list of MJDs.
@@ -4849,6 +4950,10 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
          ['setup','master','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
          By default, all steps are run.  The old names still work: 'plan' is
          'visit', 'apred' is '2d','calib1d','visit'.
+
+
+         ['setup','master','hist','3d','cal','plan','apred','rv','summary','unified','qa']
+         By default, all steps are run.
     caltypes : list, optional
        Calibration types to run.  This is used to select a subset of the master cals or daily cals
          to run.  Default is to run all of them.
@@ -5049,6 +5154,16 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
         rootLogger.info('=========================================')
         rootLogger.info('')
         chkmaster = mkmastercals(load,mjds,caltypes=caltypes,linkvers=linkvers,dryrun=dryrun,**kws)
+
+    # 2b) Persistence histories (apHist, apTrapState), needed by ap3d
+    #----------------------------------------------------------------
+    if 'hist' in steps:
+        rootLogger.info('')
+        rootLogger.info('------------------------------------------')
+        rootLogger.info('2b) Making persistence histories (makehist)')
+        rootLogger.info('==========================================')
+        rootLogger.info('')
+        runhist(load,mjds,**kws)
 
     # 3) Process all exposures through ap3d
     #---------------------------------------

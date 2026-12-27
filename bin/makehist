@@ -1,28 +1,34 @@
 #!/usr/bin/env python
-"""Make a night's persistence history: apHist and the apTrapState files.
+"""Make nights' persistence histories: apHist and the apTrapState files.
 
-Run by the daily pipeline for each night, after the master calibrations
-exist and before ap3d, for the chips that have a persistence trap model
-(apPersistModel).  It can also be run by hand to remake a night.
+Run by the daily pipeline (apogeedrp "hist" step) after the master
+calibrations and before ap3d, and by hand to remake nights.  Only chips
+with a trap-model apPersistModel get a history; for the others, and for
+nights whose calibration index has no trap model, nothing is done.
 
-Steps (see apogee_drp.apred.cal.history for the details):
+Steps, for each MJD in time order (each night is seeded by the one
+before; see apogee_drp.apred.cal.history for the details):
 
-  1. List the night's raw exposures of each chip.
-  2. Measure the count rate of every lit exposure (flats, arcs, dome
+  1. Find the night's trap model and dark: --persistmodel / --darkid, or
+     else the master calibration index (data/cal/<instrument>.par, as
+     mkplan uses), and the chips that have that trap model.
+  2. List the night's raw exposures of each chip.
+  3. Measure the count rate of every lit exposure (flats, arcs, dome
      flats, science) with a quick read-difference reduction.
-  3. Write apHist-<chip>-<mjd> in exposures/<instrument>/<mjd>/.
-  4. Run the trap model through the night (seeded by the previous night's
-     apHist, if any) and write apTrapState-<chip>-<num> for every
-     exposure, beside its ap2D.
-  5. Store the end-of-night trap state in apHist for the next night.
+  4. Write apHist-<chip>-<mjd> in exposures/<instrument>/<mjd>/.
+  5. Run the trap model through the night (seeded by the previous
+     night's apHist, if any) and write apTrapState-<chip>-<num> for every
+     exposure, beside its ap2D; store the end-of-night state in apHist.
 
-Exit status: 0 on success (also when the files exist and --clobber is not
-given), 1 on an error.
+Nights whose apHist exists are skipped unless --clobber is given.
+
+Exit status: 0 on success, 1 if any night failed (the others still run).
 
 Examples:
 
-  makehist 60300 --apred daily --telescope apo25m --chips b --persistmodel 60000 --darkid 39860002
-  makehist 56030 --apred dr17 --telescope apo25m --chips c --persistmodel 56000 --clobber
+  makehist 60300 --apred daily --telescope apo25m
+  makehist 60290 60291 60292 --apred daily --telescope apo25m --clobber
+  makehist 56030 --apred dr17 --telescope apo25m --chips c --persistmodel 56000
 
 (This replaces the old makehist, which made the IDL-era history cube with
 apogee.apred.mjdcube.)
@@ -30,34 +36,47 @@ apogee.apred.mjdcube.)
 
 import argparse
 import sys
+import traceback
 
 parser = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-night = parser.add_argument_group("night")
-night.add_argument("mjd", type=int, help="MJD of the night")
+night = parser.add_argument_group("nights")
+night.add_argument("mjd", type=int, nargs="+", help="MJD(s) of the night(s)")
 night.add_argument("--apred", default="daily", help="reduction version (default daily)")
 night.add_argument("--telescope", default="apo25m", help="apo25m or lco25m (default apo25m)")
-night.add_argument("--chips", default="b",
-                   help="chips to make histories for, e.g. 'b' or 'bc' (default b)")
-cals = parser.add_argument_group("calibrations")
-cals.add_argument("--persistmodel", type=int, required=True,
-                  help="apPersistModel ID of the trap model (the same ID for every chip given)")
+cals = parser.add_argument_group("calibrations (default: from the master calibration index)")
+cals.add_argument("--persistmodel", type=int, default=None, help="apPersistModel ID of the trap model")
 cals.add_argument("--darkid", type=int, default=None,
                   help="apDark ID whose ramp is subtracted from the lit exposures")
+cals.add_argument("--chips", default=None,
+                  help="chips to make histories for, e.g. 'b' (default: those with the trap model)")
 run = parser.add_argument_group("running")
-run.add_argument("--clobber", action="store_true", help="remake files that exist")
+run.add_argument("--clobber", action="store_true", help="remake nights whose apHist exists")
 run.add_argument("-v", "--verbose", action="store_true", help="print progress")
 args = parser.parse_args()
 
-from apogee_drp.apred.cal.history import build_history
+from apogee_drp.apred.cal.history import build_history, night_calibrations, trap_chips
 from apogee_drp.utils.apload import ApLoad
 
 load = ApLoad(apred=args.apred, telescope=args.telescope)
-try:
-    for chip in args.chips:
-        written = build_history(args.mjd, chip, load, persistmodel=args.persistmodel,
-                                dark=args.darkid, clobber=args.clobber, verbose=args.verbose)
-        print(f"chip {chip}: {len(written)} files written")
-except Exception as exc:  # report and exit nonzero for the pipeline
-    print(f"makehist {args.mjd}: {exc}", file=sys.stderr)
-    sys.exit(1)
+nfail = 0
+for mjd in sorted(set(args.mjd)):  # time order: each night seeds the next
+    try:
+        # 1. Trap model, dark and chips for this night.
+        pmodel, dark = night_calibrations(load, mjd)
+        pmodel = args.persistmodel if args.persistmodel is not None else pmodel
+        dark = args.darkid if args.darkid is not None else dark
+        chips = args.chips if args.chips is not None else trap_chips(load, pmodel)
+        if pmodel is None or not chips:
+            print(f"{mjd}: no trap-model apPersistModel; nothing to do")
+            continue
+        # 2-5. One history per chip.
+        for chip in chips:
+            written = build_history(mjd, chip, load, persistmodel=pmodel, dark=dark,
+                                    clobber=args.clobber, verbose=args.verbose)
+            print(f"{mjd} chip {chip}: {len(written)} files written")
+    except Exception:
+        nfail += 1
+        print(f"makehist {mjd} FAILED:", file=sys.stderr)
+        traceback.print_exc()
+sys.exit(1 if nfail else 0)

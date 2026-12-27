@@ -222,3 +222,11 @@ def test_ap3d_trap_files(tmp_path):
     assert missing == files["trap_state"]
     fits.PrimaryHDU().writeto(files["trap_state"])
     assert _trap_files(load, 60000, 101, "b")[1] is None
+
+
+def test_split_runs():
+    from apogee_drp.apred.cal.history import split_runs
+    assert split_runs([], 4) == []
+    assert split_runs([5, 3, 4, 10, 11, 20], 4) == [[3, 4, 5], [10, 11], [20]]
+    runs = split_runs(list(range(0, 40, 2)), 2)   # 20 separate nights
+    assert len(runs) <= 4 and sorted(sum(runs, [])) == list(range(0, 40, 2))

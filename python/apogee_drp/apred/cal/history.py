@@ -52,7 +52,8 @@ from astropy.table import Table
 from ... import datamodel as dm
 from . import persisttrap as pt
 
-__all__ = ["list_exposures", "exposure_rate", "run_night", "build_history"]
+__all__ = ["list_exposures", "exposure_rate", "run_night", "build_history",
+           "night_calibrations", "trap_chips", "split_runs"]
 
 READTIME = pt.READTIME  # s per read (APOGEE detectors, all eras)
 
@@ -157,6 +158,66 @@ def run_night(exposures, rates, model, start_state=None):
         else:
             state = pt.read_dark(state, model, row["NREAD"], row["READTIME"])
     return amplitudes, state
+
+
+# ---------------------------------------------------------------------------
+# Which trap model and dark a night uses
+# ---------------------------------------------------------------------------
+def night_calibrations(load, mjd):
+    """(persistmodel ID or None, dark ID or None) for a night, from the
+    master calibration index ($APOGEE_DRP_DIR/data/cal/<instrument>.par),
+    the same lookup mkplan does for the night's plans."""
+    from .mkcal import getcal
+    calfile = os.path.join(os.environ["APOGEE_DRP_DIR"], "data", "cal",
+                           load.instrument + ".par")
+    cal = getcal(calfile, int(mjd), verbose=False)
+
+    def ident(value):
+        try:
+            value = int(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+    return ident(cal.get("persistmodel")), ident(cal.get("dark"))
+
+
+def trap_chips(load, persistmodel):
+    """Chips that have a trap-model apPersistModel with this ID.
+
+    Old IDL-format apPersistModel files (no PMODEL = 'TRAP' card) do not
+    count: the history step and ap3d ignore them.
+    """
+    if persistmodel is None:
+        return ""
+    chips = ""
+    for chip in "abc":
+        f = load.filename("PersistModel", mjd=int(persistmodel), chip=chip)
+        if os.path.exists(f) and \
+                str(fits.getheader(f).get("PMODEL", "")).strip().upper() == "TRAP":
+            chips += chip
+    return chips
+
+
+def split_runs(mjds, ntask):
+    """Split MJDs into runs for separate makehist commands.
+
+    Consecutive nights stay together (each seeds the next, so one command
+    does them in order).  If there are more than 2 x ntask runs,
+    neighbouring runs are merged until there are not.
+    """
+    mjds = sorted(int(m) for m in mjds)
+    if not mjds:
+        return []
+    runs = [[mjds[0]]]
+    for mjd in mjds[1:]:
+        if mjd == runs[-1][-1] + 1:
+            runs[-1].append(mjd)
+        else:
+            runs.append([mjd])
+    while len(runs) > 2 * max(int(ntask), 1):
+        runs = [runs[i] + runs[i + 1] if i + 1 < len(runs) else runs[i]
+                for i in range(0, len(runs), 2)]
+    return runs
 
 
 # ---------------------------------------------------------------------------
