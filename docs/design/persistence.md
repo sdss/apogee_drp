@@ -433,6 +433,20 @@ Scripts are in `prototypes/persistence/`; data and results are on Tempest in `/h
       | 59760 (141 min) | 19/1 | 19/4 | 19/8 | 19/15 | 25/41 |
 
       r ≈ 0.1 matches the 19–41 min gaps and the decay over the next two darks; it over-predicts the 7 min gap by ~15% and under-predicts the 141 min gap 2×, so the true behavior is between a constant slowdown and a frozen state (perhaps a slowdown that grows with idle time, or differs by family). Fully frozen (r = 0) and "drain normally for the first 2–8 min, then freeze" (`--grace`) both fit worse. The whole-night rms barely changes (69–76 for r = 0.03–1), because dome-flat persistence is a small part of it.
+      - **Free idle law tested (2026-12-27).** `--idle r --idle-alpha α`: effective drain time min(gap, r × 10 min × (gap/10 min)^α), grid r = 0.15, 0.25, 0.4 and α = 0, 0.25, 0.5. Score: rms over the 7 held-out nights × 3 morning darks of the median data − model in the strong dome-lit pixels; and the mean whole-night robust rms.
+
+        | Law | Dark offset rms (ADU) | Night rms |
+        |---|---|---|
+        | constant r = 1 (old) | 7.5 | 72.7 |
+        | constant r = 0.3 | 4.7 | 72.6 |
+        | **constant r = 0.1** | **3.1** | **72.6** |
+        | constant r = 0.03 | 5.5 | 72.7 |
+        | α = 0.5, r = 0.25 | 3.4 | 74.3 |
+        | α = 0.5, r = 0.4 | 4.2 | 73.4 |
+        | α = 0.25 (best r) | 5.9 | 76.2 |
+        | α = 0 (best r) | 8.2 | 76.7 |
+
+        A constant slowdown of ~0.1 is best on both scores. The saturating laws (α < 1) keep charge from the evening cals trapped across the long gaps of the night; the fitted per-pixel offset then soaks it up (the "data" medians, which are net of that offset, move from 36 to 47 ADU), and the night rms gets worse. The apparent mismatch at 7 and 141 min with r = 0.1 is within what that offset coupling shifts, so it does not call for a different law. **Adopted for the prototype: idle drain rate 0.1 of the in-read rate.** Caveat: the dark-offset score is net of a fitted offset, so it is not fully model-independent.
       - **To check with the instrument team:** whether the detector is reset or read while idle between exposures. If the pixels sit unreset (debiased), slow draining while idle is physically expected.
       - **For the pipeline:** the apHist step must record idle intervals (they follow from the exposure start times and lengths), and the trap simulation uses the idle rate there.
     - **Earlier hypothesis (superseded above): the model's structure.** In "two" the slow population is additive: it fills in proportion to how long a pixel is lit, so a 15-read set of dome flats fills 6× less than the 90 reads of internal flats. The data say the dome flats fill the long-lived traps faster than that. Also, every fit night has ≤ 12 min between its dome flats and the morning darks, so nothing in the fit constrains the 20–40 min tail. Being tested: variant "twof" (a fast population plus a second one with a free capture time).

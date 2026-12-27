@@ -28,6 +28,7 @@ args = sys.argv[1:]
 nights = ["59740", "59980", "60620", "60300"]
 if args and args[0] == "--nights":
     nights, args = args[1].split(","), args[2:]
+score = {}
 for night in nights:
     exps = sorted((info(f) for f in glob.glob(f"out5/{night}/apR-b-*_inc.npz")), key=lambda e: e["t0"])
     dk = find(exps)
@@ -46,11 +47,20 @@ for night in nights:
         flu = flu_full[z["yy"], z["xx"]]
         st = strongmap[z["yy"], z["xx"]] > 150
         out = []
+        sc = score.setdefault(run.split("/")[-1], [])
         for lab in ("morning_D1", "morning_D2", "morning_D3", "morning_I"):
             i = names.index(dk[lab]["f"].split("/")[-1][:14])
             d, m = z["data"][i], z["model"][i]
             s0 = st & (flu < 300) & np.isfinite(d)
             s1 = st & (flu >= 4000) & (flu < 8000) & np.isfinite(d)
+            if lab != "morning_I":
+                sc.append((np.median(d[s1]) - np.median(m[s1]), rr((d - m)[s1])))
             out.append(f"{lab[8:]}: lo {np.median(d[s0]):.1f}/{np.median(m[s0]):.1f} hi {np.median(d[s1]):.1f}/"
                        f"{np.median(m[s1]):.1f} rms {rr(d[st]):.0f}->{rr((d - m)[st]):.0f}")
         print(night, f"gap {gap:.0f}m", run.split("/")[-1], " | ".join(out), flush=True)
+# Score per run: over all nights and the three morning darks, the rms of the median
+# data - model offset in the strong dome-lit pixels, and the median per-pixel residual scatter.
+for run, sc in score.items():
+    a = np.array(sc)
+    print(f"SCORE {run}: median offset rms {np.sqrt(np.mean(a[:, 0] ** 2)):.1f} ADU, "
+          f"pixel scatter {np.median(a[:, 1]):.1f} ADU ({len(a)} darks)")

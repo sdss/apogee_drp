@@ -52,6 +52,7 @@ CMMASK = None  # optional normal-pixel image for the dark common mode (--cmmask)
 WEIGHT = {}  # optional weight per type of the last lit exposure before a dark (--weight)
 OFFSET = True  # fit a signed per-pixel offset per increment (--no-offset turns it off)
 IDLE = 1.0  # trap emission rate during idle gaps between exposures, relative to during reads (--idle)
+ALPHA = 1.0  # idle drain law: effective time = min(gap, IDLE * 600 s * (gap / 600 s)**ALPHA) (--idle-alpha)
 GRACE = 0.0  # seconds at the start of each gap that drain at the full rate before IDLE applies (--grace)
 
 
@@ -102,7 +103,11 @@ def simulate(exps, pops, taus, npix, first_block=1):
         dt = e["dt"]
         if tprev is not None:
             gap = max(e["t0"] - tprev, 0.0)
-            f *= np.exp(-(min(gap, GRACE) + IDLE * max(gap - GRACE, 0.0)) / tk)
+            if ALPHA != 1.0:
+                teff = min(gap, IDLE * 600.0 * (gap / 600.0) ** ALPHA)
+            else:
+                teff = min(gap, GRACE) + IDLE * max(gap - GRACE, 0.0)
+            f *= np.exp(-teff / tk)
         q = np.exp(-dt / tk)
         if e["typ"] in LIT:
             last_lit = e["typ"]
@@ -190,7 +195,7 @@ def search(fit, variant, taus, npix, out):
 
 
 def main():
-    global ROW0, ROW1, CMMASK, WEIGHT, OFFSET, IDLE, GRACE
+    global ROW0, ROW1, CMMASK, WEIGHT, OFFSET, IDLE, GRACE, ALPHA
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fit", action="append", required=True)
     ap.add_argument("--predict", action="append", default=[])
@@ -208,6 +213,8 @@ def main():
                     "exposure before them, e.g. DOMEFLAT=5,INTERNALFLAT=1")
     ap.add_argument("--idle", type=float, default=1.0, help="emission rate during idle gaps relative "
                     "to during reads (0: traps frozen while the detector is idle)")
+    ap.add_argument("--idle-alpha", type=float, default=1.0, help="power of the idle gap in the drain law "
+                    "(1: --idle is a constant rate; 0: every idle gap drains like --idle x 10 min, capped at the gap)")
     ap.add_argument("--grace", type=float, default=0.0, help="minutes at the start of each idle gap "
                     "that drain at the full rate before --idle applies")
     ap.add_argument("--no-offset", action="store_true", help="no per-pixel dark offset (it can absorb a slow persistence tail)")
@@ -222,6 +229,7 @@ def main():
     CMMASK = a.cmmask
     OFFSET = not a.no_offset
     IDLE = a.idle
+    ALPHA = a.idle_alpha
     GRACE = 60.0 * a.grace
     WEIGHT = {k: float(v) for k, v in (x.split("=") for x in a.weight.split(",") if x)}
 
