@@ -51,6 +51,8 @@ Contents
 3. Advancing a state: ``idle`` (between exposures), ``read_dark``
    (an exposure with no light), ``read_lit`` (an exposure with light).
 4. Predicting persistence: ``emission_amplitudes`` and ``read_model``.
+5. Converting to and from the apPersistModel file container
+   (``model_from_file``, ``model_to_file``).
 
 Example
 -------
@@ -70,7 +72,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 __all__ = ["TrapModel", "TrapState", "idle", "read_dark", "read_lit",
-           "emission_amplitudes", "read_model", "LIT_TYPES"]
+           "emission_amplitudes", "read_model", "model_from_file",
+           "model_to_file", "LIT_TYPES"]
 
 # Exposure types (IMAGETYP) that put light on the detector.
 LIT_TYPES = ("INTERNALFLAT", "QUARTZFLAT", "DOMEFLAT", "ARCLAMP", "OBJECT")
@@ -252,3 +255,33 @@ def read_model(A, model, nread, readtime):
     qk = np.exp(-readtime / model.taus)          # (K,)
     frac = 1.0 - qk[None, :] ** j[:, None]       # (nread, K)
     return (frac.astype(np.float32) @ np.asarray(A, np.float32))
+
+
+# ---------------------------------------------------------------------------
+# 5. The apPersistModel file
+# ---------------------------------------------------------------------------
+def model_from_file(pm):
+    """TrapModel from an apPersistModel container (datamodel.PersistModel)."""
+    pops = [(r["s0"], r["pow"], r["tau_c"]) for r in pm.pops]
+    meta = {k: pm.header[k] for k in ("CHIP", "MJDSTART", "MJDEND") if k in pm.header}
+    return TrapModel(taus=pm.taus, pops=pops, N=pm.N, yy=pm.pixels["y"],
+                     xx=pm.pixels["x"], idle_rate=float(pm.header.get("IDLERATE", 1.0)),
+                     meta=meta)
+
+
+def model_to_file(model):
+    """apPersistModel container (datamodel.PersistModel) from a TrapModel."""
+    from astropy.table import Table
+    from ...datamodel import PersistModel
+    pops = Table(dict(S0=[p[0] for p in model.pops], POW=[p[1] for p in model.pops],
+                      TAU_C=[p[2] for p in model.pops]))
+    pixels = Table(dict(Y=model.yy.astype(np.int16), X=model.xx.astype(np.int16)))
+    pm = PersistModel(taus=model.taus, pops=pops, pixels=pixels, N=model.N)
+    pm.header["IDLERATE"] = (model.idle_rate, "release rate while idle / during reads")
+    pm.header["NPOP"] = (len(model.pops), "number of trap populations")
+    pm.header["NFAM"] = (len(model.taus), "number of trap families")
+    pm.header["NPIX"] = (model.npix, "number of covered pixels")
+    for k, v in model.meta.items():
+        pm.header[k] = v
+    return pm
+

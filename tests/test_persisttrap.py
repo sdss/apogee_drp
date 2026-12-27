@@ -97,3 +97,56 @@ def test_model_shape_check():
     with pytest.raises(ValueError):
         TrapModel(taus=[1.0, 2.0], pops=[(1, 1, 1)], N=np.zeros((1, 3, 4)),
                   yy=np.arange(4), xx=np.arange(4))
+
+
+# 4. Files ------------------------------------------------------------------
+def test_file_round_trips(tmp_path):
+    """apPersistModel, apHist and apTrapState write and read back; the
+    compressed images keep the quantization step they were written with."""
+    from astropy.table import Table
+    from apogee_drp import datamodel as dm
+
+    rng = np.random.default_rng(0)
+    pm = dm.PersistModel(taus=np.array([30.0, 300.0]),
+                         pops=Table(dict(S0=[165.0], POW=[2.0], TAU_C=[300.0])),
+                         pixels=Table(dict(Y=np.arange(5, dtype=np.int16),
+                                           X=np.arange(5, dtype=np.int16))),
+                         N=rng.uniform(0, 40, (1, 2, 5)).astype(np.float32))
+    pm.header["IDLERATE"] = 0.1
+    f = str(tmp_path / "apPersistModel-c-56000.fits")
+    dm.write_files(pm, "PersistModel", f)
+    back = dm.read_files("PersistModel", f)
+    np.testing.assert_array_equal(back.N, pm.N)
+    assert back.header["IDLERATE"] == 0.1 and list(back.pops["tau_c"]) == [300.0]
+
+    rate = rng.uniform(0, 3000, (64, 64)).astype(np.float32)
+    hist = dm.PersistHist(exposures=Table(dict(NUM=[1, 2], IMAGETYP=["QUARTZFLAT", "DARK"],
+                                               TSTART=[0.0, 200.0], NREAD=[10, 60],
+                                               READTIME=[10.6, 10.6], LIT=[True, False])),
+                          rates=[rate])
+    f = str(tmp_path / "apHist-c-56000.fits")
+    dm.write_files(hist, "Hist", f)
+    back = dm.read_files("Hist", f)
+    assert len(back.rates) == 1 and list(back.exposures["num"]) == [1, 2]
+    assert np.abs(back.rates[0] - rate).max() <= 0.1
+
+    amp = rng.uniform(0, 50, (7, 1000)).astype(np.float32)
+    ts = dm.TrapState(amplitudes=amp)
+    ts.header["NUM"] = 2
+    f = str(tmp_path / "apTrapState-c-00000002.fits")
+    dm.write_files(ts, "TrapState", f)
+    back = dm.read_files("TrapState", f)
+    assert back.header["NUM"] == 2
+    assert np.abs(back.amplitudes - amp).max() <= 0.01
+
+
+def test_model_file_conversion(tmp_path):
+    from apogee_drp import datamodel as dm
+    from apogee_drp.apred.cal.persisttrap import model_from_file, model_to_file
+    m = _model(tau_c=300.0, idle_rate=0.1)
+    f = str(tmp_path / "apPersistModel-b-60000.fits")
+    dm.write_files(model_to_file(m), "PersistModel", f)
+    back = model_from_file(dm.read_files("PersistModel", f))
+    np.testing.assert_array_equal(back.N, m.N)
+    assert back.pops == m.pops and back.idle_rate == 0.1
+    np.testing.assert_array_equal(back.yy, m.yy)
