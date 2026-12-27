@@ -410,11 +410,15 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
                 xshift = ln2shift
 
         # Reset the zeropoint threshold using the reference pixels
-        if refpixzero: 
-            medref = np.median( [ chstr.flux[:,0:3], transpose(chstr.flux[0:3,:]), chstr.flux[:,2044:2047], transpose(chstr.flux[2044:2047,:]) ]) 
-            if not silent: 
+        if refpixzero:
+            # Median of the 4 reference rows and columns on each edge (IDL
+            # flux[0:3,*], flux[*,0:3], flux[2044:2047,*], flux[*,2044:2047])
+            flx = np.asarray(chstr['flux'])
+            medref = np.median(np.concatenate([flx[:,0:4].ravel(), flx[0:4,:].ravel(),
+                                               flx[:,2044:2048].ravel(), flx[2044:2048,:].ravel()]))
+            if not silent:
                 print('setting image zeropoint using reference pixels.  subtracting ',str(medref))
-                chstr['flux'] -= medref 
+            chstr['flux'] = flx - medref
                  
         # Initialize the output header
         #-----------------------------
@@ -591,17 +595,17 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             if modelpsffile is None:
                 raise ValueError('Need Model PSF file for Model PSF Extraction')
             modelpsfid = os.path.basename(modelpsffile)
-            modelpsffile1 = load.filename('PSFModel',num=modelpsfid,chip=chiptag[i])
+            modelpsffile1 = load.filename('PSFModel',num=modelpsfid,chip=chiptag[ichip])
             head['HISTORY'] = 'Model PSF file: '+modelpsffile1
-            tracefile = load.filename('ETrace',num=int(psfframeid),chip=chiptag[i])
+            tracefile = load.filename('ETrace',num=int(psfframeid),chip=chiptag[ichip])
             chstr['header'] = head
-            epsffile1 = epsffiles[i]
-            trace2dfile = load.filename('2D',num=int(psfframeid),chip=chiptag[i])
+            epsffile1 = epsffiles[ichip]
+            trace2dfile = load.filename('2D',num=int(psfframeid),chip=chiptag[ichip])
             # Created the 2D EPSF
             outstr,back,ymodel,epsf = psf.extractwing(chstr,modelpsffile1,epsffile1,tracefile,trace2dfile)
             head = outstr['header']
             # Save the EPSF file
-            outepsffile = outdir+load.prefix+'EPSFmodel-'+chiptag[i]+'-'+baseframeid+'.fits'  # output file
+            outepsffile = outdir+load.prefix+'EPSFmodel-'+chiptag[ichip]+'-'+baseframeid+'.fits'  # output file
             #print('Saving EPSF file to '+outepsffile)
             #psf.saveepsf(outepsffile,epsf)
             # add chi-squared to header, mask bad pixels?
@@ -773,7 +777,8 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
                 flux = flux.astype(np.float32)
                 err = err.astype(np.float32)
             chip1d = ChipFrame(flux=flux.T, err=err.T,
-                               mask=chipout['mask'].astype(np.int16).T, header=head)
+                               mask=chipout['mask'].astype(np.int16).T,
+                               header=chipout['header'])   # this chip's header, not the last chip's
             if outlong:
                 chip1d.io.dtypes.update(flux=flux.dtype, err=err.dtype)
             if extract_type != 1:
