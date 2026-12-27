@@ -160,6 +160,9 @@ class GlobalBuilderTests(unittest.TestCase):
                     return self
                 def __exit__(self, *exc):
                     return False
+                def process3d(self, nums, **kwargs):
+                    # 3D afresh into the work directory
+                    seen.setdefault("process3d_calls", []).append((list(nums), kwargs))
                 def private(self, nums, **kwargs):
                     seen.update(process_options=kwargs)
                     out = {}

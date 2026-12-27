@@ -356,12 +356,16 @@ def test_build_flat_writes_complete_product_set(flat_environment):
         "load": load,
         "detectorid": 20,
         "darkid": 30,
-        "overwrite": False,
+        "overwrite": True,
         "verbose": True,
         "detect_cosmic_rays": False,
         "up_the_ramp": False,
         "nfowler": 1,
+        "outdir": options["outdir"],
     }
+    # Always afresh, in flat/work/12345678/, removed afterwards
+    assert Path(options["outdir"]).parts[-3:] == ("flat", "work", "12345678")
+    assert not Path(options["outdir"]).exists()
 
 
 def test_build_flat_reuses_complete_products(flat_environment, capsys,

@@ -162,7 +162,13 @@ def test_littrow_extracts_into_its_work_directory(monkeypatch, tmp_load):
     load = tmp_load
     frameid = 13400052
     monkeypatch.setattr(lit.apload, "ApLoad", lambda **kwargs: load)
-    monkeypatch.setattr(lit, "build_psf", lambda *a, **k: None)
+    def psf(*a, work=None, **k):
+        # build_psf(work=...): the exposure's ap2D, made in the work directory
+        work.workdir.mkdir(parents=True, exist_ok=True)
+        for name in work.twod_files(frameid):
+            fits.HDUList([fits.PrimaryHDU()] + [fits.ImageHDU(np.zeros((4, 4), np.float32))
+                                                for _ in range(3)]).writeto(name)
+    monkeypatch.setattr(lit, "build_psf", psf)
     seen = {}
 
     def run(load_, frameid_, outdir, **kwargs):
@@ -174,8 +180,8 @@ def test_littrow_extracts_into_its_work_directory(monkeypatch, tmp_load):
 
     monkeypatch.setattr(lit, "_run_empirical_extraction", run)
     shape = (2048, 2048)
-    monkeypatch.setattr(load, "frame", lambda *a, **k: {
-        "flux": np.full(shape, 5.0), "mask": np.zeros(shape, np.uint16)}, raising=False)
+    monkeypatch.setattr(load, "frame", lambda *a, **k: pytest.fail(
+        "the exposures directory's ap2D must not be read"), raising=False)
     monkeypatch.setattr(lit, "subtract_scattered_light", lambda image: (image, 5.0))
     monkeypatch.setattr(lit, "make_littrow_mask",
                         lambda *a, **k: np.zeros(shape, dtype=np.int16))
@@ -192,3 +198,121 @@ def test_littrow_extracts_into_its_work_directory(monkeypatch, tmp_load):
     assert (output.parent / f"ap1D-b-{frameid:08d}.fits").is_file()
     assert (output.parent / f"ap2Dmodel-b-{frameid:08d}.fits").is_file()
     assert expfile.is_file()
+    # The ap2D stays out of both the littrow directory and the exposures directory
+    assert not list(output.parent.glob("ap2D-*"))
+    assert not Path(load.filename("2D", num=frameid, chip="b")).exists()
+
+
+# -- M5b: master builders' 3D in the work directory --------------------------
+
+def _fake_process_file(calls):
+    def process_file(raw, output, **kwargs):
+        calls.append((raw, output, kwargs))
+        _write_set([output], "", value=7.0)
+    return process_file
+
+
+def test_process_exposures_outdir(tmp_load, monkeypatch, tmp_path):
+    from apogee_drp.apred import ap3d
+    calls = []
+    monkeypatch.setattr(ap3d, "process_file", _fake_process_file(calls))
+    out = tmp_path / "w"
+    ap3d.process_exposures([58190013], load=tmp_load, outdir=out, nfowler=1)
+    assert [Path(c[1]).parent for c in calls] == [out] * 3
+    assert [Path(c[1]).name for c in calls] == [
+        Path(tmp_load.filename("2D", num=58190013, chip=c)).name for c in "abc"]
+
+
+def test_master_3d_goes_to_the_work_directory_afresh(tmp_load, monkeypatch):
+    from apogee_drp.apred import ap3d
+    calls = []
+    monkeypatch.setattr(ap3d, "process_file", _fake_process_file(calls))
+    load = tmp_load
+    # The stage's ap2D in the exposures directory: neither read nor replaced
+    stage = [load.filename("2D", num=58190013, chip=c) for c in "abc"]
+    _write_set(stage, "", value=1.0)
+    with extraction.BuilderSpectra(load, "flat", 58190013) as work:
+        # A stale work directory from an interrupted build is cleared
+        assert not work.workdir.exists()
+        files = work.ap3d([58190013], darkid=None, nfowler=1, overwrite=False)
+        assert files[58190013] == work.twod_files(58190013)
+        assert all(Path(f).parent == work.workdir for f in files[58190013])
+        assert calls[0][2]["overwrite"] is True
+        assert work.frame(58190013)["b"]["flux"][0, 0] == 7.0
+        assert work.frame(58190013, chip="a")["flux"][0, 0] == 7.0
+    assert not work.workdir.exists()
+    assert all(fits.getdata(f, 1)[0, 0] == 1.0 for f in stage)
+
+
+def test_stale_work_directory_is_cleared(tmp_load):
+    workdir = extraction.work_directory(tmp_load, "sparse", 12)
+    workdir.mkdir(parents=True)
+    (workdir / "ap2D-a-00000012.fits").write_bytes(b"old")
+    with extraction.BuilderSpectra(tmp_load, "sparse", 12) as work:
+        assert not work.workdir.exists()
+
+
+def test_process3d_passes_outdir_and_clobber(tmp_load, monkeypatch):
+    from apogee_drp.apred import process as proc
+    seen = {}
+    monkeypatch.setattr(proc, "process",
+                        lambda nums, **kw: seen.update(nums=nums, **kw))
+    with extraction.BuilderSpectra(tmp_load, "persist", 99) as work:
+        work.process3d([10, 20], darkid=3, nfs=1, clobber=False)
+        assert seen["outdir"] == work.workdir
+    assert seen["nums"] == [10, 20]
+    assert seen["clobber"] is True and seen["doap3dproc"] is True
+    assert seen["darkid"] == 3 and seen["nfs"] == 1
+
+
+def test_private_reads_the_work_directory_ap2d(tmp_load, monkeypatch):
+    from apogee_drp.apred import ap2d as ap2d_module
+    seen = {}
+
+    def ap2dproc(inpfile, psffile, outdir=None, **kw):
+        seen["inpfile"] = inpfile
+        for c in "abc":
+            fits.PrimaryHDU().writeto(Path(outdir) / f"ap1D-{c}-{58190004:08d}.fits")
+    monkeypatch.setattr(ap2d_module, "ap2dproc", ap2dproc)
+    with extraction.BuilderSpectra(tmp_load, "wave", 58190004) as work:
+        work.workdir.mkdir(parents=True)
+        _write_set(work.twod_files(58190004), "")
+        files = work.private([58190004], psfid=58190003)
+        assert Path(seen["inpfile"]).parent == work.workdir
+        assert all(Path(f).parent == work.workdir for f in files[58190004])
+
+
+def test_build_wave_private_leaves_the_exposures_directory_alone(monkeypatch, tmp_load):
+    from apogee_drp.apred.cal import wavecal as wv
+    from apogee_drp.apred import wave as wave_module
+    load = tmp_load
+    monkeypatch.setattr(wv.apload, "ApLoad", lambda **kwargs: load)
+    seen = {}
+    monkeypatch.setattr(extraction.BuilderSpectra, "process3d",
+                        lambda self, nums, **kw: seen.update(p3d=(list(nums), kw)))
+    monkeypatch.setattr(extraction.BuilderSpectra, "ap1x",
+                        lambda *a, **k: pytest.fail("no stage ap1X for a master"))
+    monkeypatch.setattr(extraction, "nearest_night_psf", lambda load, num: 58190003)
+
+    def private(self, nums, **kw):
+        seen["private"] = kw
+        return {n: [str(self.workdir / f"ap1D-{c}-{n:08d}.fits") for c in "abc"] for n in nums}
+    monkeypatch.setattr(extraction.BuilderSpectra, "private", private)
+    monkeypatch.setattr(wv, "_check_arc", lambda load, frame, work=None:
+                        (work is not None, "checked the work ap2D"))
+
+    def wavecal(frames, **kw):
+        seen["wavecal"] = kw
+        for f in frames:
+            p = Path(wv._lines_file(load, f))
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"lines")
+    monkeypatch.setattr(wave_module, "wavecal", wavecal)
+    wv.build_wave([58190004, 58190005], modelpsf="53550048-53570003", darkid=1,
+                  flatid=2, nofit=True, private=True)
+    assert seen["p3d"] == ([58190004, 58190005], {"darkid": 1, "flatid": 2})
+    assert seen["private"] == {"psfid": 58190003, "modelpsf": "53550048-53570003"}
+    work = extraction.work_directory(load, "wave", 58190004)
+    assert seen["wavecal"]["twod"][58190005] == str(work / "ap2D-b-58190005.fits")
+    assert not work.exists()
+    assert not os.path.exists(os.path.dirname(load.filename("1D", num=58190004)))

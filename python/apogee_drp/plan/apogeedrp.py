@@ -12,7 +12,7 @@ from ..apred import makecal,calplots,qa,monitor
 from ..apred.cal.dependencies import calibration_dependency_tree
 from ..database import apogeedb
 from .. import dailylsf_enabled
-from . import mkplan,check
+from . import mkplan,check,masterqa
 from sdss_access.path import path
 from astropy.time import Time
 from astropy.io import fits
@@ -2257,6 +2257,23 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
                                         caltypes=caltypes,calfile=calfile,
                                         check_exists=not clobber,print_tree=True,
                                         logger=logger)
+
+    # QA check of the rows to build: report the ones that name an exposure
+    # that failed the exposure QA (database, else the ap2D header).  It does
+    # not stop the build; the rows are a person's choice.
+    logger.info('Checking the exposure QA of the master calibration rows')
+    try:
+        qadb = apogeedb.DBSession()
+    except Exception as e:
+        logger.info('No database for the QA check ('+str(e).strip()+'); using the ap2D headers')
+        qadb = None
+    try:
+        masterqa.check_master_rows(load,graph,allcaldict,db=qadb,logger=logger)
+    except Exception as e:
+        logger.info('Master rows QA check failed: '+str(e))
+    finally:
+        if qadb is not None:
+            qadb.close()
     
 
     # -- Master calibration products made every year or so --

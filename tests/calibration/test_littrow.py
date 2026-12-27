@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from apogee_drp.apred.cal import extraction
 from astropy.io import fits
 
 from apogee_drp.apred.cal import littrow as lit
@@ -195,6 +196,9 @@ def patch_builder(monkeypatch, tmp_path, *, model_in_return=True):
                "mask": np.zeros(shape, dtype=np.uint16),
                "header": fits.Header()}
     load.frames = {"a": reduced, "b": reduced, "c": reduced}
+    # The builder reads its work directory's ap2D
+    monkeypatch.setattr(extraction.BuilderSpectra, "frame",
+                        lambda self, num, chip=None: reduced if chip else load.frames)
     model = np.zeros(shape, dtype=np.float32)
     models = {1: model} if model_in_return else None
     monkeypatch.setattr(lit, "_run_empirical_extraction",
@@ -218,6 +222,10 @@ def test_build_littrow_workflow(monkeypatch, tmp_path):
     assert psf_calls[0][1]["average"] == 200
     assert psf_calls[0][1]["clobber"] is True
     assert psf_calls[0][1]["sparseid"] == 4
+    # build_psf processes into the Littrow work directory, removed after
+    work = psf_calls[0][1]["work"]
+    assert work.workdir.parts[-3:] == ("littrow", "work", "123")
+    assert not work.workdir.exists()
     assert lock_calls[-1][1] == {"clear": True}
 
 

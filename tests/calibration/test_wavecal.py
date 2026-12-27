@@ -111,7 +111,7 @@ def patch_common(monkeypatch, tmp_path):
         "process",
         lambda *args, **kwargs: process_calls.append((args, kwargs)),
     )
-    monkeypatch.setattr(wv, "_check_arc", lambda load, frame: (True, "okay"))
+    monkeypatch.setattr(wv, "_check_arc", lambda load, frame, work=None: (True, "okay"))
 
     class FakeBuilder:
         """The arcs' ap1X: records the call."""
@@ -144,11 +144,11 @@ def test_build_wave_workflow(monkeypatch, tmp_path):
     assert wv.build_wave(
         [123, 124], name=123, psfid=50, verbose=True) is None
     # 3D as before, then the arcs' ap1X with the PSF, read by wavecal
-    assert process_calls[0][0] == ([123, 124],)
-    assert process_calls[0][1]["load"] is load
-    assert process_calls[0][1]["doap3dproc"] is True
-    assert process_calls[0][1]["clobber"] is False
-    assert process_calls[1][0] == ("ap1x", "wave", 123)
+    assert process_calls[0][0] == ("ap1x", "wave", 123)
+    assert process_calls[1][0] == ([123, 124],)
+    assert process_calls[1][1]["load"] is load
+    assert process_calls[1][1]["doap3dproc"] is True
+    assert process_calls[1][1]["clobber"] is False
     assert process_calls[2] == (("ap1x-call", [123, 124]), {"psfid": 50, "modelpsf": None})
     assert calls[0][1]["spectra"][124] == ["ap1X-a-124", "ap1X-b-124", "ap1X-c-124"]
     assert calls[0][0] == [123, 124]
@@ -163,7 +163,7 @@ def test_build_wave_workflow(monkeypatch, tmp_path):
 def test_build_wave_drops_low_flux_member(monkeypatch, tmp_path):
     load, _, _ = patch_common(monkeypatch, tmp_path)
     monkeypatch.setattr(wv, "_check_arc",
-                        lambda load, frame: (frame == 124, str(frame)))
+                        lambda load, frame, work=None: (frame == 124, str(frame)))
     calls = []
     monkeypatch.setattr(wave_module, "wavecal",
                         lambda frames, **kwargs: (calls.append(frames), write_products(load, 123)))

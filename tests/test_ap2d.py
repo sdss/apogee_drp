@@ -32,6 +32,10 @@ class FakeLoad:
         if isinstance(chip, (list, tuple)):
             return {ch: self.filename(product, num=num, chip=ch) for ch in chip}
         number = int(num) if num is not None else 0
+        if product == "2D" and getattr(self, "twod_dir", None) is not None:
+            # The exposures directory: ap2dproc reads it through load.ap2D
+            tag = f"-{chip}" if chip else ""
+            return str(Path(self.twod_dir) / f"ap2D{tag}-{number:08d}.fits")
         return str(self.root / f"ap{product}-{number:08d}.fits")
 
     def exists(self, product, num=None, **kwargs):
@@ -88,6 +92,7 @@ def prepare_inputs(tmp_path, monkeypatch, frameid=123, psfid=456):
         directory.mkdir()
 
     load = FakeLoad(psf_dir)
+    load.twod_dir = input_dir
     load.frame = make_frame()
     monkeypatch.setenv("APOGEE_LOCALDIR", str(local_dir))
 
@@ -311,6 +316,19 @@ class TestEmpiricalExtraction:
             assert hdul[3].data.shape == (8, 2)
             assert hdul[0].header["EXTRTYPE"] == 4
 
+    def test_reads_a_work_directory_ap2d_from_its_files(self, tmp_path, monkeypatch):
+        # A builder's work directory (not the exposures directory): its files
+        # are read, not load.ap2D (which always reads the exposures directory)
+        load, inpfile, psffile, outdir, calls, loaded = prepare_empirical_extraction(tmp_path, monkeypatch)
+        del calls, loaded
+        load.twod_dir = tmp_path / "exposures"
+        for chip, hdus in make_frame(nread=5).items():
+            hdus.writeto(Path(inpfile).parent / f"ap2D-{chip}-00000123.fits", overwrite=True)
+        load.ap2D = lambda number: pytest.fail("the exposures directory must not be read")
+        ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=4, load=load, outdir=str(outdir), chips=[0], silent=True)
+        with fits.open(outdir / "ap1D-a-00000123.fits") as hdul:
+            assert hdul[0].header["NREAD"] == 5
+
     def test_outlong_writes_integer_flux_and_error(self, tmp_path, monkeypatch):
         load, inpfile, psffile, outdir, calls, loaded = prepare_empirical_extraction(tmp_path, monkeypatch)
         del calls, loaded
@@ -418,7 +436,7 @@ class ChipLoad(FakeLoad):
     """FakeLoad whose single-chip filenames carry the chip letter."""
 
     def filename(self, product, num=None, chip=None, **kwargs):
-        if chip is None or isinstance(chip, (list, tuple)):
+        if chip is None or isinstance(chip, (list, tuple)) or product == "2D":
             return super().filename(product, num=num, chip=chip, **kwargs)
         return str(self.root / f"ap{product}-{chip}-{int(num):08d}.fits")
 
@@ -440,6 +458,7 @@ class TestAP2DProcPerChip:
         del calls, loaded
         chipload = ChipLoad(load.root)
         chipload.frame = load.frame
+        chipload.twod_dir = load.twod_dir   # the ap2D is read through load.ap2D
         seen = []
 
         def fake_extractwing(chstr, modelpsffile, epsffile, tracefile, trace2dfile):

@@ -1666,6 +1666,7 @@ def process_exposures(
     overwrite: bool = False,
     verbose: bool = False,
     continue_on_error: bool = False,
+    outdir: str | Path | None = None,
     **process_options: Any,
 ) -> list[ExposureProcessRecord]:
     """Process one or more APOGEE exposures across detector chips.
@@ -1673,7 +1674,9 @@ def process_exposures(
     This is the reusable orchestration layer between process_file() and the
     plan-driven ap3d(). Calibration identifiers are resolved through the
     supplied ApLoad instance. Existing ap2D files are skipped unless
-    overwrite is true.
+    overwrite is true. With ``outdir`` the ap2D files are written there
+    (same names) instead of the exposures directory, e.g. a builder's
+    work directory.
     """
     numbers = [int(value) for value in np.atleast_1d(exposures)]
     if not numbers:
@@ -1720,6 +1723,8 @@ def process_exposures(
             started = perf_counter()
             raw_file = str(load.filename("R", num=number, chip=chip))
             output_file = str(load.filename("2D", num=number, chip=chip))
+            if outdir is not None:
+                output_file = str(Path(outdir) / Path(output_file).name)
 
             if Path(output_file).exists() and not overwrite:
                 records.append(ExposureProcessRecord(

@@ -1021,7 +1021,9 @@ def multiwave(name: str, context: CalibrationContext) -> None:
 
     As mkmultiwave.pro: the arc lines of each exposure pair are measured
     first (MAKECAL,wave=...,/nofit); the combined fit skips exposures
-    without an apLines file.
+    without an apLines file.  The arcs are processed and extracted in
+    ``wave/work/`` for this (``build_wave(private=True)``), so an old
+    night's exposures directory is not touched.
     """
     from .cal.wavecal import build_multiwave, build_wave
     frames = context.frames("multiwave", name)
@@ -1050,7 +1052,8 @@ def multiwave(name: str, context: CalibrationContext) -> None:
                     darkid=calibrations.get("darkid"),
                     flatid=calibrations.get("flatid"), psfid=psfid,
                     modelpsf=model, fiberid=calibrations.get("fiberid"),
-                    nofit=True, unlock=context.unlock, verbose=context.verbose)
+                    nofit=True, unlock=context.unlock, verbose=context.verbose,
+                    private=True)
             except Exception as exc:
                 print(f"multiwave {name}: line measurement failed for {pair}: {exc}")
     build_multiwave(

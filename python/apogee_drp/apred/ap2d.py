@@ -286,16 +286,14 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
      
 
     # Parameters
-    # The ap2D files given by inpfile (process(..., outdir=...) puts them
-    # outside the exposures directory, where load.ap2D would look).
-    # (_readchip inserts the chip after every '2D' in the path, so open the
-    # files directly if the directory name has one.)
-    if '2D' in fdir:
-        frame = {ch: fits.open(f) for ch, f in zip(chiptag, files)}
+    # The ap2D in the input directory: the exposures directory's through
+    # load.ap2D, as before; a builder's work directory's otherwise
+    stddir = os.path.dirname(load.filename('2D',num=int(base),chip='a'))
+    if os.path.abspath(fdir) == os.path.abspath(stddir):
+        frame = load.ap2D(int(base))
     else:
-        frame = load._readchip(fdir+'/'+load.prefix+'2D-'+baseframeid+'.fits','2D')
-    if not isinstance(frame,dict):
-        raise IOError('Cannot read the ap2D files '+' '.join(files))
+        frame = dict(zip(chiptag,[fits.open(f) for f in files]))
+        frame['filename'] = fdir+'/'+load.prefix+'2D-'+baseframeid+'.fits'
     mjd5 = int(load.cmjd(int(base)))
     nreads = frame['a'][0].header['nread']
     if not silent: 

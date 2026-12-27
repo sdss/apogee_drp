@@ -58,7 +58,7 @@ from scipy.ndimage import median_filter
 
 from ...utils import apload
 from .. import wave
-from .extraction import BuilderSpectra
+from .extraction import BuilderSpectra, builder_recipe
 from .utils import calibration_lock, product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -143,13 +143,18 @@ def arc_flux_metric(image, header, *, spatial_bin=8, smooth_width=7):
     return metric, threshold
 
 
-def _check_arc(load, number):
+def _check_arc(load, number, work=None):
     """Check the arc exposure has enough flux per read; returns (ok, message).
+
+    With ``work`` (a :class:`.extraction.BuilderSpectra`), its work
+    directory's ap2D is checked instead of the exposures directory's.
     """
-    filename = load.filename("2D", num=int(number), chip="b")
+    filename = (work.twod_files(number)[1] if work is not None
+                else load.filename("2D", num=int(number), chip="b"))
     if not Path(filename).is_file():
         return False, f"{filename} NOT FOUND"
-    frame = load.frame(int(number), chip="b")
+    frame = (work.frame(int(number), chip="b") if work is not None
+             else load.frame(int(number), chip="b"))
     metric, threshold = arc_flux_metric(frame["flux"], frame["header"])
     return metric >= threshold, (
         f"{number:08d}: arc flux/read={metric:.1f}, required={threshold:.1f}")
@@ -158,7 +163,8 @@ def _check_arc(load, number):
 def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
                darkid=None, flatid=None, psfid=None, modelpsf=None,
                fiberid=None, npoly=4, clobber=False, nowait=False,
-               nofit=False, unlock=False, plot=False, verbose=False):
+               nofit=False, unlock=False, plot=False, verbose=False,
+               private=False):
     """Build a wavelength solution (apWave) from one or a few arc exposures.
 
     Python version of IDL ``mkwave.pro``.  ``makecal("wave", waveid)``
@@ -171,7 +177,10 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
        ap1X, extracted with the given PSF or model PSF
        (:class:`.extraction.BuilderSpectra`: the ``2d`` step's ap1X, made
        now if missing; a private copy in ``wave/work/`` if the ap1X has
-       other extraction settings).
+       other extraction settings).  With ``private`` (the line
+       measurements of a master multiwave), the arcs are processed and
+       extracted afresh in ``wave/work/<name>/`` instead, and the
+       exposures directory is not touched.
     2. Drops arcs that are too faint (:func:`arc_flux_metric`).
     3. Finds and fits the arc lines in all 300 fibers with
        :func:`apogee_drp.apred.wave.wavecal`, writing an apLines file per
@@ -216,6 +225,10 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
         Make diagnostic plots of the fit.  Default False.
     verbose : bool, optional, keyword-only
         Print progress and the arc flux checks.  Default False.
+    private : bool, optional, keyword-only
+        Process (3D) and extract the arcs in the work directory, always
+        afresh, with the extraction settings of step 1.  For the master
+        multiwave's line measurements of old nights.  Default False.
 
     Returns
     -------
@@ -269,19 +282,30 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
                 return
         if psfid is None and modelpsf is None:
             raise ValueError("psfid or modelpsf is required to process arc exposures")
-        # 1. Reduce the arcs to 1D
-        from ..process import process
-        # 3D as before (skipped where the ap2D exists, unless clobber)
-        process(frames, load=load, darkid=darkid, flatid=flatid,
-                doap3dproc=True, clobber=clobber, unlock=unlock,
-                verbose=verbose)
         with BuilderSpectra(load, "wave", output_name, clobber=clobber,
                             unlock=unlock, verbose=verbose) as builder:
-            # The arcs' ap1X (no flux calibration, no wavelengths)
-            spectra = builder.ap1x(frames, psfid=psfid, modelpsf=modelpsf)
+            # 1. Reduce the arcs to 1D
+            twod = None
+            if private:
+                # Master: 3D and extraction afresh in the work directory
+                builder.process3d(frames, darkid=darkid, flatid=flatid)
+                recipe = builder_recipe(load, frames[0], psfid=psfid,
+                                        modelpsf=modelpsf)
+                spectra = builder.private(frames, psfid=recipe["psfid"],
+                                          modelpsf=recipe["modelpsf"])
+                twod = {frame: builder.twod_files(frame)[1] for frame in frames}
+            else:
+                from ..process import process
+                # 3D as before (skipped where the ap2D exists, unless clobber)
+                process(frames, load=load, darkid=darkid, flatid=flatid,
+                        doap3dproc=True, clobber=clobber, unlock=unlock,
+                        verbose=verbose)
+                # The arcs' ap1X (no flux calibration, no wavelengths)
+                spectra = builder.ap1x(frames, psfid=psfid, modelpsf=modelpsf)
             usable = []
             for frame in frames:
-                okay, message = _check_arc(load, frame)
+                okay, message = _check_arc(load, frame,
+                                           builder if private else None)
                 if verbose:
                     print(message)
                 if okay:
@@ -292,7 +316,7 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
                          npoly=int(npoly), inst=load.instrument, plot=plot,
                          hard=plot, nofit=nofit, verbose=verbose, clobber=clobber,
                          init=False, vers=load.apred, dependencies=True,
-                         spectra=spectra)
+                         spectra=spectra, twod=twod)
         if nofit:
             missing = [frame for frame in usable
                        if not Path(_lines_file(load, frame)).is_file()]
@@ -403,7 +427,7 @@ def build_multiwave(waveid, *, name=None, apred="daily", telescope="apo25m",
                 build_wave(
                     frames[index:index + 2], name=frames[index], apred=apred,
                     telescope=telescope, nofit=True, unlock=unlock,
-                    verbose=verbose, **options)
+                    verbose=verbose, private=True, **options)
         # Fit all the arcs that have line measurements together
         available = [frame for frame in frames
                      if Path(_lines_file(load, frame)).is_file()]

@@ -158,6 +158,9 @@ class BuilderSpectra:
         self.used_workdir = False
 
     def __enter__(self):
+        # A work directory left by an interrupted build (the product lock
+        # is held, so no other build is using it)
+        self.cleanup()
         return self
 
     def __exit__(self, *exc):
@@ -224,6 +227,63 @@ class BuilderSpectra:
         return out
 
 
+    # -- 3D in the work directory (master builders) -----------------------
+    def twod_files(self, num):
+        """The exposure's ap2D files (a, b, c) in the work directory."""
+        return [str(self.workdir / Path(self.load.filename("2D", num=int(num), chip=c)).name)
+                for c in CHIPS]
+
+    def ap3d(self, nums, **options):
+        """Process raw exposures into the work directory, always afresh.
+
+        ``ap3d.process_exposures`` with the builder's own settings
+        (``options``: calibration IDs, ``detect_cosmic_rays``, ``nfowler``,
+        ...), written to the work directory instead of the exposures
+        directory, so the stage's ap2D is neither read nor replaced.
+
+        Returns
+        -------
+        dict
+            Exposure number -> list of the a, b, c ap2D files.
+        """
+        from .. import ap3d
+        nums = [int(n) for n in np.atleast_1d(nums)]
+        self.used_workdir = True
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        options.pop("overwrite", None)
+        ap3d.process_exposures(nums, load=self.load, outdir=self.workdir,
+                               overwrite=True, verbose=self.verbose, **options)
+        return {num: self.twod_files(num) for num in nums}
+
+    def process3d(self, nums, **options):
+        """As :meth:`ap3d`, through ``process()``'s 3d stage and its options
+        (``darkid``, ``flatid``, ``nocr``, ``nfs``, ``cmjd``, ...)."""
+        from ..process import process
+        nums = [int(n) for n in np.atleast_1d(nums)]
+        self.used_workdir = True
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        options.pop("clobber", None)
+        options.setdefault("unlock", self.unlock)
+        options.setdefault("verbose", self.verbose)
+        process(nums, load=self.load, doap3dproc=True, outdir=self.workdir,
+                clobber=True, **options)
+        return {num: self.twod_files(num) for num in nums}
+
+    def frame(self, num, chip=None):
+        """The work directory's ap2D of an exposure, as ``ApLoad.frame`` gives it."""
+        files = dict(zip(CHIPS, self.twod_files(num)))
+        chips = CHIPS if chip is None else (chip,)
+        frames = {}
+        for c in chips:
+            with fits.open(files[c], memmap=False) as hdus:
+                if len(hdus) < 4:
+                    raise ValueError(f"2D frame does not contain the required extensions: {files[c]}")
+                frames[c] = {"header": hdus[0].header.copy(),
+                             "flux": np.asarray(hdus[1].data).copy(),
+                             "err": np.asarray(hdus[2].data).copy(),
+                             "mask": np.asarray(hdus[3].data).copy()}
+        return frames if chip is None else frames[chip]
+
     def private(self, nums, *, psfid, modelpsf=None, waveid=None, skywave=False):
         """Extract into the work directory with settings of the builder's own.
 
@@ -265,7 +325,11 @@ class BuilderSpectra:
                             / f"{int(waveid):08d}")
         out = {}
         for num in [int(n) for n in np.atleast_1d(nums)]:
-            twod = [load.filename("2D", num=num, chip=c) for c in CHIPS]
+            # The work directory's ap2D if this build made one (ap3d,
+            # process3d), else the exposures directory's
+            twod = self.twod_files(num)
+            if not all(os.path.exists(f) for f in twod):
+                twod = [load.filename("2D", num=num, chip=c) for c in CHIPS]
             missing = [f for f in twod if not os.path.exists(f)]
             if missing:
                 raise FileNotFoundError(f"Cannot extract exposure {num:08d}; missing ap2D files: "

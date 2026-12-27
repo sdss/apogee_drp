@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from apogee_drp.apred.cal import extraction
 from astropy.io import fits
 
 from apogee_drp.apred import makecal
@@ -165,6 +166,10 @@ def test_builders_dispatch_ap3d_process_exposures(
     load.frame = lambda *args, **kwargs: (_ for _ in ()).throw(
         RuntimeError("stop after ap3d dispatch")
     )
+    # Fiber and sparse read their work directory's ap2D
+    monkeypatch.setattr(extraction.BuilderSpectra, "frame",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(
+                            RuntimeError("stop after ap3d dispatch")))
 
     with pytest.raises(RuntimeError, match="stop after ap3d dispatch"):
         builder(*args, **kwargs)
@@ -176,6 +181,12 @@ def test_builders_dispatch_ap3d_process_exposures(
         assert actual_options[key] == value
     assert actual_options["load"] is load
     assert actual_options["overwrite"] is True
+    # Fiber and sparse: always afresh, in their work directories
+    if builder is not psfcal.build_psf:
+        assert Path(actual_options["outdir"]).parts[-3:-1] == (
+            builder.__name__.split("_")[1], "work")
+    else:
+        assert "outdir" not in actual_options
     assert actual_options["verbose"] is True
     assert actual_options["detect_cosmic_rays"] is False
     assert actual_options["up_the_ramp"] is False
@@ -197,6 +208,10 @@ def test_sparse_dispatches_dark_exposures_separately(
     load.frame = lambda *args, **kwargs: (_ for _ in ()).throw(
         RuntimeError("stop after ap3d dispatch")
     )
+    # Fiber and sparse read their work directory's ap2D
+    monkeypatch.setattr(extraction.BuilderSpectra, "frame",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(
+                            RuntimeError("stop after ap3d dispatch")))
 
     with pytest.raises(RuntimeError, match="stop after ap3d dispatch"):
         psfcal.build_sparse(

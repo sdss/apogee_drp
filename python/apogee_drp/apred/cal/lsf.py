@@ -1146,8 +1146,9 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
     valid at that MJD (made first if missing).
 
     1. Processes the exposures through ap3d, ap2d and wavelength
-       calibration (``process``), shifting the multiwave solution to the
-       sky lines (``skywave=True``), as IDL ``mklsf`` does.
+       calibration, shifting the multiwave solution to the sky lines
+       (``skywave=True``), as IDL ``mklsf`` does; always afresh, in the
+       work directory ``lsf/work/<lsfid>/`` (deleted at the end).
     2. Sums the exposures for each chip (:func:`combine_frames`).
     3. Fits the LSF:
 
@@ -1195,7 +1196,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
     polynomial_order : int, optional, keyword-only
         Per-chip Gaussian fit only.  Default 1.
     clobber : bool, optional, keyword-only
-        Rebuild, and reprocess the exposures, even if they exist.
+        Rebuild even if it exists.
         Default False.
     full : bool, optional, keyword-only
         Per-chip fits only: use the Gauss-Hermite fit instead of the
@@ -1376,16 +1377,14 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 f"expected {len(CHIPS) + 1}")
         # 1. Reduce the exposures to 1D, with the wavelengths shifted onto
         #  the sky lines (skywave), and the FPI exposure if one is given
-        from ..process import process
+        from ..process import process   # (the wing measurement's extraction)
         from .extraction import BuilderSpectra, read_spectrum
-        # 3D as before (skipped where the ap2D exists, unless clobber)
-        process(frames, load=load, darkid=darkid, flatid=flatid,
-                doap3dproc=True, clobber=clobber, unlock=unlock, verbose=verbose)
-        # Extracted with wavelengths (the sky-line shift for the arcs), which
-        # the 2d step's ap1X does not have: into lsf/work/<lsfid>/, removed
-        # at the end
+        # 3D afresh, and the extraction with wavelengths (the sky-line shift
+        # for the arcs), which the 2d step's ap1X does not have: all in
+        # lsf/work/<lsfid>/, removed at the end
         with BuilderSpectra(load, "lsf", frames[0], unlock=unlock,
                             verbose=verbose) as builder:
+            builder.process3d(frames, darkid=darkid, flatid=flatid)
             lsf_files = builder.private(frames, psfid=int(psfid), waveid=waveid, skywave=True)
 
             fpi_frames = None
@@ -1394,9 +1393,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 fpi_frames = [int(value) for value in np.atleast_1d(fpiid)]
                 if not fpi_frames:
                     raise ValueError("No FPI exposure IDs supplied")
-                process(fpi_frames, load=load, darkid=darkid, flatid=flatid,
-                        doap3dproc=True, clobber=clobber, unlock=unlock,
-                        verbose=verbose)
+                builder.process3d(fpi_frames, darkid=darkid, flatid=flatid)
                 fpi_files_ = builder.private(fpi_frames, psfid=int(psfid), waveid=waveid,
                                              skywave=False)
                 fpi_spectra = [read_spectrum(fpi_files_[frame]) for frame in fpi_frames]

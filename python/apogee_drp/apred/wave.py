@@ -262,7 +262,8 @@ def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=Fal
 @_single_thread_blas
 def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npoly=4,reject=3,
             plot=False,hard=True,verbose=False,clobber=False,init=False,nofit=False,test=False,
-            nosave=False,dependencies=False,nproc=1,rowplots=False,spectra=None):
+            nosave=False,dependencies=False,nproc=1,rowplots=False,spectra=None,
+            twod=None):
     """ 
     APOGEE wavelength calibration
 
@@ -315,6 +316,9 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
        Exposure number -> its a, b, c spectrum files (a builder's ap1X
        files).  Exposures not in it are read from their ap1X, else their
        ap1D (nights reduced before the ap1X existed).
+    twod : dict, optional
+       Exposure number -> its chip-b ap2D file for the arc check (a
+       builder's work directory).  Default: the exposures directory's.
 
     Returns
     -------
@@ -444,7 +448,13 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
                 flinestr = fits.open(linesfile)[1].data
             else:
                 # Check that the data is okay
-                mask = check.check_arclamp(num,vers,telescope)
+                if twod is not None and int(num) in twod:
+                    # The builder's own ap2D (work directory)
+                    with fits.open(twod[int(num)]) as hdus:
+                        mask = check.check_exposure(num,vers,telescope,exptype='arclamp',
+                                                    im=hdus[1].data,head=hdus[0].header)['mask']
+                else:
+                    mask = check.check_arclamp(num,vers,telescope)
                 if mask != 0:
                     print(num,' has problems')
                     continue
