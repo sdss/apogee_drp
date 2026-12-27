@@ -447,9 +447,10 @@ class TestM0Fixes:
         assert "'--modelpsf',str(planstr['responseid'])" not in source
         # B2: no per-frame lookups by the plan index
         assert "['psfid'][i]" not in source
-        # B5: the output directory is created
+        # B5: the output directory is created (by extract, which ap2d calls)
         assert "file_mkdir" not in source
-        assert "os.makedirs(outdir,exist_ok=True)" in source
+        assert "extract(framenum,load,recipe" in source
+        assert "os.makedirs(outdir,exist_ok=True)" in inspect.getsource(ap2d.extract)
         # The PSF library branch uses the plan's APEXP (apexp is only set when psfid was added)
         assert "np.intersect1d(planstr['APEXP']['name'],ims" in source
         # B7: the per-plan time is logged

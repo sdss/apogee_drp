@@ -1,10 +1,19 @@
 #!/usr/bin/env python
 """APOGEE 2D-to-1D extraction (port of IDL AP2D/AP2DPROC).
 
-Extracts the fiber spectra of ap2D images with the empirical or model PSF,
-applies the flux (fiber throughput) calibration and the wavelength solution,
-and writes the ap1D files. Extracted PSFs are cached between frames of the
-same calibration.
+Extracts the fiber spectra of ap2D images with the empirical or model PSF.
+Extracted PSFs are cached between frames of the same calibration.
+
+- ap2dproc: the extraction kernel.  With outtype='1X' it writes the
+  uncalibrated extraction (ap1X); with '1D' (the old default) it can also
+  divide by the apFlux and add wavelengths, and writes the ap1D.
+- extract: the 2d step for one exposure (ap2D -> ap1X), from its recipe.
+- ap2d: the plan-file entry point (bin/ap2d --planfile, bin/apred).  It is
+  now a shim: for each frame of the plan it runs extract and then
+  calib1d.run (ap1X -> ap1D, apred/calib1d.py), with the plan's
+  calibrations and its FPI-or-sky choice.
+
+See docs/design/ap2d-stage.md.
 """
 
 
@@ -32,6 +41,20 @@ BADERR = 1.0000000e+10
 pixelmask = bitmask.PixelBitMask()
 PIXBADVAL = pixelmask.badval()
 
+def write_atomic(data, kind, outfile):
+    """ Write one datamodel file under a temporary name in the same
+    directory, then move it into place (os.replace), so a crash never
+    leaves a half-written file.  Compressed when outfile ends in .fz."""
+    outdir = os.path.dirname(outfile) or '.'
+    os.makedirs(outdir,exist_ok=True)
+    tmpfile = os.path.join(outdir,'.tmp-'+str(os.getpid())+'-'+os.path.basename(outfile))
+    try:
+        dm.write_files(data, kind, tmpfile, compress=outfile.endswith('.fz'))
+        os.replace(tmpfile,outfile)
+    finally:
+        if os.path.exists(tmpfile): os.remove(tmpfile)
+    return outfile
+
 def errout(data):
     """ Errout sets the value to output for the error for bad pixels """
     bad = ((data==BADERR) | (data <= 0) | (np.isfinite(data)==False))
@@ -45,7 +68,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
              plugmap=0,highrej=7,lowrej=10,recenterfit=False,recenterln2=False,fitsigma=False,
              refpixzero=False,outlong=False,nowrite=False,npolyback=0,
              chips=[0,1,2],fibers=None,compress=False,verbose=False,
-             silent=False,unlock=False):
+             silent=False,unlock=False,outtype='1D',header_cards=None):
     """
     This program extracts a 2D APOGEE image.
     This is called from AP2D
@@ -145,6 +168,15 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
         Don't print anything to the screen. Default is False.
     unlock : boolean, optional
         Delete lock file and start fresh.  Default is False.
+    outtype : str, optional
+        '1D' (default): write ap1D files, as ap2d() always has.
+        '1X': write the uncalibrated extraction (ap1X, the 2d step); then
+          fluxcalfile, responsefile and wavefile must be None, and each
+          chip's file gets that chip's own header (ap1D files get the
+          last chip's header, as before).
+    header_cards : dict, optional
+        Cards added to the primary header of each output file, as
+        {keyword: value or (value, comment)}.
     
     Returns
     -------
@@ -162,6 +194,13 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
     Translated to python by D.Nidever  Feb 2022  
     """
      
+    # Output type: ap1D (calibrated as requested) or ap1X (extraction only)
+    if outtype not in ('1D','1X'):
+        raise ValueError("outtype must be '1D' or '1X'")
+    if outtype=='1X' and (fluxcalfile is not None or responsefile is not None
+                          or wavefile is not None):
+        raise ValueError('ap1X files are not flux-calibrated and have no wavelengths')
+
     # Output directory
     if outdir is None:
         outdir = os.path.dirname(inpfile)+'/' 
@@ -305,7 +344,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
     #lockfile = outdir+load.prefix+'1D-'+baseframeid
     #if localdir: 
     #    lockfile = localdir+'/'+load.prefix+'1D-'+baseframeid
-    onedfile = os.path.join(outdir,load.prefix+'1D-a-'+baseframeid+'.fits')
+    onedfile = os.path.join(outdir,load.prefix+outtype+'-a-'+baseframeid+'.fits')
     lock.lock(onedfile,unlock=unlock)
     #lockfile = outdir+load.prefix+'1D-'+str(framenum) # lock file
     #if localdir: 
@@ -329,10 +368,14 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
     #  this required final output to be put off until after all chips are done,
     #  all 3 need to be done here if any at all, so that data from all chips is loaded
     # Output files
-    outfiles = [outdir+load.prefix+'1D-'+ch+'-'+baseframeid+'.fits' for ch in chiptag]  # output file
+    # (ap1X: .fits.fz when ApLoad writes 1X compressed, ApLoad.fz_write)
+    outsuffix = '.fits'
+    if outtype in getattr(load,'fz_write',()):
+        outsuffix += '.fz'
+    outfiles = [outdir+load.prefix+outtype+'-'+ch+'-'+baseframeid+outsuffix for ch in chiptag]  # output file
     outtest = [os.path.exists(f) for f in outfiles]
     if np.sum(outtest)==3 and not clobber:
-        print(outdir+load.prefix+'1D-'+baseframeid+'.fits already exists and clobber not set')
+        print(outdir+load.prefix+outtype+'-'+baseframeid+outsuffix+' already exists and clobber not set')
         lock.lock(onedfile,clear=True)
         return [],[]
 
@@ -871,7 +914,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
         for i in range(len(chips)): 
             ichip = chips[i]   # chip index, 0-first chip
             # output file
-            outfile = outdir+load.prefix+'1D-'+chiptag[ichip]+'-'+baseframeid+'.fits'  # output file
+            outfile = outfiles[ichip]
             if not silent: 
                 print('writing output to: ',outfile)
  
@@ -894,8 +937,15 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             else:
                 flux = flux.astype(np.float32)
                 err = err.astype(np.float32)
+            # ap1D files have always had the last chip's header (head);
+            # an ap1X gets its own chip's.
+            chiphead = chipout['header'] if outtype=='1X' else head
+            if header_cards:
+                chiphead = chiphead.copy()
+                for key,val in header_cards.items():
+                    chiphead[key] = val
             chip1d = ChipFrame(flux=flux.T, err=err.T,
-                               mask=chipout['mask'].astype(np.int16).T, header=head)
+                               mask=chipout['mask'].astype(np.int16).T, header=chiphead)
             if outlong:
                 chip1d.io.dtypes.update(flux=flux.dtype, err=err.dtype)
             if extract_type != 1:
@@ -914,11 +964,18 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
                 chip1d.wcoef = chipout['wcoef'].astype(float)
 
             # Write the data to disk
-            if os.path.exists(outfile): os.remove(outfile)  # make sure there's nothing there
-            dm.write_files(chip1d, "1D", outfile)
+            if outtype=='1X':
+                # Atomically, and without leaving a file of the other
+                # suffix (.fits / .fits.fz) behind
+                for f in (outfile, outfile[:-3] if outfile.endswith('.fz') else outfile+'.fz'):
+                    if f!=outfile and os.path.exists(f): os.remove(f)
+                write_atomic(chip1d, "1X", outfile)
+            else:
+                if os.path.exists(outfile): os.remove(outfile)  # make sure there's nothing there
+                dm.write_files(chip1d, "1D", outfile)
 
     # Sky-line wavelength shift (IDL ap2dproc /skywave)
-    if wavefile is not None and skywave and not nowrite:
+    if wavefile is not None and skywave and not nowrite and outtype=='1D':
         waveid = int(os.path.basename(wavefile))
         if not silent:
             print('Sky-line wavelength correction with waveid ',waveid)
@@ -961,11 +1018,167 @@ def _frame_psfid(planstr,j):
     return psfid
 
 
+
+def extraction_key(psfid,modelpsf,exttype):
+    """ A short hash of the extraction part of a recipe (R2DXKEY card).
+
+    The 2d step re-extracts an exposure only when this changes.
+    """
+    text = 'psfid={:d};modelpsf={:s};exttype={:d}'.format(
+        int(psfid),'' if modelpsf in (None,0,'0','') else str(modelpsf),int(exttype))
+    import hashlib
+    return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+
+def compress_2dmodel(num,load):
+    """ fpack an exposure's ap2Dmodel files, as ap2d has always done.
+
+    ApLoad names the ap2Dmodel with .fz.  As before: if such a file exists,
+    it is fpacked again (fpack -D -Y) after removing any .fz.fz, and an
+    ap2D .fits.fz is removed.
+    """
+    chiptag = ['a','b','c']
+    files = list(load.filename('2D',num=num,chip=chiptag).values())
+    modfiles = list(load.filename('2Dmodel',num=num,mjd=load.cmjd(num),chip=chiptag).values())
+    for jj in range(len(files)): 
+        if os.path.exists(files[jj]): 
+            if os.path.exists(files[jj]+'.fz'): os.remove(files[jj]+'.fz')
+        if os.path.exists(modfiles[jj]): 
+            if os.path.exists(modfiles[jj]+'.fz'): os.remove(modfiles[jj]+'.fz')
+            sout = subprocess.run(['fpack','-D','-Y',modfiles[jj]],shell=False)
+
+
+def extract(num,load,recipe,outdir=None,clobber=False,unlock=False,
+            remove_ap1d=True,compress=True):
+    """ The 2d step for one exposure: extract its ap2D into its ap1X.
+
+    1. Take psfid, modelpsf and exttype from the recipe.
+    2. Check the inputs: the ap2D, the apPSF and, for exttype 5, the
+       model PSF.  If one is missing, return status
+       'missing_input'; a calibration is never built here.
+    3. If the ap1X exists with this extraction key (R2DXKEY), skip it
+       (status 'skipped'), unless clobber.
+    4. Extract with ap2dproc (outtype '1X': no flux calibration, no
+       wavelengths), each chip with its own header.
+    5. Delete the exposure's ap1D, which no longer matches its ap1X
+       (rule 3; calib1d remakes it).
+    6. Compress the ap2Dmodel files.
+
+    Parameters
+    ----------
+    num : int
+       Exposure number.
+    load : ApLoad
+    recipe : dict or plan.recipe.Recipe
+       psfid, modelpsf (None for none) and exttype (4, or 5 with a model PSF).
+    outdir : str, optional
+       Directory of the ap1X (a builder's work directory).  Default: the
+       exposures directory; then also the ap1D is deleted (remove_ap1d).
+    clobber : bool, optional
+       Extract even if the ap1X is up to date.
+    unlock : bool, optional
+       Remove a lock file first.
+    remove_ap1d : bool, optional
+       Step 5.  Default True.
+    compress : bool, optional
+       Step 6.  Default True.
+
+    Returns
+    -------
+    dict
+       status : 'success', 'skipped', 'missing_input' or 'failed'
+       reason : str
+       files : list of str, the ap1X files
+       key : str, the extraction key
+    """
+    from .calib1d import _rget
+    chiptag = ['a','b','c']
+    num = int(num)
+    psfid = int(_rget(recipe,'psfid',0))
+    modelpsf = _rget(recipe,'modelpsf')
+    if modelpsf in (0,'0',''):
+        modelpsf = None
+    exttype = int(_rget(recipe,'exttype',5 if modelpsf is not None else 4))
+    key = extraction_key(psfid,modelpsf,exttype)
+    out = {'status':'success','reason':'','files':[],'key':key}
+
+    # 2. The inputs
+    missing = []
+    files2d = list(load.filename('2D',num=num,chip=chiptag).values())
+    missing += [f for f in files2d if not os.path.exists(f)]
+    tracefiles = list(load.filename('PSF',num=psfid,chip=chiptag).values())
+    tracetest = [os.path.exists(t) for t in tracefiles]
+    missing += [t for t,e in zip(tracefiles,tracetest) if not e]
+    if np.sum(tracetest)==3:
+        # As before, only a note: apPSFs have fewer than 300 traces when
+        # fibers are missing (e.g. 298 on 61381)
+        for t in tracefiles:
+            ntrace = len(fits.getdata(t,1))
+            if ntrace != 300:
+                print('note: tracefile '+t+' has '+str(ntrace)+' traces, not 300')
+    modelpsffile = None
+    if modelpsf is not None:
+        modelpsffiles = list(load.filename('PSFModel',num=modelpsf,chip=chiptag).values())
+        missing += [f for f in modelpsffiles if not os.path.exists(f)]
+        modelpsffile = os.path.dirname(modelpsffiles[0])+'/'+str(modelpsf)
+    if len(missing)>0:
+        out.update(status='missing_input',reason=' '.join(missing))
+        return out
+
+    # 3. Up to date?
+    if outdir is None:
+        outdir = os.path.dirname(load.filename('1D',num=num))
+    os.makedirs(outdir,exist_ok=True)
+    suffix = '.fits.fz' if '1X' in getattr(load,'fz_write',()) else '.fits'
+    xfiles = [os.path.join(outdir,load.prefix+'1X-'+ch+'-%08d' % num + suffix) for ch in chiptag]
+    out['files'] = xfiles
+    if not clobber and np.all([os.path.exists(f) for f in xfiles]):
+        if all(fits.getheader(f,0).get('R2DXKEY')==key for f in xfiles):
+            print(os.path.basename(xfiles[0])+' is up to date')
+            out['status'] = 'skipped'
+            return out
+
+    # 4. Extract
+    inpfile = os.path.dirname(files2d[0])+'/{:08d}'.format(num)
+    tracefile = os.path.dirname(tracefiles[0])+'/%08d' % psfid
+    cards = {'FILETYPE':'APOGEE 1D extraction, uncalibrated',
+             'R2DXKEY':(key,'extraction key'),
+             'R2DPSF':(psfid,'trace PSF (apPSF) ID'),
+             'R2DMPSF':('' if modelpsf is None else str(modelpsf),'model PSF ID'),
+             'R2DEXTT':(exttype,'extraction type')}
+    ap2dproc(inpfile,tracefile,exttype,load=load,outdir=outdir,unlock=unlock,
+             modelpsffile=modelpsffile,clobber=True,compress=True,outtype='1X',
+             header_cards=cards)
+    if not np.all([os.path.exists(f) for f in xfiles]):
+        out.update(status='failed',reason='ap2dproc wrote no ap1X')
+        return out
+
+    # 5. The ap1D no longer matches its ap1X
+    if remove_ap1d:
+        for ch in chiptag:
+            base = os.path.join(outdir,load.prefix+'1D-'+ch+'-%08d.fits' % num)
+            for f in (base,base+'.fz'):
+                if os.path.exists(f): os.remove(f)
+
+    # 6. Compress the 2D model
+    if compress:
+        compress_2dmodel(num,load)
+    return out
+
+
 def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
          calclobber=False,psflibrary=False,unlock=False):  
     """
     This program processes 2D APOGEE spectra.  It extracts the
     spectra.
+
+    The plan-file shim over the 2d and calib1d steps: for each plan it
+    checks (and, as before, makes with makecal) the calibrations, then
+    for each frame runs extract() (ap1X) and calib1d.run() (ap1D).  The
+    choices are today's, per plan: the plan's apFlux (none for missing
+    files), no wavelengths for cal and extra plans, and FPI lines when the
+    plan has an FPI calibration and the FPI fibers of the plan's last
+    frame are lit, else sky lines.
 
     Parameters
     ----------
@@ -1001,6 +1214,7 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
     Translated to python by D. Nidever 2022
     """
           
+    from . import calib1d     # (calib1d imports this module)
     savedepsffiles = [' ',' ',' '] 
     epsfchip = 0 
  
@@ -1287,120 +1501,104 @@ def ap2d(planfiles,verbose=False,clobber=False,exttype=4,mapper_data=None,
             print('no frames to process')
             continue
                                             
-        # Process each frame
-        #-------------------
+        # Process each frame: the 2d step (extract -> ap1X), then the
+        # calib1d step (ap1X -> ap1D).  This is the plan-file shim over
+        # extract() and calib1d.run(); it makes the choices today's ap2d
+        # made, per plan.
+        #-------------------------------------------------------------
+        recipes = []
         for j in range(nframes):
             # The PSF of frame j (each frame can have its own, e.g. from the PSF library)
             psfid = _frame_psfid(planstr,j)
-            
-            # Get trace files
-            tracefiles = list(load.filename('PSF',num=psfid,chip=chiptag).values())
-            tracefile = os.path.dirname(tracefiles[0])+'/%08d' % psfid
-            tracetest = [os.path.exists(t) for t in tracefiles]
-            if np.sum(tracetest) != 3:
-                bd1, = np.where(np.array(tracetest)==False)
-                nbd1 = len(bd1)
-                if nbd1 > 0: 
-                    print('halt: '+'.'.join(np.array(tracefiles)[bd1])+' not found')
-                    #import pdb; pdb.set_trace()
-                    return
-                for ichip in range(3): 
-                    p = fits.getdata(tracefiles[ichip],1)
-                    if len(p) != 300: 
-                        print( 'halt: tracefile ', tracefiles[ichip],' does not have 300 traces')
-         
-            # Make the filenames and check the files
-            rawfiles = list(load.filename('R',num=planstr['APEXP']['name'][j],
-                                          chip=chiptag).values())
-            framenum = planstr['APEXP']['name'][j]
-            #rawinfo = apfileinfo(rawfiles)        # this returns useful info even if the files don't exist
-            #framenum = rawinfo[0].fid8       # the frame number the frame number 
-            files = load.filename('2D',num=framenum)
-            files = [files.replace('2D-','2D-'+ch+'-') for ch in chiptag]
-            inpfile = os.path.dirname(files[0])+'/{:08d}'.format(framenum)
-            #info = apfileinfo(files) 
-            okay = (load.exists('R', num=planstr['APEXP']['name'][j],chip=chiptag) and
-                    load.exists('2D', num=planstr['APEXP']['name'][j],chip=chiptag))
-            #okay = (info.exists and info.sp2dfmt and info.allchips and (info.mjd5 == planstr.mjd) and 
-            #        ((info.naxis == 3) or (info.exten == 1))) 
+            framenum = int(planstr['APEXP']['name'][j])
+            okay = (load.exists('R', num=framenum,chip=chiptag) and
+                    load.exists('2D', num=framenum,chip=chiptag))
             if okay==False:
+                files = list(load.filename('2D',num=framenum,chip=chiptag).values())
                 print('halt: there is a problem with files: '+' '.join(files))
-                #import pdb; pdb.set_trace()
                 return
-                
+
             print('') 
             print('-------------------------------------------')
             print(str(j+1)+'/'+str(nframes)+'  processing frame number >>'+'{:08d}'.format(framenum)+'<<')
             print('-------------------------------------------')
-            
-            # Run AP2DPROC
-            outdir = os.path.dirname(load.filename('1D',num=framenum))
-            os.makedirs(outdir,exist_ok=True)
-            if fluxtest==False or planstr['APEXP']['flavor'][j]=='flux': 
-                ap2dproc(inpfile,tracefile,exttype,load=load,outdir=outdir,unlock=unlock,modelpsffile=modelpsffile,
-                         wavefile=wavefile,skywave=skywave,plugmap=plugmap,clobber=clobber,compress=True)
-            elif waveid > 0: 
-                ap2dproc(inpfile,tracefile,exttype,load=load,outdir=outdir,unlock=unlock,modelpsffile=modelpsffile,
-                         fluxcalfile=fluxfile,responsefile=responsefile,
-                         wavefile=wavefile,skywave=skywave,plugmap=plugmap,clobber=clobber,compress=True)
-            else:
-                ap2dproc(inpfile,tracefile,exttype,load=load,outdir=outdir,unlock=unlock,modelpsffile=modelpsffile,
-                         fluxcalfile=fluxfile,responsefile=responsefile,
-                         clobber=clobber,compress=True)
- 
-        # Now add in wavelength calibration information, with shift from
-        #  FPI or sky lines
-        # this used to call "apskywavecal", "ap1dwavecal" now handles
-        # both cases (sky lines and fpi lines)
-        if int(waveid) > 0 or int(fpiid) > 0: 
-            cmd = ['ap1dwavecal',planfile]
-            print('Wavelength calibrating the frames with ap1dwavecal')
 
-            # Check if there is FPI flux in the 2 fibers
+            # The extraction part of the recipe
+            recipe = {'num':framenum, 'mjd':int(planstr['mjd']), 'psfid':psfid,
+                      'modelpsf':planstr['modelpsf'] if modelpsffile is not None else None,
+                      'exttype':exttype}
+            # The calibration part: the plan's apFlux (none if it is missing,
+            # or for flux frames), wavelengths and shift (below)
+            if fluxtest==False or planstr['APEXP']['flavor'][j]=='flux':
+                recipe['fluxid'] = 0
+            else:
+                recipe['fluxid'] = int(planstr['fluxid'])
+            recipe['responseid'] = int(planstr['responseid'])
+            res = extract(framenum,load,recipe,clobber=clobber,unlock=unlock)
+            if res['status'] not in ('success','skipped'):
+                print('halt: '+res['status']+' '+res['reason'])
+                return
+            recipes.append(recipe)
+
+        # Wavelengths, with the shift from FPI or sky lines (as ap1dwavecal
+        # did).  Plan-compatible: the FPI-or-sky choice is made once for the
+        # plan, from the FPI-fiber flux of its last frame.
+        shift = 'none'
+        shiftwaveid = 0
+        skyrows, nosky = None, True
+        if int(waveid) > 0 or int(fpiid) > 0: 
+            print('Wavelength calibrating the frames (calib1d)')
+
+            # Check if there is FPI flux in the 2 fibers (of the last frame)
             if fpiid > 0: 
-                outfile1 = load.filename('1D',num=framenum,chip='b')
-                if os.path.exists(outfile1)==False: 
-                    print(outfile1+' not found')
-                    return      
-                head0 = fits.getheader(outfile1,0)
-                nread = head0['nread']
-                exptime = head0['exptime']
-                flux, head = fits.getdata(outfile1,1,header=True)
-                flux1 = flux[[75,225],:]
-                # Different FPI fibers for lco25m
-                if load.telescope == 'lco25m': flux1 = flux[[87,218],:]
-                # average on the level of the lsf, ~13 pixels
-                bflux1 = flux1[:,0:157*13].reshape(2,157,13).mean(axis=2) 
-                medbflux = np.nanmedian(bflux1) 
-                medbfluxnread = medbflux/nread
+                last = calib1d.run(recipes[-1]['num'],load,recipes[-1],shift='none',
+                                   strict=False,write=False)
+                if last['status']!='success':
+                    print(last['reason'])
+                    return
+                head0 = last['frame']['b'][0].header
+                medbfluxnread = calib1d.fpi_flux(last['frame']['b'][1].data,head0['nread'],
+                                                 load.telescope)
                 # flux/nreads ~65 for FPI (chip b)  
-                if medbfluxnread < 20: 
+                if medbfluxnread < calib1d.FPI_MINFLUX: 
                     print('FPIID is set but not enough flux in the 2-FPI fibers.  Using sky lines instead!')
                     fpiid = 0 
 
             if fpiid > 0:  # use FPI lines
-                cmd += ['--fpiid',str(fpiid)] 
-            else:  # use sky lines
-                if skywave==False:
-                    cmd += ['--nosky']
-            print(' '.join(cmd))
-            sout = subprocess.run(cmd,shell=False)
-     
-        # Compress 2D files
-        nframes = len(planstr['APEXP']) 
-        for j in range(nframes): 
-            files = list(load.filename('2D',num=planstr['APEXP']['name'][j],
-                                       chip=chiptag).values())
-            modfiles = list(load.filename('2Dmodel',num=planstr['APEXP']['name'][j],
-                                          mjd=load.cmjd(planstr['APEXP']['name'][j]),chip=chiptag).values())
-            for jj in range(len(files)): 
-                if os.path.exists(files[jj]): 
-                    if os.path.exists(files[jj]+'.fz'): os.remove(files[jj]+'.fz')
-                #sout = subprocess.run(['fpack','-D','-Y',files[jj]],shell=False)
-                if os.path.exists(modfiles[jj]): 
-                    if os.path.exists(modfiles[jj]+'.fz'): os.remove(modfiles[jj]+'.fz')
-                    sout = subprocess.run(['fpack','-D','-Y',modfiles[jj]],shell=False)
-                              
+                shift = 'fpi'
+            else:  # use sky lines (the plan's waveid, as ap1dwavecal)
+                shiftwaveid = int(str(planstr['waveid']).strip("'")) if planstr.get('waveid') else 0
+                fps = int(planstr['mjd']) > 59556
+                skyrows, nosky = wave.sky_rows(planstr,load,fps=fps,nosky=not skywave,
+                                               inst=load.instrument)
+                shift = 'sky'
+                if shiftwaveid <= 0:
+                    # ap1dwavecal's skycal can't run without a waveid
+                    print('No waveid for the sky-line wavelengths: ap1D files without wavelengths')
+                    shift = 'none'
+
+        # Calibrate each frame
+        dirname = os.path.dirname(planfile)
+        if dirname == '': dirname = '.'
+        plots = wave.SkyShiftPlots(dirname)
+        plot = None
+        for j,recipe in enumerate(recipes):
+            recipe['fpiid'] = int(fpiid) if shift=='fpi' else 0
+            recipe['waveid'] = shiftwaveid if shift=='sky' else 0
+            print('frame: ', recipe['num'])
+            res = calib1d.run(recipe['num'],load,recipe,shift=shift,skyrows=skyrows,
+                              nosky=nosky,strict=False)
+            if res['status']!='success':
+                print('halt: '+res['status']+' '+res['reason'])
+                return
+            # The sky-line QA plots of ap1dwavecal
+            if shift=='sky' and not nosky:
+                plot = dirname+'/plots/skypixshift-'+str(recipe['num'])+'-airglow'
+                if res['shift_ok']:
+                    plots.frame(j,str(recipe['num']),res['linestr'],res['use'],res['w'],
+                                shiftwaveid,plot)
+        plots.finish(plot)
+
         utils.writelog(logfile,'AP2D: '+os.path.basename(planfile)+(' %.1f' % (time.time()-t1)))
  
     del epsfchip 
