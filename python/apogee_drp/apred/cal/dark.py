@@ -16,6 +16,10 @@ What :func:`build_dark` does, for each chip (a, b, c)
 2. Combines them (:func:`combine_dark_ramps`):
 
    a. the median over exposures of each read is the dark;
+   (optional, off by default) with ``psfid``, the faint thermal light of
+      the fibers is modeled and subtracted from each read
+      (:func:`subtract_fiber_light`), so the dark holds only the
+      detector's own signal;
    b. a chi-squared per read and pixel, from :func:`dark_variance`;
    c. the dark rate, (last read - read 1) / (nreads - 2);
    d. the mask: 1 = no valid rate (saturated or bad), 2 = hot
@@ -60,7 +64,8 @@ from .diagnostics import darkhtml, darkplot
 CHIPS = ("a", "b", "c")
 _IDL_LONG_INVALID = np.float32(np.iinfo(np.int32).min)
 
-__all__ = ["CHIPS", "build_dark", "combine_dark_ramps", "dark_variance"]
+__all__ = ["CHIPS", "build_dark", "combine_dark_ramps", "dark_variance",
+           "subtract_fiber_light"]
 
 
 def dark_variance(data, nread=1, gain=1.9, readnoise=18.0):
@@ -106,8 +111,129 @@ def _idl_apvariance_float(data, nread=1, gain=1.9, readnoise=18.0):
     return variance
 
 
+def subtract_fiber_light(dark, epsf, *, niter=2, back_width=10,
+                         smooth_width=200):
+    """Model and subtract the fibers' thermal light from a dark cube.
+
+    Python version of the ``psfid`` block of IDL ``mkdark.pro``.  Even with
+    no lamp on, the fibers carry faint thermal light, so a dark shows weak
+    fiber traces.  This removes them, so the dark holds only the
+    detector's own signal (dark current, hot pixels).  For each read from
+    read 2 on (reads 0 and 1 are left as they are):
+
+    1. The background is a ``back_width`` x ``back_width`` running median
+       of the read (IDL ``median(dark,10)``; edges unfiltered).
+    2. The read minus the background is extracted with the empirical PSF
+       (:func:`apogee_drp.apred.psf.extract2`, the tridiagonal EPSF
+       extraction).
+    3. Each fiber's spectrum is smoothed with a ``smooth_width``-column
+       running median (IDL ``zap(spec,[200,1])``), and negative values
+       are set to 0.
+    4. The smoothed spectra times the PSF profiles give a 2-D model of
+       the fiber light.
+    5. Steps 2-4 are repeated (``niter`` times in all); before each
+       repeat the background is measured again from the read minus the
+       fiber model.
+    6. The last fiber model (not the background) is subtracted from the
+       read.
+
+    Parameters
+    ----------
+    dark : ndarray, shape (nread, ny, nx)
+        Median dark cube (counts since read 1), changed in place.
+    epsf : list of dict
+        Empirical PSF of a quartz flat (from
+        :func:`apogee_drp.apred.psf.loadepsf` on an apEPSF file), with
+        ``fiber``, ``lo``, ``hi`` and ``img``.
+    niter : int, optional, keyword-only
+        Number of extract-and-model passes per read.  Default 2, as IDL.
+    back_width : int, optional, keyword-only
+        Width in pixels of the background median.  Default 10.
+    smooth_width : int, optional, keyword-only
+        Width in columns of the running median of the spectra.
+        Default 200.
+
+    Returns
+    -------
+    dark : ndarray, shape (nread, ny, nx)
+        The same array, with the fiber light removed from reads 2 on.
+
+    Raises
+    ------
+    ValueError
+        If ``dark`` is not 3-D or ``niter`` < 1.
+    """
+    from ..psf import epsfmodel, extract2
+
+    if np.ndim(dark) != 3:
+        raise ValueError("dark must have shape (nread, ny, nx)")
+    if niter < 1:
+        raise ValueError("niter must be at least 1")
+    header = fits.Header()
+    for iread in range(2, dark.shape[0]):
+        image = np.asarray(dark[iread], dtype=float)
+        finite = np.isfinite(image)
+        filled = numerics.fill_nonfinite_nearest(image)
+        # 1. IDL: back = median(dark[*,*,iread],10)
+        back = numerics.idl_median_filter_2d(filled, back_width)
+        model = np.zeros_like(image)
+        for iteration in range(niter):
+            # 2. Extract the read minus the background.  The spectra do not
+            #  depend on the variance; IDL passes the dark itself.
+            frame = {"flux": np.where(finite, image - back, 0.0),
+                     "err": np.sqrt(np.abs(filled)) + 1.0,
+                     "mask": (~finite).astype(np.int64),
+                     "header": header}
+            out, _, _ = extract2(frame, epsf)
+            spec = np.asarray(out["flux"], dtype=float)        # (ncol, nfiber)
+            # 3. IDL: sspec = zap(spec,[200,1]), along the columns
+            smooth = numerics.zap(spec.T, (smooth_width, 1)).T
+            smooth[~np.isfinite(smooth)] = 0.0
+            # 4. The fiber model (epsfmodel sets negative fluxes to 0)
+            model = epsfmodel(epsf, smooth)
+            # 5. IDL: back = median(dark[*,*,iread]-d,10) between passes
+            if iteration < niter - 1:
+                back = numerics.idl_median_filter_2d(filled - model,
+                                                     back_width)
+        # 6. IDL: dark[*,*,iread] -= d
+        dark[iread] = (image - model).astype(dark.dtype, copy=False)
+    return dark
+
+
+def _dark_chi2(ramps, dark, chi2, read_masks, gain, readnoise, row_block):
+    """chi2 of the frames about a dark cube that is already made."""
+    nframe, nread, ny, nx = np.shape(ramps)
+    for ylo in range(0, ny, row_block):
+        yhi = min(ylo + row_block, ny)
+        samples = np.asarray(ramps[:, :, ylo:yhi, :], dtype=np.float32)
+        if read_masks is not None and np.any(read_masks):
+            samples = samples.copy()
+            samples[read_masks] = _IDL_LONG_INVALID
+        model = dark[:, ylo:yhi, :]
+        _chi2_block(samples, model, chi2[:, ylo:yhi, :], gain, readnoise)
+
+
+def _chi2_block(samples, model, out, gain, readnoise):
+    """chi2 of a block of rows: mean over frames of (sample - dark)^2 /
+    variance, accumulated frame by frame in float32 as mkdark.pro does."""
+    variance = _idl_apvariance_float(model, nread=1, gain=gain,
+                                     readnoise=readnoise)
+    good = np.isfinite(samples) & np.isfinite(model[None, :, :, :])
+    contribution = np.zeros(samples.shape, dtype=np.float32)
+    np.divide((samples - model[None, :, :, :]) ** 2, variance[None, :, :, :],
+              out=contribution, where=good)
+    number = np.sum(good, axis=0)
+    # mkdark.pro accumulates chi2 frame by frame in float32; np.sum's
+    # pairwise summation differs by a few ULP, so add in IDL order.
+    total = np.zeros(contribution.shape[1:], dtype=np.float32)
+    for frame_contribution in contribution:
+        total += frame_contribution
+    np.divide(total, number, out=out, where=number > 0)
+    out[number == 0] = 0.0
+
+
 def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
-                       row_block=32, read_masks=None):
+                       row_block=32, read_masks=None, epsf=None):
     """Median-combine dark ramps into a superdark cube, chi-squared and mask.
 
     This is the array part of :func:`build_dark` (no file I/O), so it can
@@ -157,6 +283,11 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
         the median lands on that value, step 5 counts it in ``nneg`` and
         sets it to 0.
         Default None (no rejected reads).
+    epsf : list of dict, optional
+        Empirical PSF (from :func:`apogee_drp.apred.psf.loadepsf`).  When
+        given, after step 1 the fibers' thermal light is removed from
+        reads 2 on with :func:`subtract_fiber_light`, and the chi-squared
+        is computed about that dark, as in IDL.  Default None: off.
 
     Returns
     -------
@@ -238,24 +369,17 @@ def combine_dark_ramps(ramps, gain=1.9, readnoise=18.0, maxrate=10.0,
         # The median over exposures of each read and pixel
         model = numerics.median(samples, axis=0).astype(np.float32, copy=False)
         dark[:, ylo:yhi, :] = model
-        # chi2: mean over exposures of (sample - dark)^2 / variance
-        variance = _idl_apvariance_float(model, nread=1, gain=gain,
-                                         readnoise=readnoise)
-        good = np.isfinite(samples) & np.isfinite(model[None, :, :, :])
-        contribution = np.zeros(samples.shape, dtype=np.float32)
-        np.divide((samples - model[None, :, :, :]) ** 2, variance[None, :, :, :],
-                  out=contribution, where=good)
-        number = np.sum(good, axis=0)
-        # mkdark.pro accumulates chi2 frame by frame in float32; np.sum's
-        # pairwise summation differs by a few ULP, so add in IDL order.
-        total = np.zeros(contribution.shape[1:], dtype=np.float32)
-        for frame_contribution in contribution:
-            total += frame_contribution
-        np.divide(total, number, out=chi2[:, ylo:yhi, :],
-                  where=number > 0)
-        chi2[:, ylo:yhi, :][number == 0] = 0.0
+        # chi2: mean over exposures of (sample - dark)^2 / variance.  With
+        #  epsf, IDL computes it after the fiber light is removed, below.
+        if epsf is None:
+            _chi2_block(samples, model, chi2[:, ylo:yhi, :], gain, readnoise)
 
-    del samples, model, variance, good, contribution, number
+    del samples, model
+    # (optional) The fibers' thermal light, removed from reads 2 on, and
+    #  then chi2 about that dark, as in mkdark.pro
+    if epsf is not None:
+        subtract_fiber_light(dark, epsf)
+        _dark_chi2(ramps, dark, chi2, read_masks, gain, readnoise, row_block)
     # c. The dark rate per read, from read 1 to the last read
     rate = (dark[-1] - dark[1]) / float(nread - 2)
     # d. The mask: 1 = no valid rate, 2 = hot, 4 = neighbour of either
@@ -520,9 +644,11 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
         Picks the raw-data directory and the file prefix (``ap`` for APO,
         ``as`` for LCO).  Default ``"apo25m"``.
     psfid : int, optional
-        PSF calibration ID for subtracting fiber traces lit by thermal
-        emission.  Not yet ported from IDL: any value other than None
-        raises NotImplementedError.  ``makecal`` never passes it.
+        PSF calibration ID.  When given, the fibers' thermal light is
+        modeled with that apEPSF and subtracted from the dark
+        (:func:`subtract_fiber_light`), as IDL ``mkdark`` does with
+        ``psfid``.  Default None: off, as in production (``makecal``
+        never passes it).
     clobber : bool, optional
         If True, delete and rebuild the products even if they all exist.
         Default False.
@@ -550,8 +676,8 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
     ------
     ValueError
         If ``ims`` is empty or the ramps do not all have the same shape.
-    NotImplementedError
-        If ``psfid`` is given.
+    FileNotFoundError
+        If ``psfid`` is given and its apEPSF file is missing.
 
     Notes
     -----
@@ -587,11 +713,6 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
     images = np.atleast_1d(ims).astype(np.int64)
     if images.size == 0:
         raise ValueError("ims must contain at least one exposure number")
-    if psfid is not None:
-        raise NotImplementedError(
-            "Thermal-trace subtraction with psfid has not yet been ported. "
-            "The production makecal path calls build_dark without psfid."
-        )
 
     darkid = int(images[0])
     load = apload.ApLoad(apred=apred, telescope=telescope)
@@ -655,10 +776,18 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
                 ramps, header, read_masks = _load_ramps(
                     load, images, chip, workdir,
                     unlock=unlock, verbose=verbose, nproc=nproc)
+                # (optional) The EPSF used to remove the fibers' light
+                epsf = None
+                if psfid is not None:
+                    from ..psf import loadepsf
+                    epsffile = load.filename("EPSF", num=int(psfid), chip=chip)
+                    if not os.path.exists(epsffile):
+                        raise FileNotFoundError(epsffile)
+                    epsf = loadepsf(epsffile)
                 try:
                     # 2. Combine them into the dark, chi2, mask and rate
                     dark, chi2, mask, rate, stats = combine_dark_ramps(
-                        ramps, read_masks=read_masks)
+                        ramps, read_masks=read_masks, epsf=epsf)
                 finally:
                     _close_memmap(ramps)
                     del ramps
@@ -695,7 +824,8 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
             darklog[ichip] = (darkid, stats["nframes"],
                               stats["nreads"], stats["nsat"], stats["nhot"],
                               stats["nhotneigh"], stats["nbad"], stats["medrate"],
-                              0, stats["nneg"], )
+                              0 if psfid is None else int(psfid),
+                              stats["nneg"], )
             if verbose:
                 elapsed = time.time() - started
                 print(f"Done {chip} in {elapsed:.1f} seconds")
