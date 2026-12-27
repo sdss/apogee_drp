@@ -430,7 +430,10 @@ def read_layout(filename: str | Path, layout: Layout, container=None, *,
             take = True if wanted is None else (spec.field in wanted)
             if spec.repeat:
                 items, headers = [], []
-                for j in range(max(position, 0), len(hdul)):
+                # Start right after the previous match if that is earlier
+                # than the layout position: a missing optional HDU before
+                # the repeated ones shifts them forward.
+                for j in range(max(min(position, last + 1), 0), len(hdul)):
                     if j in used or not _kind_matches(hdul[j], spec.kind):
                         continue
                     used.add(j)

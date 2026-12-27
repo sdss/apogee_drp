@@ -1,14 +1,63 @@
 #!/usr/bin/env python
+"""Make a night's persistence history: apHist and the apTrapState files.
 
-from apogee.apred.mjdcube import *
-import sys, argparse
+Run by the daily pipeline for each night, after the master calibrations
+exist and before ap3d, for the chips that have a persistence trap model
+(apPersistModel).  It can also be run by hand to remake a night.
 
-parser = argparse.ArgumentParser()
-parser.add_argument("mjd", help="MJD to create history file for", type=int)
-parser.add_argument("--write", help="write out individual FITS files ",default=False,type=bool)
-parser.add_argument("--apred", help="apred version to put output in",default='current')
-parser.add_argument("--darkid", help="optional darkid",default='None')
-parser.add_argument("--clobber", help="clobber existing frames?",default=False)
-args=parser.parse_args()
-  
-mjdcube(args.mjd,apred=args.apred,write=args.write,darkid=args.darkid,clobber=args.clobber)
+Steps (see apogee_drp.apred.cal.history for the details):
+
+  1. List the night's raw exposures of each chip.
+  2. Measure the count rate of every lit exposure (flats, arcs, dome
+     flats, science) with a quick read-difference reduction.
+  3. Write apHist-<chip>-<mjd> in exposures/<instrument>/<mjd>/.
+  4. Run the trap model through the night (seeded by the previous night's
+     apHist, if any) and write apTrapState-<chip>-<num> for every
+     exposure, beside its ap2D.
+  5. Store the end-of-night trap state in apHist for the next night.
+
+Exit status: 0 on success (also when the files exist and --clobber is not
+given), 1 on an error.
+
+Examples:
+
+  makehist 60300 --apred daily --telescope apo25m --chips b --persistmodel 60000 --darkid 39860002
+  makehist 56030 --apred dr17 --telescope apo25m --chips c --persistmodel 56000 --clobber
+
+(This replaces the old makehist, which made the IDL-era history cube with
+apogee.apred.mjdcube.)
+"""
+
+import argparse
+import sys
+
+parser = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+night = parser.add_argument_group("night")
+night.add_argument("mjd", type=int, help="MJD of the night")
+night.add_argument("--apred", default="daily", help="reduction version (default daily)")
+night.add_argument("--telescope", default="apo25m", help="apo25m or lco25m (default apo25m)")
+night.add_argument("--chips", default="b",
+                   help="chips to make histories for, e.g. 'b' or 'bc' (default b)")
+cals = parser.add_argument_group("calibrations")
+cals.add_argument("--persistmodel", type=int, required=True,
+                  help="apPersistModel ID of the trap model (the same ID for every chip given)")
+cals.add_argument("--darkid", type=int, default=None,
+                  help="apDark ID whose ramp is subtracted from the lit exposures")
+run = parser.add_argument_group("running")
+run.add_argument("--clobber", action="store_true", help="remake files that exist")
+run.add_argument("-v", "--verbose", action="store_true", help="print progress")
+args = parser.parse_args()
+
+from apogee_drp.apred.cal.history import build_history
+from apogee_drp.utils.apload import ApLoad
+
+load = ApLoad(apred=args.apred, telescope=args.telescope)
+try:
+    for chip in args.chips:
+        written = build_history(args.mjd, chip, load, persistmodel=args.persistmodel,
+                                dark=args.darkid, clobber=args.clobber, verbose=args.verbose)
+        print(f"chip {chip}: {len(written)} files written")
+except Exception as exc:  # report and exit nonzero for the pipeline
+    print(f"makehist {args.mjd}: {exc}", file=sys.stderr)
+    sys.exit(1)

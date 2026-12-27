@@ -150,3 +150,49 @@ def test_model_file_conversion(tmp_path):
     np.testing.assert_array_equal(back.N, m.N)
     assert back.pops == m.pops and back.idle_rate == 0.1
     np.testing.assert_array_equal(back.yy, m.yy)
+
+
+# 5. The nightly history step ------------------------------------------------
+def _night():
+    from astropy.table import Table
+    names = ["NUM", "IMAGETYP", "TSTART", "NREAD", "READTIME", "LIT"]
+    rows = [(1, "DARK", 0.0, 60, 10.6, False), (2, "QUARTZFLAT", 700.0, 10, 10.6, True),
+            (3, "DARK", 900.0, 60, 10.6, False), (4, "DOMEFLAT", 3000.0, 5, 10.6, True),
+            (5, "DARK", 3100.0, 30, 10.6, False)]
+    return Table(rows=rows, names=names)
+
+
+def test_run_night_matches_step_by_step():
+    from apogee_drp.apred.cal.history import run_night
+    m = _model(tau_c=300.0, idle_rate=0.1)
+    ex = _night()
+    rates = [np.full((2048, 2048), 3000.0, np.float32), np.full((2048, 2048), 800.0, np.float32)]
+    amps, end = run_night(ex, rates, m)
+    assert len(amps) == len(ex)
+    assert np.all(amps[0] == 0) and np.all(amps[1] == 0)  # nothing lit yet
+    # By hand: after the quartz, the next dark starts after a 94 s idle gap.
+    st = TrapState.empty(m, 0.0)
+    st = read_dark(st, m, 60, 10.6)
+    st = idle(st, m, 700.0 - st.t)
+    st = read_lit(st, m, np.full(m.npix, 3000.0), 10, 10.6)
+    st = idle(st, m, 900.0 - st.t)
+    np.testing.assert_allclose(amps[2], emission_amplitudes(st, m), rtol=1e-6)
+    assert end.t == pytest.approx(3100.0 + 30 * 10.6)
+
+
+def test_hist_endstate_round_trip(tmp_path):
+    from apogee_drp import datamodel as dm
+    from apogee_drp.apred.cal.history import run_night
+    m = _model(tau_c=300.0)
+    ex = _night()
+    rates = [np.full((2048, 2048), 3000.0, np.float32)] * 2
+    amps, end = run_night(ex, rates, m)
+    hist = dm.PersistHist(exposures=ex, rates=rates, endstate=end.f)
+    hist.header["ENDTIME"] = end.t
+    f = str(tmp_path / "apHist-b-60000.fits")
+    dm.write_files(hist, "Hist", f)
+    back = dm.read_files("Hist", f)
+    np.testing.assert_array_equal(back.endstate, end.f)
+    assert len(back.rates) == 2
+    only = dm.read_files("Hist", f, fields=("endstate",))
+    np.testing.assert_array_equal(only.endstate, end.f)
