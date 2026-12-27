@@ -121,11 +121,36 @@ class GlobalBuilderTests(unittest.TestCase):
                 return cal
 
             process = SimpleNamespace(
-                process=lambda *a, **kwargs: seen.update(process_options=kwargs)
+                process=lambda *a, **kwargs: seen.update(process3d_options=kwargs)
             )
+
+            class Files(list):
+                """The a, b, c files of one exposure (the first's are the
+                ap1D files with wavelengths written above)."""
+
+            class Builder:
+                """The extraction with wavelengths into the work directory."""
+                def __init__(self, *args, **kwargs):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    return False
+                def private(self, nums, **kwargs):
+                    seen.update(process_options=kwargs)
+                    out = {}
+                    for n in nums:
+                        out[int(n)] = Files(wavefiles)
+                        out[int(n)].frame = int(n)
+                    return out
+
+            from apogee_drp.apred.cal import extraction
             with patch.dict(
                 sys.modules, {"apogee_drp.apred.process": process}
-            ), patch.object(NativeLSFCalibration, "fit", side_effect=fit):
+            ), patch.object(NativeLSFCalibration, "fit", side_effect=fit), \
+                 patch.object(extraction, "BuilderSpectra", Builder), \
+                 patch.object(extraction, "read_spectrum",
+                              lambda files: spectrum(files.frame)):
                 result = namespace["build_lsf"](
                     [1, 2], 123, psfid=456, fibers=[22], fpiid=fpiid, fpi_shared=shared
                 )

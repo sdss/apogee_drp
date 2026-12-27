@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from ...utils import apload
+from .extraction import BuilderSpectra
 from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -84,23 +85,29 @@ def _select_library_psf(number, *, mjd, telescope, unlock=False):
 
 
 def _process_exposures(exposures, *, load, darkid, flatid, psfid,
-                       modelpsf, clobber, unlock, verbose):
-    """Reduce the FPI exposures to ap1D with the given calibrations."""
+                       modelpsf, clobber, unlock, verbose, builder):
+    """The FPI exposures' ap1X with the given calibrations.
+
+    3D as before (``process``, skipped where the ap2D exists unless
+    ``clobber``); then each exposure's ap1X (``builder``, a
+    :class:`.extraction.BuilderSpectra`).  Returns exposure number -> its
+    a, b, c ap1X files.
+    """
     from ..process import process
-    return process(exposures, load=load, darkid=darkid,
-                   flatid=flatid, psfid=psfid, modelpsf=modelpsf, fluxid=None,
-                   doproc=True, clobber=clobber, onedclobber=clobber,
-                   unlock=unlock, verbose=verbose)
+    process(exposures, load=load, darkid=darkid, flatid=flatid,
+            doap3dproc=True, clobber=clobber, unlock=unlock, verbose=verbose)
+    return builder.ap1x(exposures, psfid=psfid, modelpsf=modelpsf)
 
 
-def _run_fpi_solution(mjd, *, observatory, apred, number, clobber, verbose):
+def _run_fpi_solution(mjd, *, observatory, apred, number, clobber, verbose,
+                      spectra=None):
     # dailyfpiwave() has no "dependencies" keyword; it builds the dailywave
     # solution itself only if that file is missing (makecal builds it first).
     """Run the daily FPI wavelength solution (fpi.dailyfpiwave) for an MJD."""
     from .. import fpi
     return fpi.dailyfpiwave(int(mjd), observatory=observatory,
                             apred=apred, num=str(int(number)), clobber=clobber,
-                            verbose=verbose)
+                            verbose=verbose, spectra=spectra)
 
 
 def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
@@ -114,8 +121,11 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
 
     1. Finds the night's FPI exposures in the exposure list (or uses
        ``night_exposures``) and checks that ``fpiid`` is one of them.
-    2. Processes them all to ap1D (``process``) with the given dark,
-       flat and PSF, model PSF or library PSF.
+    2. Processes them to ap2D if needed (``process``) and reads their
+       ap1X, extracted with the given PSF, model PSF or library PSF
+       (:class:`.extraction.BuilderSpectra`: the ``2d`` step's ap1X, made
+       now if missing; a private copy in ``fpi/work/`` if the ap1X has
+       other extraction settings).
     3. Runs :func:`apogee_drp.apred.fpi.dailyfpiwave`: it measures the
        FPI line positions in exposure ``fpiid``, gets their wavelengths
        from the daily arc solution, and refits the wavelength solution of
@@ -223,13 +233,15 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
         if selected_psf is None and modelpsf is None:
             raise ValueError("psfid, modelpsf, or librarypsf is required")
 
-        _process_exposures(
-            exposures, load=load, darkid=darkid, flatid=flatid,
-            psfid=selected_psf, modelpsf=modelpsf, clobber=clobber,
-            unlock=unlock, verbose=verbose)
-        _run_fpi_solution(
-            mjd, observatory=observatory, apred=apred, number=number,
-            clobber=clobber, verbose=verbose)
+        with BuilderSpectra(load, "fpi", output_name, clobber=clobber,
+                            unlock=unlock, verbose=verbose) as builder:
+            spectra = _process_exposures(
+                exposures, load=load, darkid=darkid, flatid=flatid,
+                psfid=selected_psf, modelpsf=modelpsf, clobber=clobber,
+                unlock=unlock, verbose=verbose, builder=builder)
+            _run_fpi_solution(
+                mjd, observatory=observatory, apred=apred, number=number,
+                clobber=clobber, verbose=verbose, spectra=spectra)
         missing = [filename for filename in outputs
                    if not Path(filename).is_file() or Path(filename).stat().st_size == 0]
         if missing:

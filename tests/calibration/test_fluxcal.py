@@ -256,6 +256,21 @@ def patch_builder(monkeypatch, tmp_path):
     monkeypatch.setattr(
         fluxcal, "process",
         lambda *args, **kwargs: processes.append((args, kwargs)))
+
+    class FakeBuilder:
+        """The dome's ap1X: records the call, the spectra come from load."""
+        def __init__(self, load_, product, name, **kwargs):
+            processes.append((("ap1x", product, name), kwargs))
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+        def ap1x(self, nums, **kwargs):
+            processes.append((("ap1x-call", list(nums)), kwargs))
+            return {int(n): ["a", "b", "c"] for n in nums}
+
+    monkeypatch.setattr(fluxcal, "BuilderSpectra", FakeBuilder)
+    monkeypatch.setattr(fluxcal, "read_spectrum", lambda files: load.spectrum(0))
     fluxes, masks = simple_frames(npix=32, nfiber=6)
     load.spectra = {
         chip: {
@@ -284,10 +299,16 @@ def test_build_flux_processes_and_writes_data_model(monkeypatch, tmp_path):
         littrowid=5, persistid=6, verbose=True)
     assert result is None
     outputs = load.product_files("flux", 12)
+    # 3D of the exposures (as before), then the dome's ap1X with the PSF
     assert processes[0][0][0] == [12, 13]
     assert processes[0][1]["load"] is load
     assert processes[0][1]["darkid"] == 1
     assert processes[0][1]["persistid"] == 6
+    assert processes[0][1]["doap3dproc"] is True
+    assert "doproc" not in processes[0][1]
+    assert processes[1][0] == ("ap1x", "flux", 12)
+    assert processes[2][0] == ("ap1x-call", [12])
+    assert processes[2][1] == {"psfid": 3, "modelpsf": None}
     for index, filename in enumerate(outputs):
         with fits.open(filename) as hdus:
             assert len(hdus) == 5

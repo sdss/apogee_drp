@@ -30,6 +30,7 @@ from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import idl
 from ..process import process
+from .extraction import BuilderSpectra, read_spectrum
 from .utils import (product_build_lock,robust_polyfit,running_nanmedian,
                     interpolate_nonfinite,planck)
 
@@ -381,9 +382,12 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
     reduction divides science spectra by the result to correct for fiber
     throughput and fiber-to-fiber response differences.
 
-    1. Deletes any existing ap1D of the exposure and reprocesses it to
-       ap1D (``process``: no cosmic-ray detection, Fowler sampling with 1
-       read, no wavelengths).
+    1. Processes the exposure to ap2D if needed (``process``: no
+       cosmic-ray detection, Fowler sampling with 1 read) and reads its
+       ap1X, the unfluxed extraction without wavelengths
+       (:class:`.extraction.BuilderSpectra`: the ``2d`` step's ap1X, made
+       now if missing; a private copy in ``flux/work/`` if the ap1X has
+       other extraction settings).
     2. Makes the reference lamp spectrum (:func:`make_reference_spectra`).
        For a BLACKBODY exposure this is a Planck function, using the
        wavelengths of ``waveid``.
@@ -417,7 +421,7 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
         Rebuild, and reprocess to ap2D, even if they exist.  Default
         False.
     onedclobber : bool, optional, keyword-only
-        Remake the ap1D even if it exists.  Default False.
+        Re-extract the ap1X even if it is up to date.  Default False.
     bbtemp : float, optional, keyword-only
         Blackbody temperature in K for BLACKBODY exposures.
     plate, plugid : optional, keyword-only
@@ -483,21 +487,19 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
             raise RuntimeError(
                 f"Flux product {fluxid} resolved to {len(outputs)} files; "
                 f"expected {len(CHIPS)}")
-        for chip in CHIPS:
-            path = Path(load.filename("1D", num=fluxid, chip=chip))
-            if path.exists() or path.is_symlink():
-                path.unlink()
-                
-        process(frames, load=load, fluxid=0, nocr=True, nfs=1,
-                doproc=True,cmjd=cmjd, darkid=darkid, flatid=flatid,
-                # IDL mkflux calls approcess without waveid: the flux
-                # extraction is wavelength-free (waveid is only used below for
-                # BLACKBODY references).
-                psfid=psfid, modelpsf=modelpsf, waveid=None,
+        # 3D as before (skipped where the ap2D exists, unless clobber)
+        process(frames, load=load, nocr=True, nfs=1, doap3dproc=True,
+                cmjd=cmjd, darkid=darkid, flatid=flatid,
                 littrowid=littrowid, persistid=persistid, clobber=clobber,
-                onedclobber=onedclobber, unlock=unlock, verbose=verbose)
-
-        spectra = load.spectrum(fluxid)
+                unlock=unlock, verbose=verbose)
+        # The dome's ap1X: unfluxed and wavelength-free, as IDL mkflux's
+        # extraction (approcess without fluxid or waveid; waveid is only
+        # used below for BLACKBODY references)
+        with BuilderSpectra(load, "flux", fluxid,
+                            clobber=(clobber or onedclobber), unlock=unlock,
+                            verbose=verbose) as builder:
+            files = builder.ap1x([fluxid], psfid=psfid, modelpsf=modelpsf)[fluxid]
+            spectra = read_spectrum(files)
         chips = [spectra[chip] for chip in CHIPS]
         # ap1D arrays are [fiber, pixel] (file layout); the flux algorithms
         # work on [pixel, fiber] (IDL order), and _write_flux transposes back.
@@ -518,9 +520,15 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
             fluxes, masks, reference, mjd=int(load.cmjd(fluxid)),
             telescope=telescope)
         for index, filename in enumerate(outputs):
+            # Each chip's own extraction header, without the ap1X's own
+            # cards (the old ap1D had chip c's header in all three chips,
+            # and the apFlux took chip a's)
+            header = chips[index]["header"].copy()
+            for key in ("FILETYPE", "R2DXKEY", "R2DPSF", "R2DMPSF", "R2DEXTT"):
+                header.remove(key, ignore_missing=True, remove_all=True)
             _write_flux(filename, calibrations[index], throughputs[index],
                         reference[:, index], original[:, index],
-                        chips[0]["header"], apred=apred, exptype=exptype)
+                        header, apred=apred, exptype=exptype)
     if temp is not None:
         build_response(fluxid, waveid=waveid, temp=temp, load=load,
                        clobber=clobber, unlock=unlock, verbose=verbose)

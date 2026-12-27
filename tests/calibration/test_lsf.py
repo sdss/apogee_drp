@@ -318,6 +318,16 @@ def patch_builder(monkeypatch, tmp_path):
         "process",
         lambda *args, **kwargs: process_calls.append((args, kwargs)),
     )
+    # The extraction with wavelengths into the work directory
+    from apogee_drp.apred.cal import extraction
+
+    def private(self, nums, **kwargs):
+        process_calls.append((("private", list(nums)), kwargs))
+        return {int(n): [str(int(n))] * 3 for n in nums}
+
+    monkeypatch.setattr(extraction.BuilderSpectra, "private", private)
+    monkeypatch.setattr(extraction, "read_spectrum",
+                        lambda files: load.spectrum(int(files[0])))
     return load, lock_calls, process_calls
 
 
@@ -328,14 +338,15 @@ def test_build_lsf_writes_three_chips_and_diagnostics(monkeypatch, tmp_path):
         verbose=True, global_fit=False) is None
     outputs = load.product_files("lsf", 123)
     assert all(Path(filename).is_file() for filename in outputs)
+    # 3D as before; the extraction with wavelengths and the sky-line shift
+    # into the work directory
     assert process_calls[0][0] == ([123],)
     assert process_calls[0][1]["load"] is load
-    assert process_calls[0][1]["waveid"] == 60000
-    assert process_calls[0][1]["psfid"] == 50
-    assert process_calls[0][1]["fluxid"] is None
-    assert process_calls[0][1]["doproc"] is True
-    assert process_calls[0][1]["skywave"] is True
+    assert process_calls[0][1]["doap3dproc"] is True
+    assert process_calls[1] == (("private", [123]),
+                                {"psfid": 50, "waveid": 60000, "skywave": True})
     assert load.spectrum_calls == [(123, None)]
+    assert not (Path(tmp_path) / "lsf" / "work").exists()
     assert fits.getdata(outputs[0], 0).shape == (6, 4)
     assert fits.getdata(outputs[0], 1).shape[1:] == (4, 100)
     assert len(fits.open(outputs[3])) == 4

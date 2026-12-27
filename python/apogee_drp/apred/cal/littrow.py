@@ -22,6 +22,7 @@ from ...datamodel.calibration import Littrow
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from .psfcal import build_psf
+from .extraction import BuilderSpectra
 from .utils import product_build_lock
 
 __all__ = ["build_littrow", "make_littrow_mask", "subtract_scattered_light"]
@@ -182,19 +183,18 @@ def make_littrow_mask(flux, model, pixel_mask=None, *, threshold=10.0,
     return result
 
 
-def _run_empirical_extraction(load, frameid, *, unlock=False, verbose=False):
-    """Extract the Littrow exposure with its own empirical PSF (ap2dproc) and
-    return the result.
+def _run_empirical_extraction(load, frameid, outdir, *, unlock=False, verbose=False):
+    """Extract the Littrow exposure with its own empirical PSF (ap2dproc)
+    into ``outdir`` (the builder's work directory) and return the result.
     """
     from .. import ap2d
 
     twod = load.filename("2D", num=frameid, chip="b")
     psf = load.filename("PSF", num=frameid, chip="b")
-    oned = load.filename("1D", num=frameid, chip="b")
     return ap2d.ap2dproc(
         str(Path(twod).parent / f"{int(frameid):08d}"),
         str(Path(psf).parent / f"{int(frameid):08d}"),
-        extract_type=4, load=load, outdir=str(Path(oned).parent),
+        extract_type=4, load=load, outdir=str(outdir) + "/",
         wavefile=None, chips=[1], clobber=True, unlock=unlock,
         verbose=verbose)
 
@@ -234,7 +234,11 @@ def _move_auxiliary_files(load, frameid, destination,
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     candidates = []
-    for kind in ("PSF", "EPSF", "ETrace", "1D", "2Dmodel"):
+    # The PSF products of the exposure (in cal/<instrument>/psf/); the
+    # extraction files come in extra_files from the work directory.  The
+    # exposures directory is not searched: its ap1X and ap1D are the 2d
+    # stage's.
+    for kind in ("PSF", "EPSF", "ETrace"):
         directory = Path(load.filename(
             kind, num=frameid, directory=True))
         candidates.extend(directory.glob(
@@ -267,7 +271,8 @@ def build_littrow(frameid, *, apred="daily", telescope="apo25m",
     1. Builds the PSF of the exposure itself (:func:`~.psfcal.build_psf`,
        always remade, with 200-column smoothing).
     2. Extracts chip b with that PSF (``ap2d.ap2dproc``, empirical PSF
-       extraction) to get the model image.
+       extraction) to get the model image, in the work directory
+       ``littrow/work/<frameid>/`` (removed at the end).
     3. Subtracts the scattered light level from the ap2D image
        (:func:`subtract_scattered_light`).
     4. Detects the ghost as positive residuals about the model
@@ -334,18 +339,25 @@ def build_littrow(frameid, *, apred="daily", telescope="apo25m",
             flatid=flatid, bpmid=bpmid, sparseid=sparseid,
             fiberid=fiberid, average=200, clobber=True, unlock=unlock,
             verbose=verbose)
-        _, models = _run_empirical_extraction(
-            load, frameid, unlock=unlock, verbose=verbose)
-        reduced = load.frame(frameid, chip="b")
-        image, scatter_level = subtract_scattered_light(reduced["flux"])
-        model = None if models is None else models.get(1)
-        if model is None:
-            model = fits.getdata(
-                load.filename("2Dmodel", num=frameid, chip="b"), 0)
-        littrow = make_littrow_mask(
-            image, model, reduced["mask"], threshold=threshold,
-            median_width=median_width)
-        _write_littrow(output, littrow, apred=apred, frameid=frameid,
-                       scatter_level=scatter_level)
-        if keep_auxiliary:
-            _move_auxiliary_files(load, frameid, Path(output).parent)
+        # The extraction (ap1D, ap2Dmodel, EPSFmodel of chip b) goes to
+        # littrow/work/<frameid>/, removed at the end
+        with BuilderSpectra(load, "littrow", frameid, unlock=unlock,
+                            verbose=verbose) as builder:
+            builder.workdir.mkdir(parents=True, exist_ok=True)
+            _, models = _run_empirical_extraction(
+                load, frameid, builder.workdir, unlock=unlock, verbose=verbose)
+            reduced = load.frame(frameid, chip="b")
+            image, scatter_level = subtract_scattered_light(reduced["flux"])
+            model = None if models is None else models.get(1)
+            if model is None:
+                model = fits.getdata(
+                    builder.workdir / f"{load.prefix}2Dmodel-b-{frameid:08d}.fits", 0)
+            littrow = make_littrow_mask(
+                image, model, reduced["mask"], threshold=threshold,
+                median_width=median_width)
+            _write_littrow(output, littrow, apred=apred, frameid=frameid,
+                           scatter_level=scatter_level)
+            if keep_auxiliary:
+                extra = sorted(str(p) for p in builder.workdir.glob(f"*{frameid:08d}*.fits"))
+                _move_auxiliary_files(load, frameid, Path(output).parent,
+                                      extra_files=extra)

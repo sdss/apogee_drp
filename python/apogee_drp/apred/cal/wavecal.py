@@ -23,6 +23,7 @@ from scipy.ndimage import median_filter
 
 from ...utils import apload
 from .. import wave
+from .extraction import BuilderSpectra
 from .utils import calibration_lock, product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -131,8 +132,11 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
     exposure if there is no row).  :func:`build_multiwave` also calls it
     with ``nofit=True`` to measure the lines of each arc pair.
 
-    1. Processes the arcs to ap1D (``process``: ap3d and ap2d with the
-       given dark, flat and PSF or model PSF).
+    1. Processes the arcs to ap2D if needed (``process``) and reads their
+       ap1X, extracted with the given PSF or model PSF
+       (:class:`.extraction.BuilderSpectra`: the ``2d`` step's ap1X, made
+       now if missing; a private copy in ``wave/work/`` if the ap1X has
+       other extraction settings).
     2. Drops arcs that are too faint (:func:`arc_flux_metric`).
     3. Finds and fits the arc lines in all 300 fibers with
        :func:`apogee_drp.apred.wave.wavecal`, writing an apLines file per
@@ -229,23 +233,28 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
         if psfid is None and modelpsf is None:
             raise ValueError("psfid or modelpsf is required to process arc exposures")
         from ..process import process
+        # 3D as before (skipped where the ap2D exists, unless clobber)
         process(frames, load=load, darkid=darkid, flatid=flatid,
-                psfid=psfid, modelpsf=modelpsf, fluxid=None, doproc=True,
-                clobber=clobber, onedclobber=clobber, unlock=unlock,
+                doap3dproc=True, clobber=clobber, unlock=unlock,
                 verbose=verbose)
-        usable = []
-        for frame in frames:
-            okay, message = _check_arc(load, frame)
-            if verbose:
-                print(message)
-            if okay:
-                usable.append(frame)
-        if not usable:
-            raise ValueError("No input arc exposure passed the flux check")
-        wave.wavecal(usable, rows=np.arange(300), name=output_name,
-                     npoly=int(npoly), inst=load.instrument, plot=plot,
-                     hard=plot, nofit=nofit, verbose=verbose, clobber=clobber,
-                     init=False, vers=load.apred, dependencies=True)
+        with BuilderSpectra(load, "wave", output_name, clobber=clobber,
+                            unlock=unlock, verbose=verbose) as builder:
+            # The arcs' ap1X (no flux calibration, no wavelengths)
+            spectra = builder.ap1x(frames, psfid=psfid, modelpsf=modelpsf)
+            usable = []
+            for frame in frames:
+                okay, message = _check_arc(load, frame)
+                if verbose:
+                    print(message)
+                if okay:
+                    usable.append(frame)
+            if not usable:
+                raise ValueError("No input arc exposure passed the flux check")
+            wave.wavecal(usable, rows=np.arange(300), name=output_name,
+                         npoly=int(npoly), inst=load.instrument, plot=plot,
+                         hard=plot, nofit=nofit, verbose=verbose, clobber=clobber,
+                         init=False, vers=load.apred, dependencies=True,
+                         spectra=spectra)
         if nofit:
             missing = [frame for frame in usable
                        if not Path(_lines_file(load, frame)).is_file()]

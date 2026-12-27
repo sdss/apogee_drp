@@ -979,7 +979,12 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
         waveid = int(os.path.basename(wavefile))
         if not silent:
             print('Sky-line wavelength correction with waveid ',waveid)
-        wave.getskywave(int(baseframeid),waveid,vers=load.apred,telescope=load.telescope)
+        # The ap1D just written, in outdir (a builder's work directory or the
+        # exposures directory)
+        stddir = os.path.dirname(load.filename('1D',num=int(baseframeid)))
+        indir = None if os.path.normpath(outdir)==os.path.normpath(stddir) else outdir
+        wave.getskywave(int(baseframeid),waveid,vers=load.apred,telescope=load.telescope,
+                        indir=indir)
 
     # Remove the lock file
     lock.lock(onedfile,clear=True)

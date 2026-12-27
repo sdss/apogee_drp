@@ -112,6 +112,20 @@ def patch_common(monkeypatch, tmp_path):
         lambda *args, **kwargs: process_calls.append((args, kwargs)),
     )
     monkeypatch.setattr(wv, "_check_arc", lambda load, frame: (True, "okay"))
+
+    class FakeBuilder:
+        """The arcs' ap1X: records the call."""
+        def __init__(self, load_, product, name, **kwargs):
+            process_calls.append((("ap1x", product, name), kwargs))
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+        def ap1x(self, nums, **kwargs):
+            process_calls.append((("ap1x-call", list(nums)), kwargs))
+            return {int(n): [f"ap1X-{c}-{n}" for c in "abc"] for n in nums}
+
+    monkeypatch.setattr(wv, "BuilderSpectra", FakeBuilder)
     return load, locks, process_calls
 
 
@@ -129,11 +143,14 @@ def test_build_wave_workflow(monkeypatch, tmp_path):
     monkeypatch.setattr(wave_module, "wavecal", run)
     assert wv.build_wave(
         [123, 124], name=123, psfid=50, verbose=True) is None
+    # 3D as before, then the arcs' ap1X with the PSF, read by wavecal
     assert process_calls[0][0] == ([123, 124],)
     assert process_calls[0][1]["load"] is load
-    assert process_calls[0][1]["fluxid"] is None
-    assert process_calls[0][1]["doproc"] is True
-    assert process_calls[0][1]["onedclobber"] is False
+    assert process_calls[0][1]["doap3dproc"] is True
+    assert process_calls[0][1]["clobber"] is False
+    assert process_calls[1][0] == ("ap1x", "wave", 123)
+    assert process_calls[2] == (("ap1x-call", [123, 124]), {"psfid": 50, "modelpsf": None})
+    assert calls[0][1]["spectra"][124] == ["ap1X-a-124", "ap1X-b-124", "ap1X-c-124"]
     assert calls[0][0] == [123, 124]
     np.testing.assert_array_equal(calls[0][1]["rows"], np.arange(300))
     assert calls[0][1]["name"] == 123
