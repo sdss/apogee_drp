@@ -1402,7 +1402,9 @@ def fit_shared_native(
         )
         try:
             check = _check_instrument_fields(
-                model.fields(layout["coverage"]), wing_fraction_tolerance
+                model.fields(layout["coverage"]), wing_fraction_tolerance,
+                fixed_wing=getattr(model, "fixed_wing", None) is not None
+                or int(getattr(model, "wing_type", 1)) != 1,
             )
         except RuntimeError as exc:
             if on_error == "raise":

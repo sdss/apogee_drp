@@ -184,6 +184,9 @@ def refine_sigma(
     bcheck = cheb.chebvander((xcheck - model.origin) / model.scale, degree)
     baseline = model.fields(xcheck)[0]
     wing = model.fields(xcheck)[-1]
+    if int(getattr(model, "wing_type", 1)) != 1:
+        # A Lorentzian wing's half width is not an upper limit on the core sigma.
+        wing = np.full_like(wing, np.inf)
     if np.any(baseline <= 0):
         return finish("INVALID_INITIAL_SIGMA")
     candidate = deepcopy(model)

@@ -134,7 +134,7 @@ class GlobalBuilderTests(unittest.TestCase):
             # plots go next to it as apLSF-ID-diagnostics.pdf.
             self.assertEqual(seen["diagnostic_output"], outputs[3].with_suffix(".pdf"))
             self.assertEqual(seen["fit_options"]["fpi_shared"], shared)
-            self.assertEqual(seen["fit_options"]["horder"], 5)
+            self.assertEqual(seen["fit_options"]["horder"], 6)
             self.assertEqual(seen["fit_options"]["degree"], 3)
             self.assertEqual(seen["fit_options"]["min_snr"], 15.0)
             self.assertEqual(seen["fit_options"]["fibers"], [22])
