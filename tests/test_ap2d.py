@@ -67,6 +67,12 @@ def make_frame(shape=(8, 8), nread=4):
     return frame
 
 
+def fake_psfcal(ntrace):
+    """A trace calibration as extract.read_psf_calibration returns it."""
+    return {"header": fits.Header(), "trace": np.zeros(ntrace, dtype=[("fiber", int)]),
+            "image": None, "traceset": None, "widthset": None}
+
+
 def prepare_inputs(tmp_path, monkeypatch, frameid=123, psfid=456):
     """Prepare the files and mocks needed to reach the extraction loop."""
 
@@ -89,6 +95,7 @@ def prepare_inputs(tmp_path, monkeypatch, frameid=123, psfid=456):
         Path(load.filename("EPSF", num=psfid).replace("EPSF-", f"EPSF-{chip}-")).touch()
 
     monkeypatch.setattr(ap2d.fits, "getdata", lambda *args, **kwargs: np.zeros(300, dtype=[("fiber", int)]))
+    monkeypatch.setattr(ap2d.traceextract, "read_psf_calibration", lambda *args, **kwargs: fake_psfcal(300))
     calls = []
     monkeypatch.setattr(ap2d.lock, "lock", lambda *args, **kwargs: calls.append((args, kwargs)))
     return load, input_dir / str(frameid), psf_dir / str(psfid), output_dir, calls
@@ -247,11 +254,12 @@ class TestAP2DProcInterface:
         assert result == ([], [])
         assert any(kwargs.get("clear") is True for args, kwargs in calls)
 
-    @pytest.mark.parametrize("extract_type", [1, 2, 3])
-    def test_untranslated_extraction_modes_raise(self, tmp_path, monkeypatch, extract_type):
+    @pytest.mark.parametrize("extract_type", [2, 3])
+    def test_trace_extraction_needs_its_calibration_hdus(self, tmp_path, monkeypatch, extract_type):
         load, inpfile, psffile, outdir, calls = prepare_inputs(tmp_path, monkeypatch)
         del calls
-        with pytest.raises(ValueError, match="Not Translated yet"):
+        monkeypatch.setattr(ap2d.plan, "getgitvers", lambda: "test-version")
+        with pytest.raises(ValueError, match="No "):
             ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=extract_type, load=load, outdir=str(outdir), silent=True)
 
     def test_model_extraction_requires_model_file(self, tmp_path, monkeypatch):
@@ -263,7 +271,7 @@ class TestAP2DProcInterface:
     def test_fiber_larger_than_trace_table_is_rejected(self, tmp_path, monkeypatch):
         load, inpfile, psffile, outdir, calls = prepare_inputs(tmp_path, monkeypatch)
         del calls
-        monkeypatch.setattr(ap2d.fits, "getdata", lambda *args, **kwargs: np.zeros(2, dtype=[("fiber", int)]))
+        monkeypatch.setattr(ap2d.traceextract, "read_psf_calibration", lambda *args, **kwargs: fake_psfcal(2))
         result = ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=1, load=load, outdir=str(outdir), fibers=[2], silent=True)
         assert result is None
 
