@@ -327,7 +327,12 @@ def test_from_hdus_repeated_hdus_and_primary_data(tmp_path):
     assert [h["AIRMASS"] for h in grid.io.headers["models"]] == [1.0, 2.0, 3.0]
 
 
-def test_from_hdus_lsf_parameters_in_primary_and_extra_tables(tmp_path):
+def test_from_hdus_lsf_parameters_in_primary_and_extra_tables(tmp_path, monkeypatch):
+    # astropy writes the time (to the second) into the CHECKSUM and DATASUM
+    # comments, so two checksummed writes differ when they straddle a second.
+    # Pin that time so the byte comparison below stays exact.
+    monkeypatch.setattr(fits.hdu.base._ValidHDU, "_get_timestamp",
+                        lambda self: "2000-01-01T00:00:00")
     # apLSF as the native LSF writer builds it: LSFPARS (f8) in the primary
     # though the layout's primary is empty, then LSF ARRAY, then tables the
     # layout doesn't declare (GLOBAL_LSF, DAILY_LSF), with checksums.
