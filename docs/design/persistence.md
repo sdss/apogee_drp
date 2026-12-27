@@ -177,6 +177,16 @@ Per pixel p, K trap families with fixed timescales τ_k on a log grid (first gue
 
 - **Where:** in ap3d, on the reads **before the ramp fit**. The predicted persistence charge is subtracted from each read, so the slope is not biased by a curved signal and CR detection does not see the decaying term. This is the `3d` step of `ap2d-stage.md`: still per exposure, but it needs the state from earlier exposures.
 - **History:** each earlier exposure is summarized as its per-pixel rate image, saturation read, and start/end times (from the ap2D and the exposure table). The state n_k is propagated read by read through the night. Each ap2D stores its end-of-exposure state, like JWST's trapsfilled: `PERSIST_STATE`, K × 2048², float16. Then exposure i needs only exposure i−1's state and its own reads, and the pipeline stays per exposure in order. Where an exposure is missing, the history is rebuilt from apHist.
+- **Nightly history file (apHist), revised.**
+  - **What exists:** IDL `ap3d.pro:156-172` ran `makehist` before reducing any exposure of a night that had a persistence model (MJD 55600–56860). `makehist.pro` spawns `bin/makehist`, which calls `mjdcube()`. That writes `apHist-{a,b,c}-<mjd>.fits`: one HDU per exposure, last read minus read 2, minus the same reads of the dark. `appersistmodel.pro` reads the previous object, dome flat and pre-dark from it.
+  - **In Python** the builder survives only as `apred/legacy/mjdcube.py`, with wrappers in `apred/calplots.py:275` and `apred/cal/makehist.py` (its docstring wrongly says "dark-current histograms"). Nothing in the pipeline calls them, and `ap3d.py` never reads an apHist. `bin/makehist` still imports `apogee.apred.mjdcube`, which no longer exists, so the command fails on import.
+  - **The approach is right for per-exposure processing:** each exposure can look back at the night without the night being reduced in order. It becomes the main history input, not only the fallback.
+  - **What the trap model needs that the old file lacks:**
+    1. Rebuild the reads in a wider integer type. `mjdcube` uses `np.add(..., dtype=np.int16)`, which looks like it can overflow above 32767 ADU, i.e. in the bright pixels that cause persistence (not tested).
+    2. Store per exposure the rate image (or the fluence before saturation), the read at which each pixel saturated, the start time, NREAD and the read time. Last minus read 2 stops growing at saturation and undercounts the light.
+    3. Float32 and compressed; images only for lit exposures (darks need only their times). The old float64 file is ~2.5 GB per chip for an 80-exposure night.
+    4. Carry the end of the previous night (or its final trap state), since traps are still emitting 4–5 h after a stimulus.
+    5. Optionally, the trap state at the start of each exposure, computed once when the file is built, so that ap3d needs one snapshot plus its own reads and exposures can still be reduced in any order.
 - **New master cal `apPersistTrap-c-<id>`:** τ_k, N_k maps, g knots and τ_c by region, plus a validity mask for pixels the model cannot fit, which keep the static PERSIST_* flags.
 - **Error and mask:**
   - The ap2D `PERSIST` HDU holds the subtracted model.
@@ -380,7 +390,33 @@ Scripts are in `prototypes/persistence/`; data and results are on Tempest in `/h
     - **The strong stimulus is predicted to the noise.** After the internal flats, the per-pixel model removes the thumbprint and periphery structure (2.3× less scatter), with the level right to ~5%.
     - **Dome-flat persistence is small and under-predicted.** The first morning dark holds a median of 6–12 ADU (summed over its blocks). "two" predicts 1–8 and "free" 0–1, so "two" is the better variant for operations. This is the reverse of the lone-quartz problem on chip c: a stimulus unlike those that set θ is mispredicted. Both are of order the noise in one 60-read dark.
     - **What this means for science frames:** a 5-read dome flat leaves ~10 ADU per 60 reads in the thumbprint 10 min later. That is comparable to the sky continuum of a faint star's spectrum, so it is worth correcting or flagging in the first science exposure after each field's flats. A map-based correction with a dome-flat amplitude fitted from the morning darks is the simplest robust option; the trap model adds the time dependence.
-12. **Next steps:**
+12. **Chip b dome-flat response: diagnosis** (`persist_domediag.py`, `persist_domecmp.py`; `results/domediag_b5`, `results/pix_b_two_{d,f,fn}`).
+    - **Model-free, strong-persistence pixels.** P = first minus third morning 60-read dark, against the summed fluence of the dome flats just before (10 nights):
+
+      | dome-flat fluence (ADU) | 300–1000 | 1000–2000 | 2000–4000 | 4000–8000 | 8000–16000 |
+      |---|---|---|---|---|---|
+      | P (ADU) | 0.8 | 1.4 | 8.0 | 28.7 | 38.2 |
+
+      - The response is steep at 2–6k ADU and not saturated at 9k. For comparison, the internal flats (31–68k ADU) leave 207–233 ADU in the dark taken right after.
+      - Pixels with < 300 ADU of dome light still hold 4–6 ADU. That is a slower component from earlier in the night, not from these dome flats.
+    - **The per-pixel model misses by time since the dome flats, not by fluence.** Strong pixels with 4–8k ADU of dome light, first morning dark, data / model:
+
+      | night | minutes after the dome flats | data / model (ADU) |
+      |---|---|---|
+      | 59740 | 7 | 38 / 32 |
+      | 59980 | 7 | 39 / 27 |
+      | 60620 | 19 | 27 / 15 |
+      | 60300 | 41 | 18 / 5 |
+
+      In the same pixels the dark after the internal flats is right to ~3%.
+    - **Ruled out:**
+      - θ: refitting with the dome-flat darks weighted ×5 moves it little (slow S0 1860, fast S0 280);
+      - the night history: loading every exposure of the night instead of the last 3 h changes nothing (60300: 5.6 instead of 4.6);
+      - the per-pixel offset: without it the low-fluence pixels go negative (−4 to −10 ADU, a real dark offset) and the miss stays (60300: 14 / 5).
+    - **Also ruled out: the capture law.** Variant "twof" (a fast population plus a second one with a free capture time; search gives τc ≈ 880 s) is no better: 60300's first morning dark is 6.5 predicted against 18 measured, and the scatter is unchanged.
+    - **Remaining hypothesis: the long-lived trap families are not pinned down.** Every fit night has ≤ 12 min between its dome flats and the morning darks, so the per-pixel N_k of the 10³–3×10⁴ s families is unconstrained. Being tested: 7 more full nights with gaps of 23 min to 3 h (60100, 60360, 60380, 60440 in the fit; 60700, 60220, 59760 held out with the original four).
+    - **Earlier hypothesis (superseded above): the model's structure.** In "two" the slow population is additive: it fills in proportion to how long a pixel is lit, so a 15-read set of dome flats fills 6× less than the 90 reads of internal flats. The data say the dome flats fill the long-lived traps faster than that. Also, every fit night has ≤ 12 min between its dome flats and the morning darks, so nothing in the fit constrains the 20–40 min tail. Being tested: variant "twof" (a fast population plus a second one with a free capture time).
+13. **Next steps:**
     - old chip c: add history-dependent capture to the model, and refit θ with the single-quartz nights in the fit;
     - chip b:
       - build the per-pixel persistence map from the internal-flat darks (median of many nights, row-noise filtered);

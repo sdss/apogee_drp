@@ -49,6 +49,8 @@ from persist_fit import LIT, X0, common_mode, theta_from, tsec
 
 ROW0, ROW1 = 1280, 2048  # rows holding the superpersistence region of old chip c
 CMMASK = None  # optional normal-pixel image for the dark common mode (--cmmask)
+WEIGHT = {}  # optional weight per type of the last lit exposure before a dark (--weight)
+OFFSET = True  # fit a signed per-pixel offset per increment (--no-offset turns it off)
 
 
 def load(pattern, persist_file, sel):
@@ -93,12 +95,14 @@ def simulate(exps, pops, taus, npix, first_block=1):
     f = np.zeros((P, K, npix), np.float32)
     E, D, nin, rows = [], [], [], []
     tprev = None
+    last_lit = None
     for ie, e in enumerate(exps):
         dt = e["dt"]
         if tprev is not None:
             f *= np.exp(-max(e["t0"] - tprev, 0.0) / tk)
         q = np.exp(-dt / tk)
         if e["typ"] in LIT:
+            last_lit = e["typ"]
             rate = np.maximum(np.nan_to_num(e["total"]), 0) / max(e["nread"] - 1, 1)
             cap = 1 - np.exp(-dt / tc)
             S = np.zeros(npix, np.float32)
@@ -114,14 +118,20 @@ def simulate(exps, pops, taus, npix, first_block=1):
                 E.append((f * (q ** (ed[b] - 1) - q ** (ed[b + 1] - 1))).reshape(P * K, npix))
                 D.append(e["blocks"][b])
                 nin.append(ed[b + 1] - ed[b])
-                rows.append((ie, b))
+                rows.append((ie, b, int(1000 * WEIGHT.get(last_lit, 1.0))))
             f *= q ** e["nread"]
         tprev = e["t0"] + dt * e["nread"]
     return np.array(E), np.array(D), np.array(nin, np.float32), np.array(rows)
 
 
-def fit_pixels(E, D, nin):
-    """3. Per pixel NNLS for N_k with a signed offset per increment; one 5-sigma clip."""
+def fit_pixels(E, D, nin, rows=None):
+    """3. Per pixel NNLS for N_k with a signed offset per increment; one 5-sigma clip.
+
+    rows (from simulate): its 3rd column, /1000, weights each dark block (--weight).
+    """
+    if rows is not None and len(rows) and np.any(rows[:, 2] != 1000):
+        w = np.sqrt(rows[:, 2] / 1000.0).astype(np.float32)
+        E, D, nin = E * w[:, None, None], D * w[:, None], nin * w
     nrow, ncol, npix = E.shape
     N = np.zeros((ncol, npix), np.float32)
     c = np.zeros(npix, np.float32)
@@ -132,7 +142,7 @@ def fit_pixels(E, D, nin):
         if good.sum() < ncol + 4:
             continue
         for _ in range(2):
-            A = np.column_stack([E[good, :, i], nin[good], -nin[good]]).astype(np.float64)
+            A = np.column_stack([E[good, :, i], nin[good] * OFFSET, -nin[good] * OFFSET]).astype(np.float64)
             # scale columns to unit norm (conditioning); all-zero columns get N = 0
             nrm = np.sqrt((A ** 2).sum(axis=0))
             use = nrm > 1e-12 * max(nrm.max(), 1e-30)
@@ -166,8 +176,8 @@ def search(fit, variant, taus, npix, out):
 
     def cost(x):
         pops = as_pops(theta_from(x, variant))
-        E, D, nin, _ = simulate(fit, pops, taus, npix)
-        ss = fit_pixels(E, D, nin)[2]
+        E, D, nin, rr = simulate(fit, pops, taus, npix)
+        ss = fit_pixels(E, D, nin, rr)[2]
         print(json.dumps(pops), ss, file=log, flush=True)
         return ss
 
@@ -177,7 +187,7 @@ def search(fit, variant, taus, npix, out):
 
 
 def main():
-    global ROW0, ROW1, CMMASK
+    global ROW0, ROW1, CMMASK, WEIGHT, OFFSET
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fit", action="append", required=True)
     ap.add_argument("--predict", action="append", default=[])
@@ -191,6 +201,9 @@ def main():
     ap.add_argument("--select", help="instead of the HIGH bit: FITS map (file[,EXT]) and --thresh; "
                     "fit pixels where map > thresh (e.g. chip b: the dark after internal flats)")
     ap.add_argument("--thresh", type=float, default=30.0)
+    ap.add_argument("--weight", default="", help="weights of dark blocks by the type of the last lit "
+                    "exposure before them, e.g. DOMEFLAT=5,INTERNALFLAT=1")
+    ap.add_argument("--no-offset", action="store_true", help="no per-pixel dark offset (it can absorb a slow persistence tail)")
     ap.add_argument("--cmmask", help="normal-pixel image for the dark common mode (default: unflagged, rows 320-1280)")
     ap.add_argument("--persist", required=True)
     ap.add_argument("--chunk", type=int, default=50000)
@@ -200,6 +213,8 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     ROW0, ROW1 = (int(x) for x in a.rows.split(","))
     CMMASK = a.cmmask
+    OFFSET = not a.no_offset
+    WEIGHT = {k: float(v) for k, v in (x.split("=") for x in a.weight.split(",") if x)}
 
     bz = np.load(a.binN) if a.binN else None
     taus = bz["taus"] if (bz is not None and not a.search) else np.array([float(x) for x in a.taus.split(",")])
@@ -250,8 +265,8 @@ def main():
         sl = slice(i0, min(i0 + a.chunk, npix))
         sub = lambda ex: [dict(e, total=e["total"][sl]) if "total" in e else
                           dict(e, blocks=e["blocks"][:, sl]) for e in ex]
-        E, D, nin, _ = simulate(sub(fit), pops, taus, sl.stop - sl.start)
-        Npix[:, sl], cpix[sl], _ = fit_pixels(E, D, nin)
+        E, D, nin, rr = simulate(sub(fit), pops, taus, sl.stop - sl.start)
+        Npix[:, sl], cpix[sl], _ = fit_pixels(E, D, nin, rr)
         for night, ex in pred.items():
             Ep, Dp, ninp, rp = simulate(sub(ex), pops, taus, sl.stop - sl.start)
             mp = np.einsum("rkp,kp->rp", Ep, Npix[:, sl]) + ninp[:, None] * cpix[sl]
@@ -287,6 +302,17 @@ def main():
             lines.append(f"| {night} | {ex[ie]['name']} | {s.sum()} | {np.nanmedian(d - off):.0f} | "
                          f"{np.nanmedian(p_ - off):.0f} | {np.nanmedian(b_ - off):.0f} | "
                          f"{rn(d - off):.1f} | {rn(d - p_):.1f} | {rn(d - b_):.1f} |")
+        # per dark, per pixel: data and per-pixel model summed over the dark's blocks (offset removed)
+        dk = np.unique(rows[:, 0])
+        Dd, Md = [], []
+        for ie in dk:
+            s = rows[:, 0] == ie
+            off = cpix * float(sum(ex[ie]["edges"][b + 1] - ex[ie]["edges"][b] for b in rows[s, 1]))
+            Dd.append(np.nansum(D[s], axis=0) - off)
+            Md.append(np.nansum(Mp[s], axis=0) - off)
+        np.savez_compressed(os.path.join(a.out, f"darks_{night}.npz"), yy=yy + ROW0, xx=xx,
+                            names=np.array([ex[ie]["name"] for ie in dk]), data=np.array(Dd, np.float32),
+                            model=np.array(Md, np.float32))
         tot = lambda X: np.nansum(X, axis=0)
         summary[night] = dict(
             robust_rms_none=float(1.4826 * np.nanmedian(np.abs(tot(D) - np.nanmedian(tot(D))))),

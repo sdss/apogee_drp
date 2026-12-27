@@ -83,7 +83,7 @@ def main():
         # 2. model
         E, D, nin, rr = simulate(exps, pops, TAUS, npix)
         if a.maxinc and len(D):
-            k = np.array([exps[ie]["edges"][b + 1] - 1 <= a.maxinc for ie, b in rr])
+            k = np.array([exps[ie]["edges"][b + 1] - 1 <= a.maxinc for ie, b, *_ in rr])
             E, D, nin, rr = E[k], D[k], nin[k], rr[k]
         if len(D) == 0:
             continue

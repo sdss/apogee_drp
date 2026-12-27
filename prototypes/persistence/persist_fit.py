@@ -209,6 +209,8 @@ def theta_from(x, variant):
         return (e[0], e[1], 1e6)
     if variant == "two":  # saturating fast-capture population + additive slow one
         return [(e[0], e[1], 1.0), (e[2], e[3], 1e6)]
+    if variant == "twof":  # fast population + a second one with a free capture time
+        return [(e[0], e[1], 1.0), (e[2], e[3], e[4])]
     raise ValueError(variant)
 
 
@@ -216,7 +218,8 @@ def theta_from(x, variant):
 # 0.00025, which left p pinned at 1 in earlier runs.
 X0 = {"free": [np.log(2000.0), np.log(2.0), np.log(100.0)], "fast": [np.log(4000.0), np.log(2.0)],
       "slow": [np.log(1500.0), np.log(2.0)],
-      "two": [np.log(4000.0), np.log(2.0), np.log(1500.0), np.log(2.0)]}
+      "two": [np.log(4000.0), np.log(2.0), np.log(1500.0), np.log(2.0)],
+      "twof": [np.log(200.0), np.log(2.0), np.log(1800.0), np.log(2.0), np.log(300.0)]}
 
 
 def objective(x, exps, bins, variant):
