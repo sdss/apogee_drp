@@ -60,3 +60,28 @@ def test_lsf_fpiid_accepts_dict_rows(monkeypatch, dailylsf, expected):
     monkeypatch.setitem(apogee_drp.config, 'dailylsf', dailylsf)
     row = {'name': '53780015', 'psfid': 53780002, 'fpiid': 53780008}
     assert makecal_module._lsf_fpiid(row) == expected
+
+
+MULTIWAVE_TABLE = np.array(
+    [(60916, 99999, '53780001', '53640000,53640001')],
+    dtype=[('mjd1', int), ('mjd2', int), ('name', 'U50'), ('frames', 'U100')],
+)
+
+
+@pytest.mark.parametrize('wing', [None, 'table', 'measure'])
+def test_lsf_passes_wing_mode_and_era_arcs(monkeypatch, wing):
+    calls = []
+    monkeypatch.setattr(makecal_module, 'build_lsf',
+                        lambda frames, waveid, **kw: calls.append(kw))
+    monkeypatch.setattr(makecal_module.CalibrationContext, 'calibrations',
+                        lambda self, mjd: {'multiwaveid': 53780001})
+    context = makecal_module.CalibrationContext(
+        load=FakeLoad(), calfile='unused.par',
+        allcaldict={'lsf': LSF_TABLE, 'multiwave': MULTIWAVE_TABLE},
+        extra={} if wing is None else {'wing': wing})
+    makecal_module.BUILDERS['lsf'].function('53780015', context)
+    assert calls[0]['wing'] == (wing or 'free')
+    if wing == 'measure':
+        assert calls[0]['wing_arcs'] == [53640000, 53640001]
+    else:
+        assert calls[0]['wing_arcs'] is None

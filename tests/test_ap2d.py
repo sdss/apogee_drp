@@ -67,6 +67,12 @@ def make_frame(shape=(8, 8), nread=4):
     return frame
 
 
+def fake_psfcal(ntrace):
+    """A trace calibration as extract.read_psf_calibration returns it."""
+    return {"header": fits.Header(), "trace": np.zeros(ntrace, dtype=[("fiber", int)]),
+            "image": None, "traceset": None, "widthset": None}
+
+
 def prepare_inputs(tmp_path, monkeypatch, frameid=123, psfid=456):
     """Prepare the files and mocks needed to reach the extraction loop."""
 
@@ -89,6 +95,7 @@ def prepare_inputs(tmp_path, monkeypatch, frameid=123, psfid=456):
         Path(load.filename("EPSF", num=psfid).replace("EPSF-", f"EPSF-{chip}-")).touch()
 
     monkeypatch.setattr(ap2d.fits, "getdata", lambda *args, **kwargs: np.zeros(300, dtype=[("fiber", int)]))
+    monkeypatch.setattr(ap2d.traceextract, "read_psf_calibration", lambda *args, **kwargs: fake_psfcal(300))
     calls = []
     monkeypatch.setattr(ap2d.lock, "lock", lambda *args, **kwargs: calls.append((args, kwargs)))
     return load, input_dir / str(frameid), psf_dir / str(psfid), output_dir, calls
@@ -247,11 +254,12 @@ class TestAP2DProcInterface:
         assert result == ([], [])
         assert any(kwargs.get("clear") is True for args, kwargs in calls)
 
-    @pytest.mark.parametrize("extract_type", [1, 2, 3])
-    def test_untranslated_extraction_modes_raise(self, tmp_path, monkeypatch, extract_type):
+    @pytest.mark.parametrize("extract_type", [2, 3])
+    def test_trace_extraction_needs_its_calibration_hdus(self, tmp_path, monkeypatch, extract_type):
         load, inpfile, psffile, outdir, calls = prepare_inputs(tmp_path, monkeypatch)
         del calls
-        with pytest.raises(ValueError, match="Not Translated yet"):
+        monkeypatch.setattr(ap2d.plan, "getgitvers", lambda: "test-version")
+        with pytest.raises(ValueError, match="No "):
             ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=extract_type, load=load, outdir=str(outdir), silent=True)
 
     def test_model_extraction_requires_model_file(self, tmp_path, monkeypatch):
@@ -263,7 +271,7 @@ class TestAP2DProcInterface:
     def test_fiber_larger_than_trace_table_is_rejected(self, tmp_path, monkeypatch):
         load, inpfile, psffile, outdir, calls = prepare_inputs(tmp_path, monkeypatch)
         del calls
-        monkeypatch.setattr(ap2d.fits, "getdata", lambda *args, **kwargs: np.zeros(2, dtype=[("fiber", int)]))
+        monkeypatch.setattr(ap2d.traceextract, "read_psf_calibration", lambda *args, **kwargs: fake_psfcal(2))
         result = ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=1, load=load, outdir=str(outdir), fibers=[2], silent=True)
         assert result is None
 
@@ -400,3 +408,62 @@ class TestConstants:
     def test_pixel_bad_value_contains_bad_bits(self):
         assert isinstance(ap2d.PIXBADVAL, (int, np.integer))
         assert ap2d.PIXBADVAL > 0
+
+
+class ChipLoad(FakeLoad):
+    """FakeLoad whose single-chip filenames carry the chip letter."""
+
+    def filename(self, product, num=None, chip=None, **kwargs):
+        if chip is None or isinstance(chip, (list, tuple)):
+            return super().filename(product, num=num, chip=chip, **kwargs)
+        return str(self.root / f"ap{product}-{chip}-{int(num):08d}.fits")
+
+
+class TestAP2DProcPerChip:
+    def test_each_ap1d_gets_its_own_chip_header(self, tmp_path, monkeypatch):
+        # ap2dproc once wrote the last chip's header into every chip's ap1D
+        load, inpfile, psffile, outdir, calls, loaded = prepare_empirical_extraction(tmp_path, monkeypatch)
+        del calls, loaded
+        for chip in "abc":
+            load.frame[chip][0].header["TESTCHIP"] = chip
+        ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=4, load=load, outdir=str(outdir), silent=True)
+        for chip in "abc":
+            assert fits.getheader(outdir / f"ap1D-{chip}-00000123.fits", 0)["TESTCHIP"] == chip
+
+    def test_model_psf_uses_the_files_of_the_chip_being_extracted(self, tmp_path, monkeypatch):
+        # With chips=[1], type 5 must read chip b's files, not chip a's
+        load, inpfile, psffile, outdir, calls, loaded = prepare_empirical_extraction(tmp_path, monkeypatch)
+        del calls, loaded
+        chipload = ChipLoad(load.root)
+        chipload.frame = load.frame
+        seen = []
+
+        def fake_extractwing(chstr, modelpsffile, epsffile, tracefile, trace2dfile):
+            seen.append((modelpsffile, epsffile, tracefile, trace2dfile))
+            npix = chstr["flux"].shape[1]
+            out = {"flux": np.zeros((2, npix)), "err": np.ones((2, npix)),
+                   "mask": np.zeros((2, npix), dtype=np.int16), "header": chstr["header"]}
+            return out, np.zeros(npix), np.ones_like(chstr["flux"]), []
+
+        monkeypatch.setattr(ap2d.psf, "extractwing", fake_extractwing)
+        ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=5, modelpsffile="789", load=chipload,
+                      outdir=str(outdir), chips=[1], nowrite=True, silent=True)
+        assert len(seen) == 1
+        for filename in seen[0]:
+            assert os.path.basename(filename).split("-")[1] == "b", filename
+
+    def test_refpixzero_subtracts_the_reference_pixel_median(self, tmp_path, monkeypatch):
+        load, inpfile, psffile, outdir, calls, loaded = prepare_empirical_extraction(tmp_path, monkeypatch)
+        del calls, loaded
+        load.frame["a"][1].data[:] = 7.0
+        fluxes = []
+        original = ap2d.psf.extract
+
+        def recording_extract(chstr, epsf, outstr, scat=True):
+            fluxes.append(np.array(chstr["flux"], copy=True))
+            return original(chstr, epsf, outstr, scat=scat)
+
+        monkeypatch.setattr(ap2d.psf, "extract", recording_extract)
+        ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=4, load=load, outdir=str(outdir),
+                      chips=[0], refpixzero=True, nowrite=True, silent=True)
+        np.testing.assert_array_equal(fluxes[0], 0.0)

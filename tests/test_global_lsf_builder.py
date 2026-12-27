@@ -14,7 +14,8 @@ from apogee_drp.utils.native_lsf import NativeLSFCalibration
 
 
 class GlobalBuilderTests(unittest.TestCase):
-    def _check_builder(self, fpiid=None, shared=False, fiber_major=False):
+    def _check_builder(self, fpiid=None, shared=False, fiber_major=False, wing=None,
+                       mjd="59000"):
         # Execute the real builder source, substituting only the site loader,
         # raw-exposure preparation and product lock. Numerical modules are real.
         path = Path(__file__).parents[1] / "python/apogee_drp/apred/cal/lsf.py"
@@ -73,7 +74,7 @@ class GlobalBuilderTests(unittest.TestCase):
                 spectrum=spectrum,
                 filename=lambda kind, *a, **k: (str(root / "ap1D-1.fits")
                                                 if kind == "1D" else wavefiles),
-                cmjd=lambda frame: "59000",
+                cmjd=lambda frame: mjd,
                 product_exists=lambda *a: all(p.exists() for p in outputs),
             )
 
@@ -107,6 +108,29 @@ class GlobalBuilderTests(unittest.TestCase):
                     assert shape == (300, 64)
 
             cal = Calibration()
+            fake_wing = np.array([[0.07, 1.3], [0.08, 1.6], [0.09, 1.1]])
+
+            class FakeWing:
+                wing = fake_wing
+
+                @staticmethod
+                def header_cards():
+                    return {"WINGF_A": 0.07}
+
+                @staticmethod
+                def hdu():
+                    return fits.BinTableHDU(name="WING")
+
+                @staticmethod
+                def summary():
+                    return {"wing": fake_wing.tolist()}
+
+            def measure(load_, frames, arcs, nights, table, **kwargs):
+                seen["measure"] = dict(frames=frames, arcs=arcs, nights=nights,
+                                       table=np.array(table), **kwargs)
+                return FakeWing()
+
+            namespace["_measure_era_wing"] = measure
 
             def fit(inputs, **kwargs):
                 seen["fit_options"] = kwargs
@@ -127,14 +151,16 @@ class GlobalBuilderTests(unittest.TestCase):
                 sys.modules, {"apogee_drp.apred.process": process}
             ), patch.object(NativeLSFCalibration, "fit", side_effect=fit):
                 result = namespace["build_lsf"](
-                    [1, 2], 123, psfid=456, fibers=[22], fpiid=fpiid, fpi_shared=shared
+                    [1, 2], 123, psfid=456, fibers=[22], fpiid=fpiid, fpi_shared=shared,
+                    wing=wing, wing_arcs=[7, 8] if wing == "measure" else None,
                 )
+            self.seen = seen
             self.assertIs(result, cal)
             # The fourth registered product is apLSF-ID-diagnostics.fits; its
             # plots go next to it as apLSF-ID-diagnostics.pdf.
             self.assertEqual(seen["diagnostic_output"], outputs[3].with_suffix(".pdf"))
             self.assertEqual(seen["fit_options"]["fpi_shared"], shared)
-            self.assertEqual(seen["fit_options"]["horder"], 5)
+            self.assertEqual(seen["fit_options"]["horder"], 6)
             self.assertEqual(seen["fit_options"]["degree"], 3)
             self.assertEqual(seen["fit_options"]["min_snr"], 15.0)
             self.assertEqual(seen["fit_options"]["fibers"], [22])
@@ -150,6 +176,47 @@ class GlobalBuilderTests(unittest.TestCase):
 
     def test_default_builder_prepares_joint_native_inputs_and_full_products(self):
         self._check_builder()
+        self.assertNotIn("fixed_wing", self.seen["fit_options"]["fpi_options"])
+        self.assertNotIn("header_cards", self.seen["write_options"])
+
+    def test_table_wing_holds_the_era_values(self):
+        self._check_builder(wing="table", mjd="61000")
+        options = self.seen["fit_options"]["fpi_options"]
+        np.testing.assert_allclose(options["fixed_wing"],
+                                   [[0.075, 1.3], [0.09, 1.67], [0.09, 1.07]])
+        self.assertEqual(options["wing_type"], 2)
+        self.assertTrue(options["centred"])
+        self.assertTrue(str(self.seen["fit_options"]["line_catalog"]).endswith(
+            "airglow_lsf_clean.txt"))
+
+    def test_measured_wing_is_held_and_written(self):
+        self._check_builder(wing="measure", mjd="61000")
+        measure = self.seen["measure"]
+        self.assertEqual(measure["frames"], [1, 2])
+        self.assertEqual(measure["arcs"], [7, 8])
+        np.testing.assert_allclose(measure["table"][0], [0.075, 1.3])
+        self.assertEqual(measure["observatory"], "apo")
+        self.assertEqual(measure["calibration_ids"]["psfid"], 456)
+        options = self.seen["fit_options"]["fpi_options"]
+        np.testing.assert_allclose(options["fixed_wing"][2], [0.09, 1.1])
+        self.assertEqual(options["wing_type"], 2)
+        self.assertEqual(self.seen["write_options"]["header_cards"], {"WINGF_A": 0.07})
+        self.assertEqual(self.seen["write_options"]["extra_hdus"][0].name, "WING")
+
+    def test_measured_wing_needs_arcs(self):
+        with self.assertRaisesRegex(ValueError, "wing_arcs"):
+            self._check_builder_wing_without_arcs()
+
+    def _check_builder_wing_without_arcs(self):
+        path = Path(__file__).parents[1] / "python/apogee_drp/apred/cal/lsf.py"
+        namespace = {"__name__": "apogee_drp.apred.cal.lsf",
+                     "__package__": "apogee_drp.apred.cal"}
+        tree = ast.parse(path.read_text())
+        tree.body = [n for n in tree.body if not (
+            isinstance(n, ast.ImportFrom) and (n.module in ("utils", "apload")
+                                               or any(a.name == "apload" for a in n.names)))]
+        exec(compile(tree, str(path), "exec"), namespace)
+        namespace["build_lsf"]([1], 123, psfid=456, wing="measure")
 
     def test_builder_processes_fpi_exposures_and_supplies_native_data(self):
         self._check_builder(fpiid=[3])

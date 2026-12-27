@@ -94,6 +94,8 @@ if __name__ == '__main__' :
     # Build options.  These flags can be given bare (--clobber) or with a
     #  value (--clobber 1, --clobber false), as the pipeline does.
     parser.add_argument('--full', type=str, nargs='*', help='Full LSF fit (lsf)')
+    parser.add_argument('--wing', type=str, choices=['free','table','measure'],
+                        help='LSF wing (lsf): free per fiber (default), the era table, or measured from the era\'s arcs and airglow')
     parser.add_argument('--clobber', type=str, nargs='*', help='Remake products that already exist')
     parser.add_argument('--unlock', type=str, nargs='*', help='Remove stale lock files before building')
     # Status checks
@@ -157,6 +159,8 @@ if __name__ == '__main__' :
         from apogee_drp.apred import makecal as pymakecal
         opts = dict(apred=args.vers,telescope=args.telescope,clobber=flagset('clobber'),
                     unlock=flagset('unlock'),verbose=True,full=flagset('full'))
+        if args.wing is not None:
+            opts['wing'] = args.wing
         if calfile is not None:
             opts['calfile'] = calfile
         # The PSF to extract flux, wave or fpi exposures with

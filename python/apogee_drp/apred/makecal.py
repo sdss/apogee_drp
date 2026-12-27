@@ -484,6 +484,11 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
         doplot : bool
             Make extra diagnostic plots for ``"wave"`` and ``"lsf"``.
             Default False.
+        wing : {"free", "table", "measure"}
+            For ``"lsf"``: how the LSF wing is set (see
+            :func:`~apogee_drp.apred.cal.lsf.build_lsf`).  ``"measure"`` uses
+            the era's multiwave arcs and the sky fibers of OBJECT exposures on
+            the arc nights.  Default ``"free"``.
         nproc : int
             For ``"dailywave"`` and ``"multiwave"``: processes for the
             row fits of :func:`~apogee_drp.apred.wave.wavecal`.  Default 1.
@@ -1157,6 +1162,8 @@ def lsf(name: str, context: CalibrationContext) -> None:
         psf(int(row["psfid"]), deps)
     # The FPI exposure for a joint airglow+FPI fit (0 unless DailyLSF is on)
     fpiid = _lsf_fpiid(row)
+    wing = context.option("wing", "free")
+    wing_arcs = context.frames("multiwave", waveid) if wing == "measure" else None
     build_lsf(
         frames, context.calid(calibrations, "multiwaveid", "waveid"),
         fpiid=fpiid if fpiid > 0 else None,
@@ -1167,4 +1174,5 @@ def lsf(name: str, context: CalibrationContext) -> None:
         newwave=context.newwave, clobber=context.clobber,
         plot=context.doplot, unlock=context.unlock, apred=context.apred,
         telescope=context.telescope, verbose=context.verbose,
+        wing=wing, wing_arcs=wing_arcs,
     )

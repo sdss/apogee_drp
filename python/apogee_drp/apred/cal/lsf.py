@@ -1069,6 +1069,58 @@ def _write_chip(filename, parameters, array, header, *, apred, frameid,
                    "LSF", str(filename))
 
 
+def _measure_era_wing(load, frames, arcs, nights, table, *, observatory, scratch,
+                      process, nproc, options, calibration_ids, unlock, verbose):
+    """The era's wing (:mod:`apogee_drp.utils.lsf_wing`) for :func:`build_lsf` ``wing="measure"``.
+
+    Arc windows come from the ``arcs`` ap1Ds, airglow windows from every
+    fiber of the LSF ``frames`` plus the SKY fibers of OBJECT exposures on
+    ``nights`` (default: the arc nights), which are extracted to ap1D in
+    ``scratch`` (no science products are written).
+    """
+    from ...utils import lsf_wing as lsfwing
+    from ...utils.native_lsf import default_line_catalog
+    options = dict(options or {})
+    collect = {k: options.pop(k) for k in ("target_lines", "max_exposures") if k in options}
+
+    def onedpath(num, directory=None):
+        path = Path(str(load.filename("1D", num=int(num), mjd=load.cmjd(int(num)))))
+        if "1D-a-" not in path.name:
+            path = path.with_name(path.name.replace("1D-", "1D-a-", 1))
+        return str(path if directory is None else Path(directory) / path.name)
+
+    targets = lsfwing.read_catalog(default_line_catalog(clean=True))
+    neighbours = lsfwing.read_catalog(default_line_catalog(clean=False), uselsf=False)
+    arcs = [int(a) for a in np.atleast_1d(arcs)]
+    arc_paths = [onedpath(a) for a in arcs if Path(onedpath(a)).exists()]
+    if not arc_paths:
+        raise FileNotFoundError("No arc ap1D files for the wing measurement")
+    arc = lsfwing.arc_windows_from_files(arc_paths)
+    if nights is None:
+        nights = sorted({int(load.cmjd(a)) for a in arcs})
+    science = lsfwing.science_exposures(observatory, nights)
+    configs = dict(science)
+    Path(scratch).mkdir(parents=True, exist_ok=True)
+
+    def extract(num):
+        process([int(num)], load=load, fluxid=None, doproc=True, skywave=True,
+                outdir=str(scratch), unlock=unlock, verbose=verbose,
+                **calibration_ids)
+        conf = load.filename("confSummary", configid=int(configs[num]))
+        return onedpath(num, scratch), conf
+
+    air, used = lsfwing.collect_airglow(
+        [onedpath(f) for f in frames], science, extract, targets, neighbours, **collect)
+    result = lsfwing.measure_wing(arc, air, table, nproc=nproc, **options)
+    result.science_exposures = used
+    if verbose:
+        for c, chip in enumerate("abc"):
+            print(f"LSF wing {chip}: f={result.wing[c, 0]:.4f} gamma={result.wing[c, 1]:.3f} "
+                  f"({result.source[c]}; {result.narc[c]} arc, {result.nair[c]} airglow lines)"
+                  + (f" [{result.warnings[c]}]" if result.warnings[c] else ""))
+    return result
+
+
 def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
               darkid=None, flatid=None, psfid=None, fiberid=None,
               fibers=None, threshold_sigma=10.0, continuum_width=101,
@@ -1077,14 +1129,15 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
               wproftype=1, binsize=1.0, nsigfit=8.0,
               nlsfpix=None, max_nfev=2000,
               newwave=False, plot=False, nowait=False, unlock=False,
-              verbose=False, global_fit=True, native_degree=3, native_horder=5,
+              verbose=False, global_fit=True, native_degree=3, native_horder=6,
               line_catalog=None, on_error="record", native_min_snr=15.0,
               native_coordinate="pixel", native_degree_overrides=None,
               native_fill_missing=None, native_fill_method="local_linear",
               native_fill_neighbors=5, native_check_filled_peaks=True,
               native_sigma_options=None, fpiid=None, fpi_files=None,
               fpi_catalog=None, fpi_options=None, fpi_fallback="airglow",
-              fpi_shared=False, native_nproc=1):
+              fpi_shared=False, native_nproc=1, shared_wing=False,
+              wing=None, wing_arcs=None, wing_nights=None, wing_options=None):
     """Build an APOGEE LSF calibration (apLSF) from sky or lamp exposures.
 
     Python replacement for IDL ``mklsf.pro``.  ``makecal("lsf", lsfid)``
@@ -1219,6 +1272,33 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
     native_nproc : int, optional, keyword-only
         Global fit: processes for the independent per-fiber fits.  Same
         result as serial.  Default 1.
+    shared_wing : bool, optional, keyword-only
+        Global fit: hold the wing at the measured per-chip constants and
+        profile type of the LSF era (``data/lsf/shared_wing.json``; a
+        Lorentzian wing is the measured 1/x^2 grating scatter), centre the profile on
+        its Gaussian fit (H1 from H3 and H5) and, unless ``line_catalog``
+        is given, use the clean airglow list.  Default False.  Same as
+        ``wing="table"``.
+    wing : {"free", "table", "measure"}, optional, keyword-only
+        Global fit: how the wing is set.  ``"free"``: fitted per fiber (the
+        default unless ``shared_wing``); ``"table"``: as ``shared_wing``;
+        ``"measure"``: measured for this era from its arcs (``wing_arcs``)
+        and airglow (the LSF frames plus SKY fibers of science exposures on
+        ``wing_nights``) by :mod:`apogee_drp.utils.lsf_wing`, falling
+        back per chip to the table, then held fixed as with ``"table"``.
+        The result is written to the apLSF headers (``WINGF_A`` ...) and a
+        ``WING`` extension.
+    wing_arcs : sequence of int, optional, keyword-only
+        ``wing="measure"``: the era's arc exposures (the multiwave frames),
+        already extracted to ap1D.
+    wing_nights : sequence of int, optional, keyword-only
+        ``wing="measure"``: nights whose OBJECT exposures supply sky fibers.
+        Default: the nights of ``wing_arcs``.
+    wing_options : dict, optional, keyword-only
+        ``wing="measure"``: options for
+        :func:`apogee_drp.utils.lsf_wing.collect_airglow`
+        (``target_lines``, ``max_exposures``) and
+        :func:`~apogee_drp.utils.lsf_wing.measure_wing`.
 
     Returns
     -------
@@ -1267,6 +1347,14 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
         raise ValueError(
             "Shared source fitting requires one FPI exposure; do not average drifting resonances"
         )
+    if wing is None:
+        wing = "table" if shared_wing else "free"
+    if wing not in ("free", "table", "measure"):
+        raise ValueError(f"wing must be 'free', 'table' or 'measure', not {wing!r}")
+    if wing != "free" and not global_fit:
+        raise ValueError("A fixed or measured wing requires the global native LSF fit")
+    if wing == "measure" and not wing_arcs:
+        raise ValueError("wing='measure' needs the era's arc exposures (wing_arcs)")
     frames = [int(value) for value in np.atleast_1d(lsfid)]
     if not frames:
         raise ValueError("lsfid must contain at least one exposure")
@@ -1407,6 +1495,30 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 joint_options.setdefault(
                     "observatory", "lco" if telescope.startswith("lco") else "apo"
                 )
+                # (optional) The LSF wing: the era table, or measured
+                wing_result = None
+                if wing != "free":
+                    from ...utils.native_lsf import default_line_catalog, shared_wing as wing_of
+                    table_wing, wing_type = wing_of(
+                        joint_options["observatory"], load.cmjd(frames[0]),
+                        with_type=True)
+                    if wing == "measure":
+                        wing_result = _measure_era_wing(
+                            load, frames, wing_arcs, wing_nights, table_wing,
+                            observatory=joint_options["observatory"],
+                            scratch=Path(outputs[3]).parent / f"wing-{frames[0]}",
+                            process=process, nproc=native_nproc,
+                            options=wing_options,
+                            calibration_ids=dict(
+                                darkid=darkid, flatid=flatid, psfid=int(psfid),
+                                waveid=waveid),
+                            unlock=unlock, verbose=verbose)
+                        table_wing, wing_type = wing_result.wing, 2
+                    joint_options.setdefault("fixed_wing", table_wing)
+                    joint_options.setdefault("wing_type", wing_type)
+                    joint_options.setdefault("centred", True)
+                    if line_catalog is None:
+                        line_catalog = default_line_catalog(clean=True)
                 # Fit, and write apLSF-<chip>-<id> and the diagnostics file
                 calibration = NativeLSFCalibration.fit(
                     inputs, fibers=fibers, degree=native_degree,
@@ -1425,10 +1537,15 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 calibration.provenance.update(
                     exposures=frames, waveid=str(waveid), apred=apred,
                     telescope=telescope, fpi_exposures=fpi_frames)
+                if wing_result is not None:
+                    calibration.provenance.update(wing=wing_result.summary())
                 calibration.write(
                     inputs, outputs[:3], global_output=outputs[3],
                     overwrite=True,
-                    halfwidth=16 if nlsfpix is None else int(nlsfpix) // 2)
+                    halfwidth=16 if nlsfpix is None else int(nlsfpix) // 2,
+                    **({} if wing_result is None else dict(
+                        header_cards=wing_result.header_cards(),
+                        extra_hdus=[wing_result.hdu()])))
             if not load.product_exists("lsf", frames[0]):
                 raise RuntimeError("Native LSF did not create all registered products")
             if native_coordinate == "pixel":

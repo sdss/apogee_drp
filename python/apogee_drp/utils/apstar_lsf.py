@@ -22,7 +22,10 @@ from scipy.optimize import least_squares
 from scipy.special import ndtr, eval_hermitenorm
 from numpy.polynomial import chebyshev as cheb
 
-from .lsf_parameters import unpack_parameters, pack_parameters
+from .lsf_parameters import (
+    GAUSSIAN_WING, check_wing_type, integrated_wing, pack_parameters,
+    unpack_parameters, wing_cdf_pdf,
+)
 
 CSPEED = 299792.458
 
@@ -98,15 +101,20 @@ def integrated_basis(offset, sigma, order, binsize=1.0):
     return np.stack(basis, axis=-1)
 
 
-def _field_profile(fields, offsets, hermite_orders, derivatives=False):
-    """Evaluate normalized output kernels and exact derivatives of local fields."""
+def _field_profile(fields, offsets, hermite_orders, derivatives=False,
+                   wing_type=GAUSSIAN_WING):
+    """Evaluate normalized output kernels and exact derivatives of local fields.
+
+    wing_type: 1 Gaussian wing (width = sigma), 2 Lorentzian (width = half
+    width at half maximum). Rows are normalized over the supplied offsets.
+    """
     sigma, fraction, wing_sigma = fields[0], fields[-2], fields[-1]
     order = max(hermite_orders)
     basis = integrated_basis(offsets, sigma[:, None], order)
     core = basis[..., 0].copy()
     for i, m in enumerate(hermite_orders):
         core += fields[i + 1, :, None] * basis[..., m]
-    wing = integrated_basis(offsets, wing_sigma[:, None], 0)[..., 0]
+    wing = integrated_wing(offsets, wing_sigma[:, None], wing_type)
     raw = (1 - fraction[:, None]) * core + fraction[:, None] * wing
     area = raw.sum(axis=1)[:, None]
     value = raw / area
@@ -136,7 +144,10 @@ def _field_profile(fields, offsets, hermite_orders, derivatives=False):
         dcore += fields[i + 1, :, None] * dbasis[..., m]
     parts = [(1 - fraction[:, None]) * dcore]
     parts += [(1 - fraction[:, None]) * basis[..., m] for m in hermite_orders]
-    parts += [wing - core, fraction[:, None] * width_derivative(wing_sigma, 0)[..., 0]]
+    wl = (offsets - 0.5) / wing_sigma[:, None]
+    wr = (offsets + 0.5) / wing_sigma[:, None]
+    dwing = (wl * wing_cdf_pdf(wl, wing_type)[1] - wr * wing_cdf_pdf(wr, wing_type)[1]) / wing_sigma[:, None]
+    parts += [wing - core, fraction[:, None] * dwing]
     d_raw = np.stack(parts, axis=-1)
     d_value = (d_raw - value[..., None] * d_raw.sum(axis=1)[:, None, :]) / area[
         ..., None
@@ -145,18 +156,22 @@ def _field_profile(fields, offsets, hermite_orders, derivatives=False):
 
 
 def evaluate_apogee_gh(offsets, centers, parameters):
-    """Evaluate packed APOGEE GH-plus-Gaussian-wing parameters as in IDL.
+    """Evaluate packed APOGEE GH-plus-wing parameters as in IDL.
 
     Uses the APOGEE parameter layout and applies the unit-area Hermite
     normalization exactly once and retains every requested polynomial term.
     This avoids two translation defects in existing Doppler ghlsf/gausshermitebin.
-    Only the Gaussian wing type used by the supplied APOGEE visits is supported;
-    other wing types raise NotImplementedError. Negative GH values are retained.
+    Wing types 1 (Gaussian) and 2 (Lorentzian, as IDL profwingsbin) with two
+    wing parameters (fraction, width) are supported; others raise
+    NotImplementedError. Negative GH values are retained. Values are not
+    renormalized over the offsets; callers that need unit-sum kernels on a
+    finite window normalize them.
     """
 
     p = unpack_parameters(np.asarray(parameters))
-    if p["Wproftype"] != 1 or p["nWpar"] != 2:
-        raise NotImplementedError("Only the APOGEE Gaussian wing model is supported")
+    if p["nWpar"] != 2:
+        raise NotImplementedError("Only two-parameter APOGEE wing models are supported")
+    wing_type = check_wing_type(p["Wproftype"])
     if p["binsize"] <= 0:
         raise ValueError("A positive native pixel integration width is required")
     centers = np.atleast_1d(centers).astype(float)
@@ -174,7 +189,7 @@ def evaluate_apogee_gh(offsets, centers, parameters):
     core = basis[..., 0].copy()
     for m in range(1, p["Horder"] + 1):
         core += gh[m, :, None] * basis[..., m]
-    wing = integrated_basis(offsets, wings[1, :, None], 0, p["binsize"])[..., 0]
+    wing = integrated_wing(offsets, wings[1, :, None], wing_type, p["binsize"])
     result = (1 - wings[0, :, None]) * core + wings[0, :, None] * wing
     return result[0] if len(centers) == 1 else result
 
@@ -339,6 +354,7 @@ class ChipLSF:
     horder: int
     domain: tuple
     diagnostics: dict
+    wing_type: int = GAUSSIAN_WING
 
     @property
     def hermite_orders(self):
@@ -367,14 +383,14 @@ class ChipLSF:
         sigma, wing_fraction, wing_sigma = fields[0], fields[-2], fields[-1]
         if np.any(sigma <= 0) or np.any(wing_sigma <= 0):
             raise ValueError("Fitted LSF has nonpositive width at requested center")
-        return _field_profile(fields, offset, self.hermite_orders)
+        return _field_profile(fields, offset, self.hermite_orders, wing_type=self.wing_type)
 
     def evaluate_with_jacobian(self, centers, offsets):
         """Return kernels and analytic derivatives of all fitted coefficients."""
         centers = np.atleast_1d(centers)
         t = (centers - self.origin) / self.scale
         fields = cheb.chebval(t, self.coefficients.T)
-        value, local = _field_profile(fields, offsets, self.hermite_orders, True)
+        value, local = _field_profile(fields, offsets, self.hermite_orders, True, self.wing_type)
         design = cheb.chebvander(t, self.coefficients.shape[1] - 1)
         jacobian = np.einsum("ijm,ik->ijmk", local, design).reshape(value.size, -1)
         return value, jacobian
@@ -404,7 +420,7 @@ class ChipLSF:
             Horder=self.horder,
             Porder=np.array([np.flatnonzero(row)[-1] if np.any(row) else 0 for row in gh]),
             GHcoefs=gh,
-            Wproftype=1,
+            Wproftype=check_wing_type(self.wing_type),
             nWpar=2,
             WPorder=np.array([np.flatnonzero(row)[-1] if np.any(row) else 0 for row in power[-2:]]),
             Wcoefs=power[-2:],
@@ -424,8 +440,12 @@ def fit_chip(
     max_nfev=150,
     fit_h2=False,
     polynomial_degrees=None,
+    wing_type=GAUSSIAN_WING,
 ):
     """Fit smooth, conditioned GH coefficients to propagated reference lines.
+
+    wing_type is the wing profile of the fitted output LSF (1 Gaussian, 2
+    Lorentzian), normally that of the native LSFs.
 
     Fits all wavelengths and supplied subpixel phases together. Widths/fractions
     are constrained at a dense set of wavelengths using penalties. A failed
@@ -457,6 +477,7 @@ def fit_chip(
         horder,
         (float(centers.min()), float(centers.max())),
         {},
+        check_wing_type(wing_type),
     )
     tcheck = np.linspace(-1, 1, 100)
 
@@ -476,6 +497,8 @@ def fit_chip(
         )
         active = constraints < 0
         active[3] = constraints[3] > 0
+        if model.wing_type != GAUSSIAN_WING:
+            active[1] = False  # a Lorentzian half width may be below the core sigma
         penalties = np.where(active, constraints, 0.0) * 100
         constraint_jac = np.zeros((4, len(tcheck), fields.shape[0], degree + 1))
         constraint_jac[0, :, 0, :] = design_check
@@ -548,6 +571,7 @@ def fit_polynomial_profiles(
     initial_wing_sigma=5.0,
     fit_h2=False,
     polynomial_degrees=None,
+    wing_type=GAUSSIAN_WING,
 ):
     """Fit one shared polynomial solution directly to all supplied line profiles.
 
@@ -572,6 +596,7 @@ def fit_polynomial_profiles(
         max_nfev=300,
         fit_h2=fit_h2,
         polynomial_degrees=polynomial_degrees,
+        wing_type=wing_type,
     )
     diagnostics = {}
     for chip, p in profiles.items():
@@ -755,6 +780,7 @@ class ApStarLSF:
                     p["Horder"],
                     (float(domains[:, 0].min()), float(domains[:, 1].max())),
                     provenance.get("global_diagnostics", {}),
+                    check_wing_type(p["Wproftype"]),
                 )
                 for i in range(hdul[0].header["NCHIPS"]):
                     table = hdul[f"PROFILE{i}"].data
@@ -1136,6 +1162,14 @@ def derive_apstar_lsf(
             data_domain=data_domain,
             covered=[tuple(x) for x in intervals],
         )
+    # The output LSF keeps the wing profile of the native LSFs.
+    wing_types = {
+        int(getattr(native, "wing_type", GAUSSIAN_WING)) if native is not None
+        else int(unpack_parameters(v.pars[c])["Wproftype"])
+        for v, native in zip(visits, native_models) for c in range(len(v.pars))
+    }
+    if len(wing_types) != 1:
+        raise ValueError("Visits with different LSF wing profile types cannot be combined")
     fit_start = time.perf_counter()
     model, diagnostics = fit_polynomial_profiles(
         profiles,
@@ -1145,6 +1179,7 @@ def derive_apstar_lsf(
         initial_wing_sigma=float(np.median(wing_sigmas)),
         fit_h2=fit_h2,
         polynomial_degrees=polynomial_degrees,
+        wing_type=wing_types.pop(),
     )
     timings["nonlinear_fit"] = time.perf_counter() - fit_start
     provenance = dict(

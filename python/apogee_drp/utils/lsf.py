@@ -7,6 +7,10 @@ from scipy.optimize import curve_fit
 #from .norm import apStarWave
 import math
 
+# LSF window in apStar pixels (+-10).  Rows are renormalized to unit sum,
+# so flux of the 1/x^2 wing beyond the window (~1%) is dropped, not lost.
+NLSF = 21
+
 logw0=4.179
 dlogw=6.e-6
 nw_apStar=8575
@@ -73,7 +77,7 @@ class LsfGHFitter:
         self.lsf.pars = lsfpars
         print(lsfpars.ravel())        
         # Generate the LSF model
-        lsfmodel = self.lsf.anyarray(x,xtype='pixel',order=0,nlsf=15,original=True)
+        lsfmodel = self.lsf.anyarray(x,xtype='pixel',order=0,nlsf=NLSF,original=True)
         
         if ravel==True:
             return lsfmodel.ravel()   # must be 1D for 
@@ -184,7 +188,7 @@ def lsfvisitcomb(visitfiles):
     # Create LSF array
     wstar = apStarWave() 
     npix = len(wstar)
-    nlsf = 15
+    nlsf = NLSF
     lsfarr = np.zeros((npix,nlsf,nspec),np.float64)
     # Loop over spectra
     for s in range(nspec):
@@ -195,7 +199,7 @@ def lsfvisitcomb(visitfiles):
             # Get the wstar pixels covered by this chip/order
             g, = np.where((wstar >= specarr[s].wave[:,o].min()) & (wstar <= specarr[s].wave[:,o].max()))
             print('  '+str(o)+' '+str(len(g)))
-            lsf1[g,:] += specarr[s].lsf.anyarray(wstar[g],xtype='wave',order=o,nlsf=15,original=False)
+            lsf1[g,:] += specarr[s].lsf.anyarray(wstar[g],xtype='wave',order=o,nlsf=NLSF,original=False)
         lsfarr[:,:,s] = lsf1
 
 

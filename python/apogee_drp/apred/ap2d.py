@@ -15,7 +15,7 @@ import numpy as np
 from .. import datamodel as dm
 from ..datamodel.frame import ChipFrame
 from ..utils import plan,apload,platedata,utils,lock,bitmask
-from . import psf,wave
+from . import psf,wave,traceextract
 from dlnpyutils import utils as dln
 from astropy.io import fits
 import subprocess
@@ -380,104 +380,45 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
         # Need to remove the littrow ghost and secondary ghost here!!!!!!!!
         ###################################################################
         
-        # Restore the trace structure
-        tracestr = fits.getdata(ipsffile,1)
-             
+        # Restore the trace calibration (apPSF): the TRACE table, the
+        # summed PSF image, TRACESET and WIDTHSET (traceextract.read_psf_calibration
+        # is the only reader of apPSF, so the planned PSF-file merge only
+        # changes that function)
+        psfcal = traceextract.read_psf_calibration(ipsffile)
+        tracestr = psfcal['trace']
+
         # Fibers to extract
-        if fibers is not None and (extract_type==1 or extract_type==2 or recenterfit): 
+        if fibers is not None and (extract_type in (1,2,3) or recenterfit):
             if max(fibers) > len(tracestr)-1: 
                 error = 'max(fibers) is larger than the number of fibers in psf file.' 
                 if not silent: 
                     print('halt: '+error)
                 #import pdb; pdb.set_trace() 
                 return 
-             
-        # Measuring the trace shift
-        if recenterfit:
-            im = chstr['flux']
-            sz = im.shape
-            npix = sz[1] 
-            nfibers = len(tracestr) 
-            # The red chip has problems on the left side,
-            #  so use columns farther to the right
-            if ichip == 0: 
-                xmid = npix*0.75 
-            else: 
-                xmid = npix*0.5 
-                 
-            medspec = np.median(im[xmid-50:xmid+50,:],dim=1) 
-            gdpix , = np.where(medspec > 0.5*max(medspec),ngdpix) 
-            if ngdpix <= 20: 
-                # We're probably trying to process a dark as object or flat
-                # I'm not sure if 20 is the right number but seems to work with darks
-                if not silent: 
-                    print('no signal was seen on any fibers for chip ',ichip)
-                xshift = 0.0
-            else: 
-                medht = np.median(medspec[gdpix]) > 0.5*max(medspec) 
-                         
-                tpar = fltarr(nfibers*3) 
-                yfib = fltarr(nfibers) 
-                for l in range(nfibers): 
-                    yfib[l]=poly(xmid,tracestr[l].coef) 
-                     
-                tpar[0:3*nfibers-3:3] = medht 
-                #tpar[1:3*nfibers-2:3] = xsol[xmid,:]tpar[1:3*nfibers-2:3] = xsol[xmid,:] 
-                tpar[1:3*nfibers-2:3] = yfib 
-                #tpar[2:3*nfibers-1:3] = np.median(sigma2[xmid,:])tpar[2:3*nfibers-1:3] = np.median(sigma2[xmid,:]) 
-                tpar[2:3*nfibers-1:3] = 1.0 #1.51.5 
-                x = findgen(npix) 
-                temp = gfunc(x,tpar) 
-                mask1d = int(medspec > 0.5*max(medspec)) 
-                #xcorlb,temp,medspec,20,xsh,mask=mask1dxcorlb,temp,medspec,20,xsh,mask=mask1d 
-                         
-                lag = findgen(9)-4 
-                xc = c_correlate(temp,medspec*mask1d,lag) 
-                bestind = first_el(maxloc(xc)) 
-                fitlo = (bestind-2) > 0 
-                fithi = (bestind+2) < 20 
-                estimates = [xc[bestind],lag[bestind],1,np.median(xc)] 
-                yfit = mpfitpeak(lag[fitlo:fithi],xc[fitlo:fithi],par,nterms=4,gaussian=True,positive=True,estimates=estimates) 
-                xshift = par[1] 
-                 
-                if not silent: 
-                    print('recentering shift = %.3f ' % xshift)
-                    
-                # this is an ADDITIVE offset!
-                 
-        # Calculate the trace shift ln2level header values
-        if recenterln2: 
-            head_psf = headfits(ipsffile,exten=0) 
-            ln2level_psf = head_psf['ln2level']
-            ln2level_im = chstr['header']['ln2level']
-                    
-            if nln2level_psf > 0 and nln2level_im > 0:
-                # The slope of trace shift vs. ln2level is (from green chip):  0.0117597
-                # Fits from check_traceshift.def 
-                # linear: coef=[ -1.02611, 0.0117597]
-                # quadratic:  coef=[-3.33460, 0.0613117, -0.000265449]
-                # A higher LN2LEVEL shifts the fibers DOWNWARDS
-                xshift = (ln2level_im - ln2level_psf) * (-0.0117597) 
-                if not silent : 
-                    print('Recentering shift = %.3f' % xshift)
 
-                # this is an ADDITIVE offset!
-                         
-            # Don't have ln2levels
-            else: 
-                if nln2level_psf == 0 and not silent: 
-                    print('Do NOT have header LN2LEVEL for PSF exposure')
-                if nln2level_im == 0 and not silent: 
-                    print('Do NOT have header LN2LEVEL for this exposure')
-                if not silent: 
-                    print('CANNOT calculate fiber shift from LN2LEVEL in headers')
-                 
+        # Trace shift (an ADDITIVE offset in rows, applied below to the
+        # traces / PSF of the chosen extraction type)
+        xshift = 0.0
+        # Measured from the image: cross-correlation of the median spatial
+        # profile with Gaussians at the trace positions
+        if recenterfit:
+            xshift = traceextract.recenter_fit_shift(chstr['flux'],tracestr,ichip,silent=silent)
+        # From the LN2LEVEL header values of the frame and the PSF exposure
+        if recenterln2:
+            ln2shift = traceextract.recenter_ln2_shift(psfcal['header'],chstr['header'],silent=silent)
+            if ln2shift is not None:
+                xshift = ln2shift
+
         # Reset the zeropoint threshold using the reference pixels
-        if refpixzero: 
-            medref = np.median( [ chstr.flux[:,0:3], transpose(chstr.flux[0:3,:]), chstr.flux[:,2044:2047], transpose(chstr.flux[2044:2047,:]) ]) 
-            if not silent: 
+        if refpixzero:
+            # Median of the 4 reference rows and columns on each edge (IDL
+            # flux[0:3,*], flux[*,0:3], flux[2044:2047,*], flux[*,2044:2047])
+            flx = np.asarray(chstr['flux'])
+            medref = np.median(np.concatenate([flx[:,0:4].ravel(), flx[0:4,:].ravel(),
+                                               flx[:,2044:2048].ravel(), flx[2044:2048,:].ravel()]))
+            if not silent:
                 print('setting image zeropoint using reference pixels.  subtracting ',str(medref))
-                chstr['flux'] -= medref 
+            chstr['flux'] = flx - medref
                  
         # Initialize the output header
         #-----------------------------
@@ -519,150 +460,91 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
         # Extraction type
         #----------------
                      
-        # Boxcar extraction
+        # Boxcar extraction (IDL apextract)
         #------------------
         if extract_type==1:
             if not silent: 
                 print('Using Boxcar Extraction')
 
-            raise ValueError('Not Translated yet')
-                 
             # Update header
             head['HISTORY'] = leadstr+'Extract_type=1 - Using Boxcar Extraction'
             head['EXTRTYPE'] = 1,'Extraction Type' 
                      
-            # Recenter, shift the traces recenter, shift the traces 
+            # Recenter: shift the traces (all fibers)
             if recenterfit or recenterln2: 
-                tracestr['coef'][0] += xshift 
+                tracestr['coef'][:,0] += xshift 
                 tracestr['gaussy'] += xshift 
-                if recenterfit and not recenterln2: 
-                    head['HISTORY'] = leadstr+' /RECENTERFIT set, shifting traces by %0.3f' % xshift
-                if keyword_set(recenterln2) : 
-                    head['HISTORY'] = leadstr+' /RECENTERLN2 set, shifting traces by %0.3f' % xshift
+                traceextract.recenter_history(head,leadstr,recenterfit,recenterln2,xshift)
                      
             # Extract the fibers
-            outstr = apextract(chstr,tracestr,fibers=fibers)
+            outstr = traceextract.boxcar_extract(chstr,tracestr,fibers=fibers)
             
-        # PSF image extraction
+        # PSF image extraction (IDL apextractpsf)
         #---------------------
         elif extract_type==2:
             if not silent: 
                 print('Using PSF Image Extraction')
              
-            raise ValueError('Not Translated yet')
-
-            # Load the PSF image
-            psfim,head_psfim = fits.getdata(ipsffile,2,header=True)
+            # The summed, normalised PSF image (apPSF HDU 2)
+            psfim = psfcal['image']
+            if psfim is None:
+                raise ValueError('No PSF image in '+ipsffile)
                  
             # Update header
             head['HISTORY'] = leadstr+'Extract_type=2 - Using PSF Image extraction'
             head['EXTRTYPE'] = 2,'Extraction Type' 
                  
-            # Recenter, shift the traces and the psf image
-            if keyword_set(recenterfit) or keyword_set(recenterln2): 
-                tracestr.coef[0] += xshift 
-                tracestr.gaussy += xshift 
-                psfim0 = psfim 
-                psfim = imdrizzle(psfim0,0.0,xshift)  # shift the image with imdrizzle
-                if keyword_set(recenterfit) and not keyword_set(recenterln2) : 
-                    head['HISTORY'] = leadstr+' /RECENTERFIT set, shifting traces by %0.3f' % xshift
-                if keyword_set(recenterln2) : 
-                    head['HISTORY'] = leadstr+' /RECENTERLN2 set, shifting traces by %0.3f' % xshift
+            # Recenter: shift the traces and the PSF image
+            if recenterfit or recenterln2: 
+                tracestr['coef'][:,0] += xshift 
+                tracestr['gaussy'] += xshift 
+                psfim = traceextract.imdrizzle(psfim,0.0,xshift)  # shift the image with imdrizzle
+                traceextract.recenter_history(head,leadstr,recenterfit,recenterln2,xshift)
                  
             # Extract the fibers
-            outstr,ymodel = apextractpsf(chstr,tracestr,psfim,model=ymodel,fibers=fibers)
+            outstr,ymodel = traceextract.psfimage_extract(chstr,tracestr,psfim,fibers=fibers)
              
-        # Gaussian psf fitting
+        # Gaussian PSF fitting (ap_extract_image + idlspec2d extract_row)
         #---------------------
-        #   Maybe use the idlspec2d extraction code for this
         elif extract_type==3:
             if not silent: 
-                print('Esing Gaussian PSF fitting Extraction')
+                print('Using Gaussian PSF fitting Extraction')
 
-            raise ValueError('Not Translated yet')
-            
             # Update header
             head['HISTORY'] = leadstr+'Extract_type=3 - Using Gaussian PSF fitting Extraction'
             head['EXTRTYPE'] = 3,'Extraction Type' 
              
-            # The idlspec2d programs expect the fibers to run along the y
-            # transposing the arrays for now
+            # 1. Trace centres and widths [npix, ntrace] from the
+            #    idlspec2d-style TRACESET and WIDTHSET of the apPSF file
+            tset = psfcal['traceset']
+            widthset = psfcal['widthset']
+            if tset is None or widthset is None:
+                raise ValueError('No TRACESET/WIDTHSET in '+ipsffile)
+            proftype = widthset.get('proftype',1)
+            xsol = traceextract.traceset2xy(tset)
+            sigma2 = traceextract.traceset2xy(widthset)
              
-            # Get the idlspec2d-style trace and widthset information
-            tset_coeff,tset_head = fits.getdata(ipsffile,3,header=True)
-            tset = {'func':str(tset_head['func']),'xmin':tset_head['xmin'],
-                    'xmax':tset_head['xmax'],'coeff':tset_coeff} 
-            wset_coeff,wset_head = fits.getdata(ipsffile,4,header=True)
-            widthset = {'func':str(wset_head['func']),'xmin':wset_head['xmin'],
-                        'xmax':wset_head['xmax'],'coeff':wset_coeff} 
-            proftype = wset_head.get('proftype') 
-             
-            # Get the trace and sigma arrays
-            ycen,xsol,xx,sigma2 = None,None,None,None
-            traceset2xy, tset, ycen, xsol 
-            traceset2xy, widthset, xx, sigma2 
-             
-            # Get the images ready
-            img = frame[ichip]['flux'].astype(float).T
-            ivar = ( 1.0/frame[ichip]['err'].astype(float)**2 ).T
-            mask = frame[ichip]['mask'].T
-            mask = 1-( ((mask and 1) == 1) or ((mask and 4) == 4) or ((mask and 8) == 8) ) 
-             
-            # Recenter the traces
+            # 2. Recenter the traces
             if recenterfit or recenterln2: 
-                # Need to add this to the traces
-                xsol += xshift 
-                if recenterfit and not recenterln2: 
-                    head['HISTORY'] = leadstr+' /recenterfit set, shifting traces by %0.3f' % xshift
-                if recenterln2: 
-                    head['HISTORY'] = leadstr+' /recenterln2 set, shifting traces by %0.3f' % xshift
+                xsol += np.float32(xshift)
+                traceextract.recenter_history(head,leadstr,recenterfit,recenterln2,xshift)
              
-            #-------------------------------------------------------------
-            # Extract the spectra
-            #-------------------------------------------------------------
-            # since the gaussian is not a good fit use a lower
-            #  order background
-            npoly = npolyback 
-            wfixed = [1]   # keep the sigmas fixed
-            if fitsigma:
-                wfixed = [1,1]  # fit sigma 
-         
-            # Only extract fibers
-            if len(fibers) > 0: 
+            # 3. Only extract the requested fibers
+            if fibers is not None:
                 xsol = xsol[:,fibers] 
                 sigma2 = sigma2[:,fibers] 
+
+            # 4. Fit the profiles column by column.  The Gaussian is not a
+            #    good fit, so use a low-order background (npolyback terms);
+            #    the widths are kept fixed unless fitsigma is set.
+            wfixed = [1,1] if fitsigma else [1]
+            outstr,ymodel = traceextract.gaussfit_extract(chstr,xsol,sigma2,proftype=proftype,
+                                                     wfixed=wfixed,npoly=npolyback,
+                                                     highrej=highrej,lowrej=lowrej,
+                                                     maxiter=20,reject=[0.1,0.6,0.6],
+                                                     relative=True)
          
-            #splog, 'extracting arc'splog, 'extracting arc' 
-            ymodel = ap_extract_image(img, ivar, xsol, sigma2,
-                                   flux, fluxivar, proftype=proftype,
-                                   wfixed=wfixed, highrej=highrej,
-                                   lowrej=lowrej, npoly=npoly, relative=1,
-                                   reject=[0.1, 0.6, 0.6],
-                                   mask=mask,chisq=chisq)
-             
-            # transpose the model
-            ymodel = ymodel.T
-             
-            # Create outstr
-            #  bad pixels have fluxivar=0, they are given high err
-            #  mask make it: 0-good, 1-bad
-            outstr = {'flux':flux, 'err':1/(np.sqrt(np.maximum(fluxivar,1e-12))), 'mask':fluxivar.astype(int)*0} 
-            outstr['mask'] = (fluxivar == 0)  # pixels with fluxivar=0 are bad
-            # negative pixels
-            #bd , = np.where(outstr.flux < 0,nbd)
-            #if nbd > 0:
-            #  outstr.flux[bd] = 0
-            #  outstr.err[bd] = 1e6
-            #  outstr.mask[bd] = 1  # maybe give this a different value
-            # 
-            # Fix reference pixels
-            outstr['flux'][0:4,:] = 0 
-            outstr['flux'][2040:2048,:] = 0 
-            outstr['err'][0:4,:] = BADERR 
-            outstr['err'][2040:2048,:] = BADERR 
-            outstr['mask'][0:4,:] = 1 
-            outstr['mask'][2040:2048,:] = 1 
-         
+
         # Empirical PSF Extraction
         #-------------------------
         if extract_type==4:
@@ -689,9 +571,9 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
          
             # Recenter, shift the traces and the psf image
             if recenterfit or recenterln2: 
-                # Shift the image with imdrizzle
-                for l in range(len(epsf)): 
-                    epsf[l]['img'] = imdrizzle(epsf[l]['img'],0.0,xshift) 
+                # Shift the profile images with imdrizzle, on copies so the
+                # cached EPSF of this chip is not shifted again next frame
+                epsf = [dict(e,img=traceextract.imdrizzle(e['img'],0.0,xshift)) for e in epsf]
          
                 if recenterfit and not recenterln2: 
                     head['HISTORY'] = leadstr+' /recenterfit set, shifting traces by %.3f' % xshift
@@ -713,17 +595,17 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             if modelpsffile is None:
                 raise ValueError('Need Model PSF file for Model PSF Extraction')
             modelpsfid = os.path.basename(modelpsffile)
-            modelpsffile1 = load.filename('PSFModel',num=modelpsfid,chip=chiptag[i])
+            modelpsffile1 = load.filename('PSFModel',num=modelpsfid,chip=chiptag[ichip])
             head['HISTORY'] = 'Model PSF file: '+modelpsffile1
-            tracefile = load.filename('ETrace',num=int(psfframeid),chip=chiptag[i])
+            tracefile = load.filename('ETrace',num=int(psfframeid),chip=chiptag[ichip])
             chstr['header'] = head
-            epsffile1 = epsffiles[i]
-            trace2dfile = load.filename('2D',num=int(psfframeid),chip=chiptag[i])
+            epsffile1 = epsffiles[ichip]
+            trace2dfile = load.filename('2D',num=int(psfframeid),chip=chiptag[ichip])
             # Created the 2D EPSF
             outstr,back,ymodel,epsf = psf.extractwing(chstr,modelpsffile1,epsffile1,tracefile,trace2dfile)
             head = outstr['header']
             # Save the EPSF file
-            outepsffile = outdir+load.prefix+'EPSFmodel-'+chiptag[i]+'-'+baseframeid+'.fits'  # output file
+            outepsffile = outdir+load.prefix+'EPSFmodel-'+chiptag[ichip]+'-'+baseframeid+'.fits'  # output file
             #print('Saving EPSF file to '+outepsffile)
             #psf.saveepsf(outepsffile,epsf)
             # add chi-squared to header, mask bad pixels?
@@ -895,7 +777,8 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
                 flux = flux.astype(np.float32)
                 err = err.astype(np.float32)
             chip1d = ChipFrame(flux=flux.T, err=err.T,
-                               mask=chipout['mask'].astype(np.int16).T, header=head)
+                               mask=chipout['mask'].astype(np.int16).T,
+                               header=chipout['header'])   # this chip's header, not the last chip's
             if outlong:
                 chip1d.io.dtypes.update(flux=flux.dtype, err=err.dtype)
             if extract_type != 1:
