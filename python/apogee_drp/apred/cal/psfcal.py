@@ -111,19 +111,38 @@ class TraceSolution:
 
 
 def _match_peaks(peaks, reference, tolerance=2.0):
-    """Match detected peaks to unique reference fibers."""
+    """Match detected peaks to unique reference fibers, as IDL
+    ``apmkpsf_epsf`` does.
+
+    1. Each peak goes to the nearest reference position, if it is closer
+       than ``tolerance`` pixels.
+    2. When several peaks go to the same fiber, the one kept is the one
+       whose signed offset (peak - reference) is closest to the mean
+       offset of all matched peaks, i.e. the closest after allowing for
+       a shift of the whole frame.  IDL only does this when it finds more
+       than 300 peaks (and otherwise keeps every duplicate); here it is
+       always done, since each fiber can only have one trace.
+    """
+    reference = np.asarray(reference, float)
     candidates = []
     for peak in np.asarray(peaks, float):
         fiber = int(np.argmin(np.abs(reference - peak)))
-        distance = float(abs(reference[fiber] - peak))
-        if distance < tolerance:
-            candidates.append((distance, fiber, peak))
+        offset = float(peak - reference[fiber])
+        if abs(offset) < tolerance:
+            candidates.append((fiber, peak, offset))
+    if not candidates:
+        empty = np.array([], dtype=float)
+        return np.array([], dtype=int), empty, empty
+    # IDL: offset1 = offset[ind]-mean(offset), keep the smallest |offset1|
+    mean_offset = float(np.mean([offset for _, _, offset in candidates]))
     best = {}
-    for distance, fiber, peak in sorted(candidates):
-        best.setdefault(fiber, (distance, peak))
+    for fiber, peak, offset in candidates:
+        if (fiber not in best
+                or abs(offset - mean_offset) < abs(best[fiber][1] - mean_offset)):
+            best[fiber] = (peak, offset)
     fibers = np.array(sorted(best), dtype=int)
-    positions = np.array([best[fiber][1] for fiber in fibers], dtype=float)
-    distances = np.array([best[fiber][0] for fiber in fibers], dtype=float)
+    positions = np.array([best[fiber][0] for fiber in fibers], dtype=float)
+    distances = np.array([abs(best[fiber][1]) for fiber in fibers], dtype=float)
     return fibers, positions, distances
 
 
@@ -319,7 +338,9 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
        3-point parabola.
     3. Each peak is matched to the nearest reference position within
        ``match_tolerance`` pixels; this gives the fiber row of the trace.
-       When two peaks match the same fiber, the closer one is kept.
+       When two peaks match the same fiber, the one kept is the one
+       closest once the mean offset of all peaks (a shift of the whole
+       frame) is allowed for, as IDL does.
        Unmatched peaks are dropped, and fibers with no peak (e.g. dead
        fibers) are left out.
     4. Each trace is followed column by column outward from the middle,

@@ -500,3 +500,18 @@ def test_findpeak_matches_idl():
     # 9,9 is a plateau (not a peak); index 8 compares across the NaN to 6
     np.testing.assert_array_equal(psfcal._findpeak(y, 0.0), [1, 8])
     np.testing.assert_array_equal(psfcal._findpeak(y, 6.0), [8])
+
+
+def test_match_peaks_resolves_duplicates_with_the_mean_offset():
+    # Frame shifted by +3 px against the reference.  Fiber 2 also has a
+    # stray peak 1.8 px below it; IDL's rule (closest after removing the
+    # mean offset) keeps the shifted peak, not the stray one.
+    reference = np.arange(10) * 6.5 + 20.0
+    peaks = list(reference + 3.0)
+    peaks.append(reference[2] - 1.8)
+    peaks = np.array(peaks)
+    # A 3 px shift is beyond the default 2 px tolerance, so widen it.
+    # The old rule (smallest |offset|) kept the stray peak at 1.8 px.
+    fibers, positions, _ = psfcal._match_peaks(peaks, reference, tolerance=3.5)
+    assert list(fibers) == list(range(10))
+    np.testing.assert_allclose(positions[2], reference[2] + 3.0)
