@@ -1298,7 +1298,7 @@ def fit_joint_native(
     fpi_catalog=None,
     observatory=None,
     degree=3,
-    horder=5,
+    horder=6,
     halfwidth=16,
     min_snr=15.0,
     fpi_min_snr=30.0,

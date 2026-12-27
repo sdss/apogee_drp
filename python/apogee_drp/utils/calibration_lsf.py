@@ -644,7 +644,7 @@ def project_lines(profile, lines, derivatives=None):
 def fit_native_polynomial(
     lines,
     degree=2,
-    horder=5,
+    horder=6,
     max_nfev=160,
     model_factory=None,
     extra_initial=None,
@@ -687,7 +687,7 @@ def fit_native_polynomial(
     degree : int, optional
         Chebyshev degree of each field.  Default 2.
     horder : int, optional
-        Highest Hermite order.  Default 5.
+        Highest Hermite order.  Default 6.
     max_nfev : int, optional
         Most function evaluations of the least-squares fit.  Default 160.
     model_factory : callable, optional

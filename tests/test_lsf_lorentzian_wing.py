@@ -25,7 +25,7 @@ from apogee_drp.utils.lsf_parameters import (
 from apogee_drp.utils.native_lsf import NativeLSFCalibration
 from apogee_drp.utils.pixel_lsf import NativePixelLSF
 
-from test_lsf_fixed_wing_centred import model as gaussian_model, windows
+from .test_lsf_fixed_wing_centred import model as gaussian_model, windows
 
 LWING = np.array([[0.10, 1.5], [0.08, 1.3], [0.07, 1.2]])
 X = np.arange(-20, 21, dtype=float)

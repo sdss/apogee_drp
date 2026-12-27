@@ -350,7 +350,7 @@ def pixel_line_windows(lines, files, fiber, chip_offsets=None):
 
 
 def fit_native_pixel(
-    lines, files, fiber, degree=3, horder=5, chip_offsets=None, max_nfev=160,
+    lines, files, fiber, degree=3, horder=6, chip_offsets=None, max_nfev=160,
     fixed_wing=None, centred=False, wing_type=GAUSSIAN_WING,
 ):
     """Fit the LSF of one fiber in pixel coordinates on all three chips at once.
@@ -370,7 +370,7 @@ def fit_native_pixel(
     degree : int, optional
         Polynomial degree of each field.  Default 3.
     horder : int, optional
-        Highest Hermite order.  Default 5.
+        Highest Hermite order.  Default 6.
     chip_offsets : array-like, shape (3,), optional
         Chip offsets; default from the wavelength solutions.
     max_nfev : int, optional

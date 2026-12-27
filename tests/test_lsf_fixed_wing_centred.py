@@ -24,7 +24,7 @@ from apogee_drp.utils.lsf_parameters import unpack_parameters
 from apogee_drp.utils.native_lsf import NativeLSFCalibration
 from apogee_drp.utils.pixel_lsf import NativePixelLSF
 
-from test_joint_lsf import synthetic_files
+from .test_joint_lsf import synthetic_files
 
 WING = np.array([[0.05, 2.2], [0.03, 1.8], [0.08, 2.6]])
 

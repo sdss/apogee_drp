@@ -426,7 +426,7 @@ class NativeLSFCalibration:
         line_catalog=None,
         fibers=None,
         degree=3,
-        horder=5,
+        horder=6,
         min_snr=15.0,
         halfwidth=16,
         on_error="record",
@@ -483,7 +483,7 @@ class NativeLSFCalibration:
         degree : int, optional, keyword-only
             Polynomial degree in pixel of each parameter.  Default 3.
         horder : int, optional, keyword-only
-            Highest Hermite order.  Default 5.
+            Highest Hermite order.  Default 6.
         min_snr : float, optional, keyword-only
             Minimum line S/N.  Default 15.
         halfwidth : int, optional, keyword-only
