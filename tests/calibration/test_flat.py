@@ -358,11 +358,13 @@ def test_build_flat_writes_complete_product_set(flat_environment):
         "darkid": 30,
         "overwrite": True,
         "verbose": True,
-        "detect_cosmic_rays": False,
-        "up_the_ramp": False,
-        "nfowler": 1,
+        "settings": flat_module.LAMP_3D,
         "outdir": options["outdir"],
     }
+    # Today's flat settings: no CR detection, Fowler 1, no reference output
+    settings = options["settings"].options()
+    assert (settings["detect_cosmic_rays"], settings["up_the_ramp"],
+            settings["nfowler"], settings["use_reference"]) == (False, False, 1, False)
     # Always afresh, in flat/work/12345678/, removed afterwards
     assert Path(options["outdir"]).parts[-3:] == ("flat", "work", "12345678")
     assert not Path(options["outdir"]).exists()

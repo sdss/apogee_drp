@@ -295,11 +295,13 @@ def build_wave(waveid, *, name=None, apred="daily", telescope="apo25m",
                                           modelpsf=recipe["modelpsf"])
                 twod = {frame: builder.twod_files(frame)[1] for frame in frames}
             else:
-                from ..process import process
+                from .. import ap3d
+                from .extraction import ARC_UTR_3D
                 # 3D as before (skipped where the ap2D exists, unless clobber)
-                process(frames, load=load, darkid=darkid, flatid=flatid,
-                        doap3dproc=True, clobber=clobber, unlock=unlock,
-                        verbose=verbose)
+                ap3d.process_exposures(frames, load=load, darkid=darkid,
+                                       bpmid=darkid, flatid=flatid,
+                                       overwrite=clobber, verbose=verbose,
+                                       settings=ARC_UTR_3D)
                 # The arcs' ap1X (no flux calibration, no wavelengths)
                 spectra = builder.ap1x(frames, psfid=psfid, modelpsf=modelpsf)
             usable = []

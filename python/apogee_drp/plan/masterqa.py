@@ -32,7 +32,7 @@ import os
 import numpy as np
 from astropy.io import fits
 
-from ..apred.mkcal import getnums
+from ..apred.cal.index import getnums
 from . import check
 
 # Columns of the master calibration file that hold exposure numbers
@@ -151,7 +151,7 @@ def check_master_rows(load, graph, allcaldict, *, db=None, logger=None):
     graph : CalibrationGraph
         From ``calibration_dependency_tree``; its missing nodes are checked.
     allcaldict : dict
-        ``mkcal.readcal`` of the master calibration file.
+        ``cal.index.readcal`` of the master calibration file.
     db : DBSession, optional
     logger : logger, optional
 

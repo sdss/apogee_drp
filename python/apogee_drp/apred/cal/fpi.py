@@ -102,9 +102,11 @@ def _process_exposures(exposures, *, load, darkid, flatid, psfid,
     :class:`.extraction.BuilderSpectra`).  Returns exposure number -> its
     a, b, c ap1X files.
     """
-    from ..process import process
-    process(exposures, load=load, darkid=darkid, flatid=flatid,
-            doap3dproc=True, clobber=clobber, unlock=unlock, verbose=verbose)
+    from .. import ap3d
+    from .extraction import ARC_UTR_3D
+    ap3d.process_exposures(exposures, load=load, darkid=darkid, bpmid=darkid,
+                           flatid=flatid, overwrite=clobber, verbose=verbose,
+                           settings=ARC_UTR_3D)
     return builder.ap1x(exposures, psfid=psfid, modelpsf=modelpsf)
 
 

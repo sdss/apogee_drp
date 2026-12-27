@@ -58,7 +58,8 @@ from ...datamodel.calibration import FluxCal
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import numerics
-from ..process import process
+from .. import ap3d
+from .extraction import FLUX_3D
 from ...utils.numerics import (robust_polyfit, running_nanmedian,
                                interpolate_nonfinite)
 from ...utils.spectra import planck
@@ -522,10 +523,10 @@ def build_flux(ims: Sequence[int] | int, *, apred="daily", telescope="apo25m",
                 f"expected {len(CHIPS)}")
         # 1. Reduce the exposure to 2D (skipped where the ap2D exists, unless
         #  clobber), and extract its ap1X (no flux correction, of course)
-        process(frames, load=load, nocr=True, nfs=1, doap3dproc=True,
-                cmjd=cmjd, darkid=darkid, flatid=flatid,
-                littrowid=littrowid, persistid=persistid, clobber=clobber,
-                unlock=unlock, verbose=verbose)
+        ap3d.process_exposures(frames, load=load, mjd=cmjd, darkid=darkid,
+                               bpmid=darkid, flatid=flatid, littrowid=littrowid,
+                               persistid=persistid, overwrite=clobber,
+                               verbose=verbose, settings=FLUX_3D)
         # The dome's ap1X: unfluxed and wavelength-free, as IDL mkflux's
         # extraction (approcess without fluxid or waveid; waveid is only
         # used below for BLACKBODY references)

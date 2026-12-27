@@ -40,17 +40,41 @@ from pathlib import Path
 import numpy as np
 from astropy.io import fits
 
+from ..ap3d import Settings3D, default_settings
+
 CHIPS = ("a", "b", "c")
 
-__all__ = ["BuilderSpectra", "builder_recipe", "nearest_night_psf",
+# The builders' 3D settings, as they are today (M5c moved them here, values
+# unchanged). The nightly ``3d`` step processes dome flats as 'psf' (CDS)
+# and every other exposure as 'object' (up-the-ramp, cosmic rays), with the
+# reference-output subtraction (ap3d.nightly_flavor, default_settings).
+# The builders differ:
+# - LAMP_3D: flats, fiber, sparse and dense PSF frames. IDL mkflat/mkpsf
+#   called ap3dproc without usereference, and with /nocr but crfix left on
+#   (nothing is detected, so nothing is fixed).
+# - DARK_UTR_3D: the darks of a sparse PSF (IDL mkepsf: approcess with
+#   /nocr and no nfs, so up-the-ramp).
+# Putting the builders on the nightly settings (and on the fitted reference
+# correction) is a separate, measured change (design doc, M5b/M5c notes).
+# - ARC_UTR_3D, PERSIST_3D, FLUX_3D: the builders that went through the
+#   old process() (IDL approcess): wave, LSF and FPI arcs up-the-ramp with
+#   cosmic rays (nfs=0); persistence frames Fowler 1 with cosmic rays
+#   (nfs=1); flux domes Fowler 1 without (nocr, nfs=1). Their BPM is the
+#   dark's (approcess keyed it by darkid): pass bpmid=darkid.
+LAMP_3D = default_settings("psf", use_reference=False).replace(fix_cosmic_rays=True)
+DARK_UTR_3D = Settings3D(detect_cosmic_rays=False, up_the_ramp=True)
+ARC_UTR_3D = Settings3D(up_the_ramp=True, nfowler=0)
+PERSIST_3D = Settings3D(up_the_ramp=False, nfowler=1)
+FLUX_3D = Settings3D(detect_cosmic_rays=False, fix_cosmic_rays=False,
+                     up_the_ramp=False, nfowler=1)
+
+# The night's PSF to trace with (as mkplan picks it)
+from .utils import nearest_night_psf  # noqa: E402
+
+__all__ = ["BuilderSpectra", "builder_recipe", "nearest_night_psf", "LAMP_3D", "DARK_UTR_3D",
+           "ARC_UTR_3D", "PERSIST_3D", "FLUX_3D",
            "read_frame", "read_spectrum", "stage_ap1x_files",
            "uncalibrated_files", "uncalibrated_frame", "work_directory"]
-
-
-def nearest_night_psf(load, num):
-    """Closest-numbered complete apPSF of the same day (``process()``'s choice)."""
-    from ..process import _nearest_night_psf
-    return _nearest_night_psf(load, int(num))
 
 
 def builder_recipe(load, num, psfid=None, modelpsf=None):
@@ -237,8 +261,8 @@ class BuilderSpectra:
         """Process raw exposures into the work directory, always afresh.
 
         ``ap3d.process_exposures`` with the builder's own settings
-        (``options``: calibration IDs, ``detect_cosmic_rays``, ``nfowler``,
-        ...), written to the work directory instead of the exposures
+        (``options``: calibration IDs, ``settings=`` a ``Settings3D`` such as
+        :data:`LAMP_3D`, ``maxread``), written to the work directory instead of the exposures
         directory, so the stage's ap2D is neither read nor replaced.
 
         Returns
@@ -251,23 +275,18 @@ class BuilderSpectra:
         self.used_workdir = True
         self.workdir.mkdir(parents=True, exist_ok=True)
         options.pop("overwrite", None)
+        options.pop("clobber", None)
+        options.pop("unlock", None)
         ap3d.process_exposures(nums, load=self.load, outdir=self.workdir,
                                overwrite=True, verbose=self.verbose, **options)
         return {num: self.twod_files(num) for num in nums}
 
-    def process3d(self, nums, **options):
-        """As :meth:`ap3d`, through ``process()``'s 3d stage and its options
-        (``darkid``, ``flatid``, ``nocr``, ``nfs``, ``cmjd``, ...)."""
-        from ..process import process
-        nums = [int(n) for n in np.atleast_1d(nums)]
-        self.used_workdir = True
-        self.workdir.mkdir(parents=True, exist_ok=True)
-        options.pop("clobber", None)
-        options.setdefault("unlock", self.unlock)
-        options.setdefault("verbose", self.verbose)
-        process(nums, load=self.load, doap3dproc=True, outdir=self.workdir,
-                clobber=True, **options)
-        return {num: self.twod_files(num) for num in nums}
+    def process3d(self, nums, darkid=None, flatid=None, cmjd=None,
+                  settings=ARC_UTR_3D, **options):
+        """As :meth:`ap3d`, for the builders that used the old ``process()``:
+        its settings (default :data:`ARC_UTR_3D`) and its BPM, the dark's."""
+        return self.ap3d(nums, darkid=darkid, flatid=flatid, bpmid=darkid,
+                         mjd=cmjd, settings=settings, **options)
 
     def frame(self, num, chip=None):
         """The work directory's ap2D of an exposure, as ``ApLoad.frame`` gives it."""

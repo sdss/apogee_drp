@@ -1069,25 +1069,27 @@ def _write_chip(filename, parameters, array, header, *, apred, frameid,
                    "LSF", str(filename))
 
 
-def _measure_era_wing(load, frames, arcs, nights, table, *, observatory, scratch,
-                      process, nproc, options, calibration_ids, unlock, verbose):
+def _measure_era_wing(load, frames, arcs, nights, table, *, observatory, builder,
+                      frame_files, nproc, options, calibration_ids, verbose):
     """The era's wing (:mod:`apogee_drp.utils.lsf_wing`) for :func:`build_lsf` ``wing="measure"``.
 
-    Arc windows come from the ``arcs`` ap1Ds, airglow windows from every
-    fiber of the LSF ``frames`` plus the SKY fibers of OBJECT exposures on
-    ``nights`` (default: the arc nights), which are extracted to ap1D in
-    ``scratch`` (no science products are written).
+    Arc windows come from the ``arcs`` ap1Ds (in the exposures directory),
+    airglow windows from every fiber of the LSF ``frames`` (``frame_files``:
+    exposure -> its a, b, c files, the LSF builder's extraction) plus the SKY
+    fibers of OBJECT exposures on ``nights`` (default: the arc nights), which
+    are reduced and extracted in the LSF ``builder``'s work directory (no
+    science products are written).
     """
     from ...utils import lsf_wing as lsfwing
     from ...utils.native_lsf import default_line_catalog
     options = dict(options or {})
     collect = {k: options.pop(k) for k in ("target_lines", "max_exposures") if k in options}
 
-    def onedpath(num, directory=None):
+    def onedpath(num):
         path = Path(str(load.filename("1D", num=int(num), mjd=load.cmjd(int(num)))))
         if "1D-a-" not in path.name:
             path = path.with_name(path.name.replace("1D-", "1D-a-", 1))
-        return str(path if directory is None else Path(directory) / path.name)
+        return str(path)
 
     targets = lsfwing.read_catalog(default_line_catalog(clean=True))
     neighbours = lsfwing.read_catalog(default_line_catalog(clean=False), uselsf=False)
@@ -1100,17 +1102,17 @@ def _measure_era_wing(load, frames, arcs, nights, table, *, observatory, scratch
         nights = sorted({int(load.cmjd(a)) for a in arcs})
     science = lsfwing.science_exposures(observatory, nights)
     configs = dict(science)
-    Path(scratch).mkdir(parents=True, exist_ok=True)
+    ids = dict(calibration_ids)
 
     def extract(num):
-        process([int(num)], load=load, fluxid=None, doproc=True, skywave=True,
-                outdir=str(scratch), unlock=unlock, verbose=verbose,
-                **calibration_ids)
+        builder.process3d([int(num)], darkid=ids.get("darkid"), flatid=ids.get("flatid"))
+        files = builder.private([int(num)], psfid=ids["psfid"], waveid=ids["waveid"],
+                                skywave=True)[int(num)]
         conf = load.filename("confSummary", configid=int(configs[num]))
-        return onedpath(num, scratch), conf
+        return files[0], conf
 
     air, used = lsfwing.collect_airglow(
-        [onedpath(f) for f in frames], science, extract, targets, neighbours, **collect)
+        [frame_files[f][0] for f in frames], science, extract, targets, neighbours, **collect)
     result = lsfwing.measure_wing(arc, air, table, nproc=nproc, **options)
     result.science_exposures = used
     if verbose:
@@ -1377,7 +1379,6 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 f"expected {len(CHIPS) + 1}")
         # 1. Reduce the exposures to 1D, with the wavelengths shifted onto
         #  the sky lines (skywave), and the FPI exposure if one is given
-        from ..process import process   # (the wing measurement's extraction)
         from .extraction import BuilderSpectra, read_spectrum
         # 3D afresh, and the extraction with wavelengths (the sky-line shift
         # for the arcs), which the 2d step's ap1X does not have: all in
@@ -1489,13 +1490,13 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                             wing_result = _measure_era_wing(
                                 load, frames, wing_arcs, wing_nights, table_wing,
                                 observatory=joint_options["observatory"],
-                                scratch=Path(outputs[3]).parent / f"wing-{frames[0]}",
-                                process=process, nproc=native_nproc,
+                                builder=builder, frame_files=lsf_files,
+                                nproc=native_nproc,
                                 options=wing_options,
                                 calibration_ids=dict(
                                     darkid=darkid, flatid=flatid, psfid=int(psfid),
                                     waveid=waveid),
-                                unlock=unlock, verbose=verbose)
+                                verbose=verbose)
                             table_wing, wing_type = wing_result.wing, 2
                         joint_options.setdefault("fixed_wing", table_wing)
                         joint_options.setdefault("wing_type", wing_type)

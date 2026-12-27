@@ -70,7 +70,7 @@ from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import numerics
 from .utils import average_calibration_frames, product_build_lock
-from .extraction import BuilderSpectra
+from .extraction import BuilderSpectra, DARK_UTR_3D, LAMP_3D
 
 CHIPS = ("a", "b", "c")
 
@@ -997,7 +997,7 @@ def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
         #  (deleted after)
         with BuilderSpectra(load, "fiber", frameid, verbose=verbose) as work:
             work.ap3d([frameid], darkid=darkid, flatid=flatid, bpmid=bpmid,
-                      detect_cosmic_rays=False, up_the_ramp=False, nfowler=1)
+                      settings=LAMP_3D)
             frames = work.frame(frameid)
         # Find the traces of each chip, add the fibers not found from the
         #  reference, and write them
@@ -1120,8 +1120,7 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
         # Its own 3D settings, in sparse/work/<outid>/ (deleted after)
         with BuilderSpectra(load, "sparse", outid, verbose=verbose) as work:
             work.ap3d(exposures, darkid=darkid, flatid=flatid, bpmid=bpmid,
-                      maxread=maxread, detect_cosmic_rays=False,
-                      up_the_ramp=False, nfowler=1)
+                      maxread=maxread, settings=LAMP_3D)
             darks_only = [value for value in dark_exposures
                           if value not in exposures]
             if darks_only:
@@ -1130,8 +1129,7 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
                 # frames).  An exposure in both lists keeps its first ap2D,
                 # as when the old code skipped an existing ap2D.
                 work.ap3d(darks_only, darkid=darkid, bpmid=bpmid,
-                          maxread=maxread, detect_cosmic_rays=False,
-                          up_the_ramp=True)
+                          maxread=maxread, settings=DARK_UTR_3D)
             frames_by_exposure = {
                 exposure: work.frame(exposure) for exposure in exposures
             }
@@ -1278,8 +1276,7 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
         trace_files = outputs[6:9]
         # Reduce the flat to 2D (in the work directory, if given)
         settings = dict(darkid=darkid, flatid=flatid, bpmid=bpmid,
-                        littrowid=littrowid, detect_cosmic_rays=False,
-                        up_the_ramp=False, nfowler=1)
+                        littrowid=littrowid, settings=LAMP_3D)
         if work is not None:
             work.ap3d([frameid], **settings)
             frames = work.frame(frameid)

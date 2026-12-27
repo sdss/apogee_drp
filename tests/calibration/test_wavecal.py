@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-from apogee_drp.apred import process as process_module
+from apogee_drp.apred import ap3d as ap3d_module
 from apogee_drp.apred import wave as wave_module
 from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
@@ -107,8 +107,8 @@ def patch_common(monkeypatch, tmp_path):
                         lambda *args, **kwargs: locks.append((args, kwargs)))
     process_calls = []
     monkeypatch.setattr(
-        process_module,
-        "process",
+        ap3d_module,
+        "process_exposures",
         lambda *args, **kwargs: process_calls.append((args, kwargs)),
     )
     monkeypatch.setattr(wv, "_check_arc", lambda load, frame, work=None: (True, "okay"))
@@ -147,8 +147,9 @@ def test_build_wave_workflow(monkeypatch, tmp_path):
     assert process_calls[0][0] == ("ap1x", "wave", 123)
     assert process_calls[1][0] == ([123, 124],)
     assert process_calls[1][1]["load"] is load
-    assert process_calls[1][1]["doap3dproc"] is True
-    assert process_calls[1][1]["clobber"] is False
+    assert process_calls[1][1]["settings"].up_the_ramp is True
+    assert process_calls[1][1]["bpmid"] == process_calls[1][1]["darkid"]
+    assert process_calls[1][1]["overwrite"] is False
     assert process_calls[2] == (("ap1x-call", [123, 124]), {"psfid": 50, "modelpsf": None})
     assert calls[0][1]["spectra"][124] == ["ap1X-a-124", "ap1X-b-124", "ap1X-c-124"]
     assert calls[0][0] == [123, 124]

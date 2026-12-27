@@ -32,7 +32,7 @@ separate calibration subsystem.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 import getpass
 import os
@@ -1616,6 +1616,8 @@ def process_file(
                            nfowler=int(options.get("nfowler", 10)),
                            fix_cosmic_rays=bool(options.get("fix_cosmic_rays", True)),
                            fix_saturation=bool(options.get("fix_saturation", True)))
+    # The settings used (no comment: the card is near 80 characters)
+    result.header["AP3DSET"] = Settings3D.from_options(options).as_card()
     if header_cards is not None:
         for keyword, value in header_cards(result).items():
             result.header[keyword] = value
@@ -1667,6 +1669,8 @@ def process_exposures(
     verbose: bool = False,
     continue_on_error: bool = False,
     outdir: str | Path | None = None,
+    settings: Settings3D | None = None,
+    mjd: int | str | None = None,
     **process_options: Any,
 ) -> list[ExposureProcessRecord]:
     """Process one or more APOGEE exposures across detector chips.
@@ -1677,6 +1681,12 @@ def process_exposures(
     overwrite is true. With ``outdir`` the ap2D files are written there
     (same names) instead of the exposures directory, e.g. a builder's
     work directory.
+
+    ``settings`` (:class:`Settings3D`) says how the ramps are processed; it
+    defaults to ``Settings3D()`` (:func:`process_array`'s defaults). Loose
+    ``process_options`` (``detect_cosmic_rays=False``, ...) are applied on
+    top of it, as before. ``mjd`` is the night of the raw files when it is
+    not the one ApLoad computes from the exposure number.
     """
     numbers = [int(value) for value in np.atleast_1d(exposures)]
     if not numbers:
@@ -1692,6 +1702,7 @@ def process_exposures(
         raise ValueError("chips cannot contain duplicates")
 
     maxreads = _per_chip_values(maxread, chips, label="maxread")
+    process_options = dict((settings or Settings3D()).options(), **process_options)
     calibration_ids = {
         "detector": ("Detector", detectorid),
         "dark": ("Dark", darkid),
@@ -1721,8 +1732,9 @@ def process_exposures(
     for number in numbers:
         for chip in chips:
             started = perf_counter()
-            raw_file = str(load.filename("R", num=number, chip=chip))
-            output_file = str(load.filename("2D", num=number, chip=chip))
+            night = {} if mjd is None else {"mjd": str(mjd)}
+            raw_file = str(load.filename("R", num=number, chip=chip, **night))
+            output_file = str(load.filename("2D", num=number, chip=chip, **night))
             if outdir is not None:
                 output_file = str(Path(outdir) / Path(output_file).name)
 
@@ -1827,6 +1839,84 @@ def _chip_filename(base: str | Path, root: str, chip: str) -> str:
             f"Cannot insert chip {chip!r}: {path.name!r} lacks {marker!r}"
         )
     return str(path.with_name(path.name.replace(marker, f"{root}-{chip}-", 1)))
+
+
+@dataclass(frozen=True)
+class Settings3D:
+    """How a raw ramp is turned into an ap2D: the one place for the 3D settings.
+
+    The field defaults are :func:`process_array`'s. :func:`default_settings`
+    gives the settings of the nightly ``3d`` step for each exposure type;
+    builders start from those and state what they change with
+    :meth:`replace`. The calibration files (detector, dark, flat, ...) and
+    ``max_read`` are not settings: they are passed with the exposures.
+    ``as_card()`` is written to the ap2D header as ``AP3DSET``.
+    """
+
+    detect_cosmic_rays: bool = True
+    fix_cosmic_rays: bool = True
+    up_the_ramp: bool = False
+    nfowler: int = 10
+    use_reference: bool = False
+    linearity_mode: str = "idl"
+    fix_saturation: bool = True
+    fix_three_read_saturation: bool = False
+    iterative_cosmic_rays: bool = False
+    q3fix: bool = False
+
+    # Short names for the header card, in field order
+    _CARD = {"detect_cosmic_rays": "crd", "fix_cosmic_rays": "crf",
+             "up_the_ramp": "utr", "nfowler": "nfs", "use_reference": "ref",
+             "linearity_mode": "lin", "fix_saturation": "sat",
+             "fix_three_read_saturation": "sat3",
+             "iterative_cosmic_rays": "criter", "q3fix": "q3fix"}
+
+    def replace(self, **changes: Any) -> "Settings3D":
+        """A copy with ``changes`` applied (unknown names raise TypeError)."""
+        return replace(self, **changes)
+
+    def options(self) -> dict[str, Any]:
+        """The settings as keyword arguments of :func:`process_file`."""
+        return asdict(self)
+
+    @classmethod
+    def from_options(cls, options: Mapping[str, Any]) -> "Settings3D":
+        """The settings named in ``options``; the rest at their defaults."""
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in options.items() if k in names})
+
+    def as_card(self) -> str:
+        """Compact text for the ``AP3DSET`` header card."""
+        def text(value):
+            return str(int(value)) if isinstance(value, bool) else str(value)
+        return " ".join(f"{self._CARD[f.name]}={text(getattr(self, f.name))}"
+                        for f in fields(self))
+
+
+def default_settings(exptype: str, *, single_plate: bool = False,
+                     use_reference: bool = True) -> Settings3D:
+    """The nightly ``3d`` step's settings for an exposure type.
+
+    These are IDL ``ap3d.pro``'s per-flavor choices (:func:`_flavor_options`)
+    with its reference-output subtraction (``usereference``, plan default 1)
+    and the IDL linearity. ``exptype`` is the plan flavor: psf, lamp, wave,
+    object or flux. The nightly ``3d`` step uses only 'object' and 'psf'
+    (:func:`nightly_flavor`: dome flats are 'psf', everything else 'object');
+    the other flavors are those of full plan files (IDL ``ap3d.pro``).
+    """
+    settings = Settings3D(**_flavor_options(exptype, single_plate=single_plate))
+    return settings.replace(use_reference=bool(use_reference), linearity_mode="idl")
+
+
+def nightly_flavor(exptype: str) -> str:
+    """The plan flavor the nightly ``3d`` step gives an exposure type.
+
+    ``ap3d --num`` writes a one-exposure plan (``mkplan(ap3d=True)``,
+    ``mkplan.py:808``) whose flavor is 'object' for every exposure except
+    dome flats ('psf'). So nightly, arcs, quartz flats and FPIs are
+    up-the-ramp with cosmic rays, and only dome flats are CDS (Fowler 1).
+    """
+    return "psf" if str(exptype).strip().lower() == "domeflat" else "object"
 
 
 def _flavor_options(flavor: str, *, single_plate: bool = False) -> dict[str, Any]:
@@ -2052,9 +2142,8 @@ def ap3d(
             flavor = str(
                 _plan_scalar(_record_value(exposure, "flavor"), "")
             ).strip().lower()
-            settings = _flavor_options(flavor, single_plate=plan_plate_type == "single")
-            settings.update({"linearity_mode": "idl",
-                             "use_reference": plan_reference})
+            settings = default_settings(flavor, single_plate=plan_plate_type == "single",
+                                        use_reference=plan_reference).options()
             if plan_max_read is not None:
                 settings["max_read"] = int(plan_max_read)
             settings.update(process_options)

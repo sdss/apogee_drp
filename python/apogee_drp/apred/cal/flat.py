@@ -55,7 +55,7 @@ from .. import ap3d
 from ...utils.numerics import nan_uniform_filter, safe_divide
 from .utils import product_build_lock
 from .diagnostics import flathtml, flatplot
-from .extraction import BuilderSpectra
+from .extraction import BuilderSpectra, LAMP_3D
 
 
 CHIPS = ("a", "b", "c")
@@ -510,8 +510,7 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
         #  directory, always afresh (the stage's ap2D in the exposures
         #  directory is neither read nor replaced)
         with BuilderSpectra(load, "flat", flatid, verbose=verbose) as work:
-            work.ap3d(images, detectorid=detid, darkid=darkid,
-                      detect_cosmic_rays=False, up_the_ramp=False, nfowler=1)
+            work.ap3d(images, detectorid=detid, darkid=darkid, settings=LAMP_3D)
             # 2. Sum them (median within each group of nrep), and
             # 3. normalize the three chips together
             flatsum, flatmasks, header = combine_flat_frames(work, images, nrep)

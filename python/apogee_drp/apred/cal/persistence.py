@@ -33,7 +33,7 @@ from ...datamodel.calibration import Persist
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import numerics
-from .extraction import BuilderSpectra
+from .extraction import BuilderSpectra, PERSIST_3D
 from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -127,7 +127,7 @@ def _process(work, frames, *, cmjd, darkid, flatid):
     """Run ap3dproc on the persistence frames with the given dark and flat,
     into the builder's work directory (:class:`~.extraction.BuilderSpectra`)."""
     return work.process3d(frames, cmjd=cmjd, darkid=darkid, flatid=flatid,
-                          nfs=1)
+                          settings=PERSIST_3D)
 
 
 def _write_persist(filename, mask, rate, header, *, apred, threshold):

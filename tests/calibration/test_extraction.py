@@ -252,17 +252,19 @@ def test_stale_work_directory_is_cleared(tmp_load):
         assert not work.workdir.exists()
 
 
-def test_process3d_passes_outdir_and_clobber(tmp_load, monkeypatch):
-    from apogee_drp.apred import process as proc
+def test_process3d_passes_outdir_settings_and_the_darks_bpm(tmp_load, monkeypatch):
+    from apogee_drp.apred import ap3d as ap3d_module
     seen = {}
-    monkeypatch.setattr(proc, "process",
+    monkeypatch.setattr(ap3d_module, "process_exposures",
                         lambda nums, **kw: seen.update(nums=nums, **kw))
     with extraction.BuilderSpectra(tmp_load, "persist", 99) as work:
-        work.process3d([10, 20], darkid=3, nfs=1, clobber=False)
+        work.process3d([10, 20], darkid=3, cmjd=60000,
+                       settings=extraction.PERSIST_3D, clobber=False)
         assert seen["outdir"] == work.workdir
     assert seen["nums"] == [10, 20]
-    assert seen["clobber"] is True and seen["doap3dproc"] is True
-    assert seen["darkid"] == 3 and seen["nfs"] == 1
+    assert seen["overwrite"] is True and "clobber" not in seen
+    assert seen["darkid"] == 3 and seen["bpmid"] == 3 and seen["mjd"] == 60000
+    assert seen["settings"] is extraction.PERSIST_3D
 
 
 def test_private_reads_the_work_directory_ap2d(tmp_load, monkeypatch):

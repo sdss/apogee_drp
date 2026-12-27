@@ -188,9 +188,11 @@ def test_builders_dispatch_ap3d_process_exposures(
     else:
         assert "outdir" not in actual_options
     assert actual_options["verbose"] is True
-    assert actual_options["detect_cosmic_rays"] is False
-    assert actual_options["up_the_ramp"] is False
-    assert actual_options["nfowler"] == 1
+    settings = actual_options["settings"].options()
+    assert settings["detect_cosmic_rays"] is False
+    assert settings["up_the_ramp"] is False
+    assert settings["nfowler"] == 1
+    assert settings["use_reference"] is False
 
 
 def test_sparse_dispatches_dark_exposures_separately(

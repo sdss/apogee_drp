@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-from apogee_drp.apred import process as process_module
+from apogee_drp.apred import ap3d as ap3d_module
+from apogee_drp.apred.cal import extraction
 from apogee_drp.apred.cal import lsf as lv
 from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
@@ -314,8 +315,8 @@ def patch_builder(monkeypatch, tmp_path):
                         lambda *args, **kwargs: lock_calls.append((args, kwargs)))
     process_calls = []
     monkeypatch.setattr(
-        process_module,
-        "process",
+        ap3d_module,
+        "process_exposures",
         lambda *args, **kwargs: process_calls.append((args, kwargs)),
     )
     # The extraction with wavelengths into the work directory
@@ -342,7 +343,8 @@ def test_build_lsf_writes_three_chips_and_diagnostics(monkeypatch, tmp_path):
     # into the work directory
     assert process_calls[0][0] == ([123],)
     assert process_calls[0][1]["load"] is load
-    assert process_calls[0][1]["doap3dproc"] is True
+    assert process_calls[0][1]["settings"] is extraction.ARC_UTR_3D
+    assert process_calls[0][1]["bpmid"] == process_calls[0][1]["darkid"]
     assert process_calls[1] == (("private", [123]),
                                 {"psfid": 50, "waveid": 60000, "skywave": True})
     assert load.spectrum_calls == [(123, None)]

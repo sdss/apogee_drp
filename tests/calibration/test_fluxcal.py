@@ -255,7 +255,7 @@ def patch_builder(monkeypatch, tmp_path):
         cal_utils.lock, "lock",
         lambda *args, **kwargs: locks.append((args, kwargs)))
     monkeypatch.setattr(
-        fluxcal, "process",
+        fluxcal.ap3d, "process_exposures",
         lambda *args, **kwargs: processes.append((args, kwargs)))
 
     class FakeBuilder:
@@ -305,8 +305,11 @@ def test_build_flux_processes_and_writes_data_model(monkeypatch, tmp_path):
     assert processes[0][1]["load"] is load
     assert processes[0][1]["darkid"] == 1
     assert processes[0][1]["persistid"] == 6
-    assert processes[0][1]["doap3dproc"] is True
-    assert "doproc" not in processes[0][1]
+    # The old process(nocr=True, nfs=1) settings and the dark's BPM
+    assert processes[0][1]["settings"] == fluxcal.FLUX_3D
+    assert processes[0][1]["settings"].detect_cosmic_rays is False
+    assert processes[0][1]["settings"].nfowler == 1
+    assert processes[0][1]["bpmid"] == 1
     assert processes[1][0] == ("ap1x", "flux", 12)
     assert processes[2][0] == ("ap1x-call", [12])
     assert processes[2][1] == {"psfid": 3, "modelpsf": None}
@@ -361,7 +364,7 @@ def test_build_flux_partial_product_is_rebuilt(monkeypatch, tmp_path):
 def test_build_flux_clears_lock_after_failure(monkeypatch, tmp_path):
     _, locks, _ = patch_builder(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        fluxcal, "process",
+        fluxcal.ap3d, "process_exposures",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):
         fluxcal.build_flux(12)
