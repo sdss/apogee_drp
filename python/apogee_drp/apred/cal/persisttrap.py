@@ -280,6 +280,7 @@ def model_to_file(model):
                       TAU_C=[p[2] for p in model.pops]))
     pixels = Table(dict(Y=model.yy.astype(np.int16), X=model.xx.astype(np.int16)))
     pm = PersistModel(taus=model.taus, pops=pops, pixels=pixels, N=model.N)
+    pm.header["PMODEL"] = ("TRAP", "persistence model type")
     pm.header["IDLERATE"] = (model.idle_rate, "release rate while idle / during reads")
     pm.header["NPOP"] = (len(model.pops), "number of trap populations")
     pm.header["NFAM"] = (len(model.taus), "number of trap families")

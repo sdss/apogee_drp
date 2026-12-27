@@ -196,3 +196,29 @@ def test_hist_endstate_round_trip(tmp_path):
     assert len(back.rates) == 2
     only = dm.read_files("Hist", f, fields=("endstate",))
     np.testing.assert_array_equal(only.endstate, end.f)
+
+
+# 6. ap3d's choice of files ---------------------------------------------------
+def test_ap3d_trap_files(tmp_path):
+    """Only chips with a trap-format apPersistModel are corrected, and a
+    missing apTrapState is reported."""
+    from astropy.io import fits
+    from apogee_drp import datamodel as dm
+    from apogee_drp.apred.ap3d import _trap_files
+    from apogee_drp.apred.cal.persisttrap import model_to_file
+
+    class Load:
+        def filename(self, root, num=None, mjd=None, chip=None):
+            key = num if root == "TrapState" else mjd
+            return str(tmp_path / f"ap{root}-{chip}-{key}.fits")
+
+    load = Load()
+    dm.write_files(model_to_file(_model()), "PersistModel", load.filename("PersistModel", mjd=60000, chip="b"))
+    fits.PrimaryHDU().writeto(load.filename("PersistModel", mjd=60000, chip="c"))  # old IDL-style
+    assert _trap_files(load, None, 101, "b") == ({}, None)
+    assert _trap_files(load, 60000, 101, "a") == ({}, None)   # no model file
+    assert _trap_files(load, 60000, 101, "c") == ({}, None)   # not a trap model
+    files, missing = _trap_files(load, 60000, 101, "b")
+    assert missing == files["trap_state"]
+    fits.PrimaryHDU().writeto(files["trap_state"])
+    assert _trap_files(load, 60000, 101, "b")[1] is None

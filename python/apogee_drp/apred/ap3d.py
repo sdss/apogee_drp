@@ -1720,6 +1720,27 @@ def _per_chip_values(
     return dict(zip(chips, values))
 
 
+def _trap_files(load, persistmodelid, number, chip, mjd=None):
+    """apTrapState and apPersistModel files for one exposure and chip.
+
+    Returns ({}, None) when there is no trap model for this chip (no ID,
+    no apPersistModel file for the chip -- only chips with persistence have
+    one -- or an old IDL-format file without PMODEL = 'TRAP').  Otherwise ({"trap_state": ..., "persist_model": ...}, missing),
+    where ``missing`` is the apTrapState file if the nightly history step
+    (makehist) has not made it, else None.
+    """
+    if persistmodelid is None or int(persistmodelid) <= 0:
+        return {}, None
+    model = load.filename("PersistModel", mjd=int(persistmodelid), chip=chip)
+    if not Path(model).exists():
+        return {}, None
+    if str(fits.getheader(model).get("PMODEL", "")).strip().upper() != "TRAP":
+        return {}, None  # an old IDL-format apPersistModel: not used
+    state = load.filename("TrapState", num=int(number), mjd=mjd, chip=chip)
+    files = {"trap_state": state, "persist_model": model}
+    return files, (None if Path(state).exists() else state)
+
+
 def process_exposures(
     exposures: int | Sequence[int] | np.ndarray,
     *,
@@ -1730,6 +1751,7 @@ def process_exposures(
     bpmid: int | None = None,
     littrowid: int | None = None,
     persistid: int | None = None,
+    persistmodelid: int | None = None,
     chips: Sequence[str] = ("a", "b", "c"),
     maxread: int | Sequence[int] | Mapping[str, int] | None = None,
     overwrite: bool = False,
@@ -1754,6 +1776,9 @@ def process_exposures(
     ``process_options`` (``detect_cosmic_rays=False``, ...) are applied on
     top of it, as before. ``mjd`` is the night of the raw files when it is
     not the one ApLoad computes from the exposure number.
+    With ``persistmodelid``, chips that have that apPersistModel get the
+    trap-model persistence correction, which needs each exposure's
+    apTrapState (from makehist).
     """
     numbers = [int(value) for value in np.atleast_1d(exposures)]
     if not numbers:
@@ -1814,6 +1839,12 @@ def process_exposures(
 
             Path(output_file).parent.mkdir(parents=True, exist_ok=True)
             try:
+                trap_files, missing = _trap_files(
+                    load, persistmodelid, number, chip,
+                    mjd=None if mjd is None else int(mjd))
+                if missing is not None:
+                    raise FileNotFoundError(
+                        f"{missing} is missing: run makehist for this night first")
                 process_file(
                     raw_file,
                     output_file,
@@ -1821,6 +1852,7 @@ def process_exposures(
                     max_read=maxreads[chip],
                     verbose=verbose,
                     **calibration_files[chip],
+                    **trap_files,
                     **process_options,
                 )
             except Exception as exc:
@@ -2222,6 +2254,12 @@ def ap3d(
                     for path in calibration_files.values()
                     if path is not None and not Path(path).exists()
                 ]
+                # Trap-model persistence: only chips with an apPersistModel;
+                # their apTrapState comes from makehist, run before ap3d.
+                trap_files, trap_missing = _trap_files(
+                    load, _calibration_id(plan_data, "persistmodelid"), number, chip, mjd=mjd)
+                if trap_missing is not None:
+                    missing.append(trap_missing)
                 if not Path(raw_file).exists():
                     missing.insert(0, raw_file)
                 if missing:
@@ -2249,7 +2287,7 @@ def ap3d(
                     process_file(raw_file,output_file,overwrite=clobber,
                                  max_read=max_read,verbose=verbose,
                                  debug=debug,header_cards=hook,
-                                 **calibration_files,**chip_settings)
+                                 **calibration_files,**trap_files,**chip_settings)
                     if verbose:
                         _log(" ")
                 except Exception as exc:
