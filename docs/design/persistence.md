@@ -420,7 +420,21 @@ Scripts are in `prototypes/persistence/`; data and results are on Tempest in `/h
       - the night history: loading every exposure of the night instead of the last 3 h changes nothing (60300: 5.6 instead of 4.6);
       - the per-pixel offset: without it the low-fluence pixels go negative (−4 to −10 ADU, a real dark offset) and the miss stays (60300: 14 / 5).
     - **Also ruled out: the capture law.** Variant "twof" (a fast population plus a second one with a free capture time; search gives τc ≈ 880 s) is no better: 60300's first morning dark is 6.5 predicted against 18 measured, and the scatter is unchanged.
-    - **Remaining hypothesis: the long-lived trap families are not pinned down.** Every fit night has ≤ 12 min between its dome flats and the morning darks, so the per-pixel N_k of the 10³–3×10⁴ s families is unconstrained. Being tested: 7 more full nights with gaps of 23 min to 3 h (60100, 60360, 60380, 60440 in the fit; 60700, 60220, 59760 held out with the original four).
+    - **Also ruled out: unconstrained long-lived families.** Adding 4 nights with 23 min – 3 h gaps to the fit (pix_b_two_g) changes nothing: 59760 (141 min gap) still has 20 ADU in its first morning dark against 1 predicted, and the excess falls 20 → 7 → 3 ADU over the next three darks.
+    - **Best explanation so far: traps drain much more slowly while the detector is idle between exposures than while it is being read.** `persist_pixfit.py --idle r` scales the emission rate in idle gaps by r (every 64th pixel, 10 fit + 7 held-out nights). Strong pixels (dome fluence 4–8k ADU), first morning dark, data/model:
+
+      | Night (gap) | r = 1 | r = 0.3 | r = 0.1 | r = 0.03 | r = 0 |
+      |---|---|---|---|---|---|
+      | 59740 (7 min) | 36/26 | 36/35 | 36/42 | 36/49 | 43/49 |
+      | 60620 (19 min) | 25/13 | 26/19 | 25/26 | 25/34 | 32/43 |
+      | 60220 (24 min) | 23/9 | 23/15 | 23/22 | 23/30 | 29/43 |
+      | 60700 (36 min) | 16/7 | 16/12 | 16/18 | 16/26 | 22/40 |
+      | 60300 (41 min) | 15/6 | 16/12 | 16/18 | 16/26 | 22/41 |
+      | 59760 (141 min) | 19/1 | 19/4 | 19/8 | 19/15 | 25/41 |
+
+      r ≈ 0.1 matches the 19–41 min gaps and the decay over the next two darks; it over-predicts the 7 min gap by ~15% and under-predicts the 141 min gap 2×, so the true behavior is between a constant slowdown and a frozen state (perhaps a slowdown that grows with idle time, or differs by family). Fully frozen (r = 0) and "drain normally for the first 2–8 min, then freeze" (`--grace`) both fit worse. The whole-night rms barely changes (69–76 for r = 0.03–1), because dome-flat persistence is a small part of it.
+      - **To check with the instrument team:** whether the detector is reset or read while idle between exposures. If the pixels sit unreset (debiased), slow draining while idle is physically expected.
+      - **For the pipeline:** the apHist step must record idle intervals (they follow from the exposure start times and lengths), and the trap simulation uses the idle rate there.
     - **Earlier hypothesis (superseded above): the model's structure.** In "two" the slow population is additive: it fills in proportion to how long a pixel is lit, so a 15-read set of dome flats fills 6× less than the 90 reads of internal flats. The data say the dome flats fill the long-lived traps faster than that. Also, every fit night has ≤ 12 min between its dome flats and the morning darks, so nothing in the fit constrains the 20–40 min tail. Being tested: variant "twof" (a fast population plus a second one with a free capture time).
 13. **Next steps:**
     - old chip c: add history-dependent capture to the model, and refit θ with the single-quartz nights in the fit;

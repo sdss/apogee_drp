@@ -51,6 +51,8 @@ ROW0, ROW1 = 1280, 2048  # rows holding the superpersistence region of old chip 
 CMMASK = None  # optional normal-pixel image for the dark common mode (--cmmask)
 WEIGHT = {}  # optional weight per type of the last lit exposure before a dark (--weight)
 OFFSET = True  # fit a signed per-pixel offset per increment (--no-offset turns it off)
+IDLE = 1.0  # trap emission rate during idle gaps between exposures, relative to during reads (--idle)
+GRACE = 0.0  # seconds at the start of each gap that drain at the full rate before IDLE applies (--grace)
 
 
 def load(pattern, persist_file, sel):
@@ -99,7 +101,8 @@ def simulate(exps, pops, taus, npix, first_block=1):
     for ie, e in enumerate(exps):
         dt = e["dt"]
         if tprev is not None:
-            f *= np.exp(-max(e["t0"] - tprev, 0.0) / tk)
+            gap = max(e["t0"] - tprev, 0.0)
+            f *= np.exp(-(min(gap, GRACE) + IDLE * max(gap - GRACE, 0.0)) / tk)
         q = np.exp(-dt / tk)
         if e["typ"] in LIT:
             last_lit = e["typ"]
@@ -187,7 +190,7 @@ def search(fit, variant, taus, npix, out):
 
 
 def main():
-    global ROW0, ROW1, CMMASK, WEIGHT, OFFSET
+    global ROW0, ROW1, CMMASK, WEIGHT, OFFSET, IDLE, GRACE
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fit", action="append", required=True)
     ap.add_argument("--predict", action="append", default=[])
@@ -203,6 +206,10 @@ def main():
     ap.add_argument("--thresh", type=float, default=30.0)
     ap.add_argument("--weight", default="", help="weights of dark blocks by the type of the last lit "
                     "exposure before them, e.g. DOMEFLAT=5,INTERNALFLAT=1")
+    ap.add_argument("--idle", type=float, default=1.0, help="emission rate during idle gaps relative "
+                    "to during reads (0: traps frozen while the detector is idle)")
+    ap.add_argument("--grace", type=float, default=0.0, help="minutes at the start of each idle gap "
+                    "that drain at the full rate before --idle applies")
     ap.add_argument("--no-offset", action="store_true", help="no per-pixel dark offset (it can absorb a slow persistence tail)")
     ap.add_argument("--cmmask", help="normal-pixel image for the dark common mode (default: unflagged, rows 320-1280)")
     ap.add_argument("--persist", required=True)
@@ -214,6 +221,8 @@ def main():
     ROW0, ROW1 = (int(x) for x in a.rows.split(","))
     CMMASK = a.cmmask
     OFFSET = not a.no_offset
+    IDLE = a.idle
+    GRACE = 60.0 * a.grace
     WEIGHT = {k: float(v) for k, v in (x.split("=") for x in a.weight.split(",") if x)}
 
     bz = np.load(a.binN) if a.binN else None
