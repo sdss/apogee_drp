@@ -478,13 +478,22 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
                 flinestr = fits.open(linesfile)[1].data
             else:
                 # Check that the data is okay
+                #  (the QAMASK ap3d stored in the ap2D header; the check is
+                #   run only for an ap2D without one)
                 if twod is not None and int(num) in twod:
                     # The builder's own ap2D (work directory)
                     with fits.open(twod[int(num)]) as hdus:
-                        mask = check.check_exposure(num,vers,telescope,exptype='arclamp',
-                                                    im=hdus[1].data,head=hdus[0].header)['mask']
+                        mask,_ = check.qa_from_header(hdus[0].header)
+                        if mask is None:
+                            mask = check.check_exposure(num,vers,telescope,exptype='arclamp',
+                                                        im=hdus[1].data,head=hdus[0].header)['mask']
                 else:
-                    mask = check.check_arclamp(num,vers,telescope)
+                    twodfile = load.filename('2D',num=int(num),chip='b')
+                    mask = None
+                    if os.path.exists(twodfile):
+                        mask,_ = check.qa_from_header(fits.getheader(twodfile))
+                    if mask is None:
+                        mask = check.check_arclamp(num,vers,telescope)
                 if mask != 0:
                     print(num,' has problems')
                     continue

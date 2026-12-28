@@ -3646,7 +3646,8 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
     logger.info(' ')
     logger.info('Doing quality checks on all calibration exposures')
     if len(expinfo)>0:
-        qachk = check.check(expinfo['num'],apred,telescope,verbose=True,logger=logger)
+        qachk = masterqa.stored_check(load,expinfo['num'],exptypes=expinfo['exptype'],
+                                      verbose=True,logger=logger)
         logger.info(' ')
         okay, = np.where(qachk['okay']==True)
         if len(okay)>0:

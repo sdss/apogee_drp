@@ -63,19 +63,9 @@ def night_okay(load, expinfo, db=None, logger=None):
 
     Returns an array of bool, in expinfo's order.
     """
-    from . import check, masterqa
-    if logger is None:
-        logger = dln.basiclogger()
-    nums = [int(n) for n in expinfo['num']]
-    qa = masterqa.exposure_qa(load, nums, db=db)
-    unknown = [n for n in nums if qa.get(n) is None]
-    okay = {n: (qa[n] == 0) for n in nums if qa.get(n) is not None}
-    if unknown:
-        logger.info('%d exposures without a stored QA result: running check.check' % len(unknown))
-        chk = check.check(unknown, load.apred, load.telescope, verbose=False)
-        for n, ok in zip(chk['num'], chk['okay']):
-            okay[int(n)] = bool(ok)
-    return np.array([bool(okay.get(n, False)) for n in nums])
+    from . import masterqa
+    chk = masterqa.stored_check(load, expinfo['num'], exptypes=expinfo['exptype'], db=db, logger=logger)
+    return np.asarray(chk['okay'], bool)
 
 
 def night_recipes(load, mjd, db=None, logger=None, expinfo=None):

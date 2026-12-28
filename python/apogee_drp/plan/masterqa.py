@@ -142,6 +142,59 @@ def exposure_qa(load, nums, db=None):
     return qa
 
 
+def stored_check(load, nums, exptypes=None, db=None, verbose=False, logger=None):
+    """The exposure QA in check.check's format, from the stored results.
+
+    1. The stored QA mask of each exposure (exposure_qa: the database if
+       db is given, else the chip-b ap2D header QAMASK written by ap3d).
+    2. check.check, which reads the ap2D, only for the exposures with no
+       stored result (ap2Ds made before ap3d stored its QA).
+
+    Parameters
+    ----------
+    load : ApLoad
+    nums : sequence of int
+    exptypes : sequence of str, optional
+        The exposure types (for the output and the log), in nums' order.
+    db : DBSession, optional
+    verbose : bool, optional
+        Log one line per exposure, as check.check does.
+    logger : logger, optional
+
+    Returns
+    -------
+    numpy structured array
+        num, exptype, mask, okay; in nums' order.
+    """
+    from dlnpyutils import utils as dln
+    if logger is None:
+        logger = dln.basiclogger()
+    nums = [int(n) for n in nums]
+    dt = np.dtype([("num", int), ("exptype", (str, 50)), ("mask", int), ("okay", bool)])
+    out = np.zeros(len(nums), dtype=dt)
+    out["num"] = nums
+    if exptypes is not None:
+        out["exptype"] = [str(e) for e in exptypes]
+    qa = exposure_qa(load, nums, db=db)
+    unknown = [n for n in nums if qa.get(n) is None]
+    if unknown:
+        logger.info("%d of %d exposures without a stored QA result: running check.check"
+                    % (len(unknown), len(nums)))
+        chk = check.check(unknown, load.apred, load.telescope, verbose=False, logger=logger)
+        for c in chk:
+            qa[int(c["num"])] = int(c["mask"])
+            if exptypes is None:
+                out["exptype"][nums.index(int(c["num"]))] = c["exptype"]
+    out["mask"] = [qa[n] for n in nums]
+    out["okay"] = out["mask"] == 0
+    if verbose:
+        logger.info("NUM           EXPTYPE      MASK   OKAY")
+        for r in out:
+            logger.info("%8d  %13s  %5d  %6s  %s" % (r["num"], r["exptype"], r["mask"], r["okay"],
+                                                    ", ".join(check.bitmask(int(r["mask"]))[1])))
+    return out
+
+
 def check_master_rows(load, graph, allcaldict, *, db=None, logger=None):
     """Report the master rows to be built that name an exposure that failed QA.
 

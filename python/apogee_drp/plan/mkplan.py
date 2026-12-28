@@ -16,7 +16,7 @@ from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,utils,info
 from ..apred import makecal
 from .. import dailylsf_enabled
-from . import mkslurm,check,recipe
+from . import mkslurm,check,recipe,masterqa
 from sdss_access.path import path
 from astropy.io import fits
 from astropy.table import Table
@@ -914,8 +914,10 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         for i in range(len(plateindex['value'])):
             logger.info('  '+plateindex['value'][i]+': '+str(plateindex['num'][i])) 
 
-    # Do QA check of the files
-    qachk = check.check(expinfo['num'],apred,telescope,verbose=False)
+    # QA of the files: the results ap3d stored (check.check only for
+    #  exposures without one)
+    qachk = masterqa.stored_check(apload.ApLoad(apred=apred,telescope=telescope),
+                                  expinfo['num'],exptypes=expinfo['exptype'],logger=logger)
 
     # Get gang connector plugging groups (shared with plan/recipe.py)
     #   THIS DOES **NOT** WORK FOR LCO, we don't know the gangstate!!!!

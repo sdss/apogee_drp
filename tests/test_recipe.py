@@ -531,8 +531,8 @@ def test_resolver_matches_make_mjd5_yaml(tmp_path, monkeypatch):
             for ch in 'abc':
                 (cal / f'apWave-{ch}-{mjd}.fits').touch()
         monkeypatch.setattr(mkplan.info, 'expinfo', lambda observatory=None, mjd5=None: copy.deepcopy(ex))
-        monkeypatch.setattr(mkplan.check, 'check',
-                            lambda nums, apred, tel, verbose=False: {'okay': okay, 'mask': np.where(okay, 0, 8)})
+        monkeypatch.setattr(mkplan.masterqa, 'stored_check',
+                            lambda load, nums, exptypes=None, logger=None: {'okay': okay, 'mask': np.where(okay, 0, 8)})
         with contextlib.redirect_stdout(io.StringIO()):
             out, _ = mkplan.make_mjd5_yaml(mjd, 'daily', 'apo25m', clobber=True)
         prods = recipe.DiskProducts(FakeLoad())
