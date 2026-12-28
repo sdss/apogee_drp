@@ -410,8 +410,10 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
     rootLogger.info('====================')
     # Default is to remake the plan files, just in case something changed since
     #  the same thing this was run.  For example, the daily wave crashed and it
-    #  tried to use an old multiwave file
-    planfiles = apogeedrp.makeplanfiles(load,[mjd5],slurm,clobber=True,logger=rootLogger)        
+    #  tried to use an old multiwave file.  Only the visit and sky plans, from
+    #  what the exposures were calibrated with (no cal, dark or extra plans)
+    planfiles = apogeedrp.makeplanfiles(load,[mjd5],slurm,clobber=True,logger=rootLogger,
+                                        visits=True)
     nplanfiles = len(planfiles)
     # Start entry in daily_status table
     daycat = np.zeros(1,dtype=np.dtype([('mjd',int),('telescope',(str,10)),('nplanfiles',int),

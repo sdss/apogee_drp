@@ -4014,7 +4014,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
     return chkcal
 
 
-def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
+def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None,visits=False):
     """
     Make plan files for a list of MJDs.
 
@@ -4030,6 +4030,9 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
        Overwrite existing files.  Default is False.
     logger : logger, optional
        Logging object.  If not is input, then a default one will be created.
+    visits : boolean, optional
+       Only the visit and sky plans, from the night's recipes (mkplan
+       --visits, the visit step).  Default False: all of mkplan's plans.
 
     Returns
     -------
@@ -4082,6 +4085,8 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
         cmd += ' --pbskey '+pbskey
         if clobber:
             cmd += ' --clobber'
+        if visits:
+            cmd += ' --visits'
         logger.info('mkplan %d : %s' % (i+1,m))
         logger.info('Command : '+cmd)
         logger.info('Logfile : '+logfile)
@@ -4104,7 +4109,7 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
         planfiles = []
     
     # -- Summary statistics --
-    if chkplan is not None:
+    if chkplan is not None and len(chkplan)>0:
         ind, = np.where(chkplan['success']==True)
         logger.info('%d/%d planfiles successfully made' % (len(ind),len(chkplan)))
     else:

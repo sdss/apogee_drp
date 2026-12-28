@@ -158,6 +158,34 @@ RECIPE_PART = {'2d': ['psfid', 'modelpsf', 'exttype', 'extraction_key'],
                'calib1d': ['psfid', 'modelpsf', 'exttype', 'extraction_key',
                            'fluxid', 'waveid', 'fpiid', 'lsfid', 'shift_method',
                            'calibration_key']}
+# What the calib1d tasks did, read back from the ap1D headers
+RECIPE_RESULT = ['shift_used', 'shift_ok', 'fpiflux', 'fpisky', 'calibrated_time']
+
+
+def calib1d_result(load, rec):
+    """
+    What the calib1d task did for one exposure, from its ap1D (chip a header):
+    shift_used (WSHIFT), shift_ok (WSHIFTOK), fpiflux (FPIFLUX), fpisky
+    (FPISKY, km/s) and calibrated_time (the file's time).  None if there is
+    no ap1D.
+    """
+    from astropy.io import fits
+    files = ap1d_files(load, rec.num)
+    if len(files) == 0 or not os.path.exists(files[0]):
+        return None
+    try:
+        h = fits.getheader(files[0], 0)
+    except Exception:
+        return None
+    def num(key):
+        v = h.get(key)
+        try:
+            return None if v is None else float(v)
+        except (TypeError, ValueError):
+            return None
+    return {'shift_used': str(h.get('WSHIFT', '')), 'shift_ok': bool(h.get('WSHIFTOK', True)),
+            'fpiflux': num('FPIFLUX'), 'fpisky': num('FPISKY'),
+            'calibrated_time': str(datetime.fromtimestamp(os.path.getmtime(files[0])))}
 
 
 def _int(value):
@@ -167,8 +195,12 @@ def _int(value):
         return 0
 
 
-def recipe_rows(load, recipes, part):
-    """ exposure_recipe rows for the recipes (the columns of the part)."""
+def recipe_rows(load, recipes, part, results=None):
+    """ exposure_recipe rows for the recipes (the columns of the part).
+
+    results : dict, optional
+       num -> calib1d_result; adds the RECIPE_RESULT columns (calib1d part).
+    """
     from ..apred import ap2d, calib1d
     from ..utils import plan as planutils
     try:
@@ -191,11 +223,32 @@ def recipe_rows(load, recipes, part):
                'calibration_key': calib1d.calibration_key(
                    fluxid=r.fluxid or 0, waveid=r.waveid or 0, fpiid=r.fpiid or 0,
                    shift=task_shift(r))}
-        rows.append({k: row[k] for k in RECIPE_COMMON + RECIPE_PART[part]})
-    return Table(rows=rows) if rows else Table()
+        cols = RECIPE_COMMON + RECIPE_PART[part]
+        if results is not None:
+            res = results.get(int(r.num)) or {}
+            for k in RECIPE_RESULT:
+                row[k] = res.get(k)
+            cols = cols + RECIPE_RESULT
+        rows.append({k: row[k] for k in cols})
+    if not rows:
+        return Table()
+    if results is None:
+        return Table(rows=rows)
+    # Columns with missing values: masked, so the DB gets NULL
+    out = Table()
+    for k in rows[0].keys():
+        vals = [row[k] for row in rows]
+        if any(v is None for v in vals):
+            fill = {'shift_used': '', 'shift_ok': False, 'calibrated_time': ''}.get(k, np.nan)
+            col = np.ma.masked_array([fill if v is None else v for v in vals],
+                                     mask=[v is None for v in vals])
+            out[k] = col
+        else:
+            out[k] = vals
+    return out
 
 
-def ingest_recipes(load, recipes, part, db=None, logger=None):
+def ingest_recipes(load, recipes, part, db=None, logger=None, results=None):
     """
     Load the recipes into exposure_recipe (updated in place), if the table exists.
 
@@ -215,7 +268,8 @@ def ingest_recipes(load, recipes, part, db=None, logger=None):
         if not masterqa._columns(db, 'exposure_recipe'):
             logger.info('exposure_recipe does not exist yet: recipes kept in the apRecipe file only')
             return False
-        db.ingest('exposure_recipe', recipe_rows(load, recipes, part), onconflict='update')
+        db.ingest('exposure_recipe', recipe_rows(load, recipes, part, results=results),
+                  onconflict='update')
         return True
     except Exception as e:
         logger.info('exposure_recipe not loaded: ' + str(e))
@@ -510,9 +564,11 @@ def runcalib1d(load, mjds, slurmpars, clobber=False, logger=None, dryrun=False,
             tasks['dir'][i] = os.path.dirname(log)
         key = submit(tasks, 'calib1d', slurmpars, logger)
     success = [all(os.path.exists(f) for f in ap1d_files(load, r.num)) for r in allrec]
+    results = {int(r.num): calib1d_result(load, r) for r in allrec}
     if not dryrun and len(allrec) > 0:
         expinfo = None if not expinfos else Table(np.hstack([np.asarray(e) for e in expinfos]))
         ingest_status(status_rows(load, allrec, 'CALIB1D', key, success), expinfo, logger=logger)
+        ingest_recipes(load, allrec, 'calib1d', logger=logger, results=results)
     out = Table()
     out['num'] = [int(r.num) for r in allrec]
     out['mjd'] = [int(r.mjd) for r in allrec]
@@ -520,6 +576,9 @@ def runcalib1d(load, mjds, slurmpars, clobber=False, logger=None, dryrun=False,
     out['waveid'] = [str(r.waveid or '') for r in allrec]
     out['fpiid'] = [str(r.fpiid or '') for r in allrec]
     out['shift'] = [str(r.shift_method) for r in allrec]
+    out['shift_used'] = [str((results[int(r.num)] or {}).get('shift_used') or '') for r in allrec]
+    out['fpisky'] = [np.nan if (results[int(r.num)] or {}).get('fpisky') is None
+                     else results[int(r.num)]['fpisky'] for r in allrec]
     out['success'] = success
     logger.info('calib1d: %d/%d exposures have their ap1D' % (int(np.sum(success)), len(allrec)))
     return out
@@ -528,11 +587,134 @@ def runcalib1d(load, mjds, slurmpars, clobber=False, logger=None, dryrun=False,
 VISIT_PLAN_PREFIXES = ('Plan-',)   # apPlan-*.yaml (visit and sky); not CalPlan/DarkPlan/ExtraPlan
 
 
+def visit_plan_args(load, mjd, recipes, visits, have_ap1d=None, logger=None):
+    """
+    The mkplan arguments of the night's visit and sky plans, from the recipes.
+
+    One dict per plan, as make_mjd5_yaml writes them, with the IDs the
+    exposures were calibrated with (their recipes) instead of a second
+    resolution: psfid and fluxid of the visit's first exposure, its waveid
+    and fpiid.  Exposures without an ap1D are left out (and logged); a plan
+    with none left is not written.  No cal, dark or extra plans (design
+    decision 19).
+
+    Parameters
+    ----------
+    load : ApLoad
+    mjd : int
+    recipes : list of recipe.Recipe
+    visits : list of recipe.Visit
+    have_ap1d : callable, optional
+       have_ap1d(recipe) -> bool.  Default: its three ap1D files exist.
+    logger : optional
+
+    Returns
+    -------
+    list of (dict, list of int): the mkplan arguments and the exposures
+    left out.
+    """
+    if logger is None:
+        logger = dln.basiclogger()
+    if have_ap1d is None:
+        have_ap1d = lambda r: all(os.path.exists(f) for f in ap1d_files(load, r.num))
+    mjd = int(mjd)
+    fps = mjd >= reciperules.FPS_MJD
+    byn = {int(r.num): r for r in recipes}
+    out = []
+
+    def common(v, ims, rec):
+        d = {'apred': str(load.apred), 'telescope': str(load.telescope), 'mjd': mjd,
+             'plate': int(v.plate), 'psfid': _int(rec.psfid) or None,
+             'fluxid': _int(rec.fluxid) or None, 'ims': [int(n) for n in ims], 'fps': fps}
+        if _int(rec.waveid) > 0:
+            d['waveid'] = str(rec.waveid)
+        return d
+
+    for v in visits:
+        ims = [n for n in v.ims if int(n) in byn and have_ap1d(byn[int(n)])]
+        left = [int(n) for n in v.ims if int(n) not in ims]
+        if left:
+            logger.info('Visit %s: no ap1D for %s, left out of the plan' % (v.plate, left))
+        if ims:
+            rec = byn[int(ims[0])]
+            d = common(v, ims, rec)
+            if fps:
+                d['modelpsf'] = True
+                if _int(rec.fpiid) > 0:
+                    d['fpi'] = str(rec.fpiid)
+                d['configid'] = str(v.configid)
+                d['designid'] = str(v.designid)
+                d['fieldid'] = str(v.fieldid)
+                d['force'] = True
+            else:
+                if str(v.designid) != 'None':
+                    d['designid'] = str(v.designid)
+                if str(v.fieldid) != 'None':
+                    d['fieldid'] = str(v.fieldid)
+            out.append((d, left))
+        sky = [n for n in v.sky if int(n) in byn and have_ap1d(byn[int(n)])]
+        skyleft = [int(n) for n in v.sky if int(n) not in sky]
+        if skyleft:
+            logger.info('Visit %s sky: no ap1D for %s, left out' % (v.plate, skyleft))
+        if sky:
+            rec = byn[int(sky[0])]
+            d = common(v, sky, rec)
+            d['sky'] = True
+            if fps:
+                d['modelpsf'] = True
+                for k in ('configid', 'designid', 'fieldid'):
+                    val = getattr(v, k)
+                    d[k] = '0' if val is None or str(val) == '' else str(val)
+            out.append((d, skyleft))
+    return out
+
+
+def write_visit_plans(load, mjd, pbskey='', clobber=False, logger=None, dbload=True,
+                      recipes=None, visits=None):
+    """
+    The visit step's plan files for one night, from the recipes (M8).
+
+    1. Resolve the recipes (as calib1d did), unless given.
+    2. The plan arguments (visit_plan_args): what the exposures used.
+    3. mkplan.mkplan for each plan: the same plan files, apPlateData and
+       field directories as today's mkplan.
+    4. Load them into the plan table and write log/<obs>/plans/<mjd>.plans.
+
+    Returns the list of plan files.
+    """
+    from . import mkplan, apogeedrp
+    if logger is None:
+        logger = dln.basiclogger()
+    if recipes is None or visits is None:
+        recipes, visits, _ = night_recipes(load, mjd, logger=logger)
+    planfiles = []
+    for args, left in visit_plan_args(load, mjd, recipes, visits, logger=logger):
+        args = dict(args)
+        ims, plate = args.pop('ims'), args.pop('plate')
+        m, psfid, fluxid = args.pop('mjd'), args.pop('psfid'), args.pop('fluxid')
+        try:
+            pf = mkplan.mkplan(ims, plate, m, psfid, fluxid, **args, clobber=clobber, logger=logger)
+            planfiles.append(pf)
+        except Exception:
+            logger.exception('Plan of visit %s (%s) failed' % (plate, ims))
+    observatory = load.telescope[:3]
+    plansdir = os.environ['APOGEE_REDUX'] + '/' + load.apred + '/log/' + observatory + '/plans/'
+    os.makedirs(plansdir, exist_ok=True)
+    # (a copy: dln.writelines adds the newlines to the list it is given)
+    dln.writelines(plansdir + str(mjd) + '.plans', list(planfiles) if planfiles else '')
+    if dbload and planfiles:
+        apogeedrp.dbload_plans(planfiles, pbskey)
+    logger.info('%d visit and sky plan files written for %s' % (len(planfiles), mjd))
+    return planfiles
+
+
 def runvisit(load, mjds, slurmpars, clobber=False, logger=None):
     """
     The visit step: plan files, then ap1dvisit on the visit and sky plans.
 
-    1. Write the plan files (makeplanfiles; M8 writes them from the recipes).
+    1. Write the visit and sky plan files from the recipes (makeplanfiles
+       with visits=True: mkplan --visits, write_visit_plans); no cal, dark
+       or extra plans.
     2. Run apred with --flag 100 (ap1dvisit only: the ap1Ds are made by
        calib1d) on the apPlan files, visit and sky; the cal, dark and extra
        plans only extracted, which the 2d step has done.
@@ -542,7 +724,8 @@ def runvisit(load, mjds, slurmpars, clobber=False, logger=None):
     from . import apogeedrp
     if logger is None:
         logger = dln.basiclogger()
-    planfiles = apogeedrp.makeplanfiles(load, mjds, slurmpars, clobber=clobber, logger=logger)
+    planfiles = apogeedrp.makeplanfiles(load, mjds, slurmpars, clobber=clobber, logger=logger,
+                                        visits=True)
     chkexp, chkvisit = apogeedrp.runapred(load, mjds, slurmpars, clobber=clobber, logger=logger,
                                           flag='100', prefixes=VISIT_PLAN_PREFIXES)
     return planfiles, chkexp, chkvisit

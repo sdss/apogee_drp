@@ -156,6 +156,95 @@ def test_recipe_rows_have_the_parts_columns(tmp_path, monkeypatch):
         fluxid=60, waveid=60000, fpiid=70, shift="auto")
 
 
+def test_calib1d_results_go_into_the_recipe_rows(tmp_path):
+    load = FakeLoad(tmp_path)
+    r1, r2 = rec(101, shift_method="fpi", fpiid=70), rec(102)
+    for f in stage2d.ap1d_files(load, 101):
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        fits.PrimaryHDU(header=fits.Header({"WSHIFT": "fpi", "WSHIFTOK": True,
+                                            "FPIFLUX": 64.5, "FPISKY": -0.012})).writeto(f)
+    res = {101: stage2d.calib1d_result(load, r1), 102: stage2d.calib1d_result(load, r2)}
+    assert res[102] is None
+    assert res[101]["shift_used"] == "fpi" and res[101]["shift_ok"] is True
+    assert res[101]["fpiflux"] == 64.5 and res[101]["fpisky"] == -0.012
+    assert res[101]["calibrated_time"]
+    rows = stage2d.recipe_rows(load, [r1, r2], "calib1d", results=res)
+    for k in stage2d.RECIPE_RESULT:
+        assert k in rows.colnames
+    assert rows["shift_used"][0] == "fpi" and rows["fpisky"][0] == pytest.approx(-0.012)
+    # no ap1D: NULL (masked) results
+    assert np.ma.is_masked(rows["fpisky"][1]) and np.ma.is_masked(rows["shift_used"][1])
+
+
+def _visit(plate, ims, sky=(), configid="7", designid="8", fieldid="9"):
+    return rr.Visit(index=0, plate=plate, plateid=str(plate), configid=configid, designid=designid,
+                    fieldid=fieldid, ims=list(ims), sky=list(sky), pluggroup=1, ownpluggroup=1)
+
+
+def test_visit_plans_from_the_recipes(tmp_path):
+    load = FakeLoad(tmp_path)
+    recs = [rec(101, plan="visit", psfid=50, fluxid=60, waveid=60000, fpiid=70, shift_method="fpi"),
+            rec(102, plan="visit", psfid=50, fluxid=60, waveid=60000, fpiid=70),
+            rec(103, plan="visit"),
+            rec(104, plan="sky", psfid=51, fluxid=61)]
+    visits = [_visit(28742, [101, 102, 103], sky=[104])]
+    have = lambda r: int(r.num) != 103          # 103 has no ap1D
+    out = stage2d.visit_plan_args(load, 60000, recs, visits, have_ap1d=have)
+    assert len(out) == 2
+    (vis, left), (sky, skyleft) = out
+    assert vis["ims"] == [101, 102] and left == [103]
+    assert vis["plate"] == 28742 and vis["psfid"] == 50 and vis["fluxid"] == 60
+    assert vis["waveid"] == "60000" and vis["fpi"] == "70" and vis["fps"] is True
+    assert vis["modelpsf"] is True and vis["force"] is True
+    assert (vis["configid"], vis["designid"], vis["fieldid"]) == ("7", "8", "9")
+    assert sky["sky"] is True and sky["ims"] == [104] and sky["psfid"] == 51 and "fpi" not in sky
+    # A visit with no ap1D at all gets no plan
+    out = stage2d.visit_plan_args(load, 60000, recs, visits, have_ap1d=lambda r: False)
+    assert out == []
+
+
+def test_write_visit_plans_loads_clean_names(tmp_path, monkeypatch):
+    """The plan names given to the database are the written files (no newline
+    from writing the .plans list), and a sky plan has its own name."""
+    stub = types.ModuleType("mpl_toolkits.axes_grid1.colorbar")
+    stub.colorbar = None
+    monkeypatch.setitem(sys.modules, "mpl_toolkits.axes_grid1.colorbar", stub)
+    from apogee_drp.plan import mkplan, apogeedrp
+    load = FakeLoad(tmp_path)
+    monkeypatch.setenv("APOGEE_REDUX", str(tmp_path / "redux"))
+    recs = [rec(101, plan="visit", psfid=50, fluxid=60), rec(102, plan="visit", psfid=50, fluxid=60),
+            rec(104, plan="sky", psfid=51, fluxid=61)]
+    visits = [_visit(28740, [101, 102], sky=[104]), ]
+
+    def fake_mkplan(ims, plate, mjd, psfid, fluxid, sky=False, **kw):
+        f = tmp_path / ("apPlan-%d-%d%s.yaml" % (plate, mjd, "sky" if sky else ""))
+        f.write_text("x")
+        return str(f)
+    loaded = []
+    monkeypatch.setattr(mkplan, "mkplan", fake_mkplan)
+    monkeypatch.setattr(apogeedrp, "dbload_plans", lambda pf, key: loaded.extend(pf))
+    monkeypatch.setattr(stage2d, "visit_plan_args",
+                        lambda *a, **k: [({"ims": [101, 102], "plate": 28740, "mjd": 61381, "psfid": 50,
+                                           "fluxid": 60}, []),
+                                         ({"ims": [104], "plate": 28740, "mjd": 61381, "psfid": 51,
+                                           "fluxid": 61, "sky": True}, [])])
+    pf = stage2d.write_visit_plans(load, 61381, pbskey="k", recipes=recs, visits=visits)
+    assert loaded == pf and all(os.path.exists(f) for f in loaded)
+    assert [os.path.basename(f) for f in pf] == ["apPlan-28740-61381.yaml", "apPlan-28740-61381sky.yaml"]
+    lst = (tmp_path / "redux" / load.apred / "log" / load.telescope[:3] / "plans" / "61381.plans").read_text()
+    assert lst.split() == pf
+
+
+def test_plate_era_plans_have_no_fps_keys(tmp_path):
+    load = FakeLoad(tmp_path)
+    recs = [rec(101, mjd=59000, plan="visit")]
+    out = stage2d.visit_plan_args(load, 59000, recs, [_visit(15009, [101], designid="None")],
+                                  have_ap1d=lambda r: True)
+    d = out[0][0]
+    assert d["fps"] is False and "modelpsf" not in d and "configid" not in d
+    assert "designid" not in d and d["fieldid"] == "9"
+
+
 def test_loadsteps_new_steps_and_old_names(monkeypatch):
     stub = types.ModuleType("mpl_toolkits.axes_grid1.colorbar")
     stub.colorbar = None
@@ -202,3 +291,15 @@ def test_night_recipes_reads_the_night_calibration_list(tmp_path, monkeypatch):
     assert (recipes, visits) == (["recipe"], ["visit"])
     assert seen["getcal"] == (str(tmp_path) + "/data/cal/apogee-n.par", 60000)
     assert seen["caldata"] == {"dark": 1}
+def test_qa_cal_and_dark_lists_from_the_recipe_record(tmp_path, monkeypatch):
+    stub = types.ModuleType("mpl_toolkits.axes_grid1.colorbar")
+    stub.colorbar = None
+    monkeypatch.setitem(sys.modules, "mpl_toolkits.axes_grid1.colorbar", stub)
+    qa = pytest.importorskip("apogee_drp.apred.qa")
+    load = FakeLoad(tmp_path)
+    assert qa.cal_dark_exposures(load, 60000) == (None, None)
+    recs = [rec(3, category="cal", exptype="QUARTZFLAT"), rec(4, category="cal", exptype="ARCLAMP"),
+            rec(2, category="dark", exptype="DARK", extract=False),
+            rec(74, category="bad", exptype="DARK", extract=False), rec(20)]
+    stage2d.save_recipes(load, 60000, recs, "calib1d")
+    assert qa.cal_dark_exposures(load, 60000) == ([3, 4], [2])
