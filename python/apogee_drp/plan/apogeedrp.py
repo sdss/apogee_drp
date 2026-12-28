@@ -2205,48 +2205,6 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
                     else:
                         logger.info('No '+os.path.basename(srcdir)+' .fits files')
                         
-        # Link all of the PSF files in the PSF library
-        psflibrary = False
-        if psflibrary:
-            for obs in ['apogee-n','apogee-s']:
-                logger.info('Creating symlinks for PSF library files '+obs)
-                tscope = {'apogee-n':'apo25m','apogee-s':'lco25m'}
-                sload = apload.ApLoad(apred=linkvers,telescope=tscope)
-                dload = apload.ApLoad(apred=apred,telescope=tscope)
-                dpsflibraryfile = os.environ['APOGEE_REDUX']+'/'+linkvers+'/monitor/'+obs+'DomeFlatTrace-all.fits'
-                qpsflibraryfile = os.environ['APOGEE_REDUX']+'/'+linkvers+'/monitor/'+obs+'QuartzFlatTrace-all.fits'
-                psfid = []
-                if os.path.exists(dpsflibraryfile):
-                    dpsf = Table.read(dpsflibraryfile)
-                    psfid = np.array(dpsf['PSFID'])
-                else:
-                    logger.info(dpsflibraryfile+' not found')
-                if os.path.exists(qpsflibraryfile):
-                    qpsf = Table.read(qpsflibraryfile)
-                    if len(psfid)==0:
-                        psfid = np.array(qpsf['PSFID'])
-                    else:
-                        psfid = np.hstack((psfid,np.array(qpsf['PSFID'])))
-                else:
-                    logger.info(qpsflibraryfile+' not found')
-                if len(psfid)==0:
-                    continue
-                # Loop over the files and link them
-                psfid = np.unique(psfid)
-                for i in range(len(psfid)):
-                    srcfile = sload.filename('PSF',num=psfid[i])
-                    destfile = dload.filename('PSF',num=psfid[i])
-                    for ch in chips:
-                        srcfile1 = srcfile.replace('PSF-','PSF-'+ch+'-')
-                        destfile1 = destfile.replace('PSF-','PSF-'+ch+'-')
-                        if os.path.exists(srcfile1):
-                            subprocess.run(['ln -s '+srcfile1+' '+destfile1],shell=True)
-                            srcfile1 = srcfile.replace('PSF-','EPSF-'+ch+'-')
-                            destfile1 = destfile.replace('PSF-','EPSF-'+ch+'-')
-                            subprocess.run(['ln -s '+srcfile1+' '+destfile1],shell=True)
-                            srcfile1 = sload.filename('ETrace',num=psfid[i]).replace('ETrace-','ETrace-'+ch+'-')
-                            destfile1 = load.filename('ETrace',num=psfid[i]).replace('ETrace-','ETrace-'+ch+'-')
-                            subprocess.run(['ln -s '+srcfile1+' '+destfile1],shell=True)
 
         return
 

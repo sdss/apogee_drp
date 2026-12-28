@@ -1119,7 +1119,7 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         if fps:
             objplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
                        'plate':plate, 'psfid':psf1, 'fluxid':flux1, 'ims':exp, 'fps':fps}
-            # Use PSF library during FPS era
+            # FPS era: the model PSF
             #   quartzflat PSFID is a "backup" 
             objplan['modelpsf'] = True
             if len(fpi)>0 and mjd>=59604:  # two-FPI fibers weren't used routinely until 59604
@@ -1154,7 +1154,7 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
                        'plate':plate, 'psfid':psf1, 'fluxid':flux1, 
                        'ims':sky, 'fps':fps, 'sky':True}
             if fps:
-                # Use PSF library during FPS era
+                # FPS era: the model PSF
                 #   quartzflat PSFID is a "backup" 
                 skyplan['modelpsf'] = True
                 skyplan['configid'] = str(expinfo['configid'][i])
@@ -1192,7 +1192,7 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         darkplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
                     'plate':0, 'psfid':0, 'fluxid':0, 'ims':dark, 'fps':fps, 'dark':True}
         if fps:
-            # Use PSF library during FPS era
+            # FPS era: the model PSF
             #   quartzflat PSFID is a "backup" 
             darkplan['modelpsf'] = True
             darkplan['configid'] = str(expinfo['configid'][i])
@@ -1221,7 +1221,7 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         if waveid:
             calplan['waveid'] = str(waveid)
         if fps:
-            # Use PSF library during FPS era
+            # FPS era: the model PSF
             #   quartzflat PSFID is a "backup" 
             calplan['modelpsf'] = True
             calplan['configid'] = str(expinfo['configid'][i])
@@ -1259,7 +1259,7 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         if waveid:
             extraplan['waveid'] = str(waveid)
         if fps:
-            # Use PSF library during FPS era
+            # FPS era: the model PSF
             #   quartzflat PSFID is a "backup"
             # We have switched to using modelpsf as the default
             extraplan['modelpsf'] = True
