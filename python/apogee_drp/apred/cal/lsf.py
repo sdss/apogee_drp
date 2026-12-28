@@ -1497,6 +1497,7 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                 )
                 # (optional) The LSF wing: the era table, or measured
                 wing_result = None
+                fallback_catalog = None
                 if wing != "free":
                     from ...utils.native_lsf import default_line_catalog, shared_wing as wing_of
                     table_wing, wing_type = wing_of(
@@ -1518,11 +1519,15 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                     joint_options.setdefault("wing_type", wing_type)
                     joint_options.setdefault("centred", True)
                     if line_catalog is None:
+                        # Clean list (no blends) for the fixed wing; the full
+                        # list where it leaves too few lines (single sky frames).
                         line_catalog = default_line_catalog(clean=True)
+                        fallback_catalog = default_line_catalog(clean=False)
                 # Fit, and write apLSF-<chip>-<id> and the diagnostics file
                 calibration = NativeLSFCalibration.fit(
                     inputs, fibers=fibers, degree=native_degree,
                     horder=native_horder, line_catalog=line_catalog,
+                    fallback_catalog=fallback_catalog,
                     min_snr=native_min_snr, on_error=on_error,
                     coordinate=native_coordinate,
                     degree_overrides=native_degree_overrides,
