@@ -507,3 +507,68 @@ def test_detector_without_coupling_has_no_refcorr_coupling(detector_environment)
     assert "refcorr_coupling" not in ap3d.read_calibrations(detector=output)
     with fits.open(output) as hdul:
         assert hdul[0].header["RNMETH"] == "fixed"
+
+
+def test_frame_mjd():
+    assert detector.frame_mjd(14380101) == 57000
+    assert detector.frame_mjd(58120074) == 61374
+
+
+@pytest.mark.parametrize("mjd, first_gain_c", [(56853, 1.531), (56900, 1.529), (57300, 1.418), (61000, 1.392)])
+def test_load_measured_gain_picks_epoch(mjd, first_gain_c):
+    mg = detector.load_measured_gain("apo25m", "c", mjd)
+    assert mg["mjd"][0] <= mjd <= mg["mjd"][1]
+    assert mg["gain"].shape == (4,) and mg["ipc"].shape == (4,)
+    assert mg["gain"][0] == pytest.approx(first_gain_c)
+    assert np.all((mg["ipc"] > 0.05) & (mg["ipc"] < 0.2))
+
+
+def test_load_measured_gain_table_is_complete():
+    """Every chip of every epoch has 4 gains, the APO epochs tile 55600-99999 without gaps."""
+    for obs in ("apo", "lco"):
+        for chip in "abc":
+            mg = detector.load_measured_gain(obs, chip, 61000)
+            assert np.all((mg["gain"] > 1.0) & (mg["gain"] < 4.0))
+    for mjd in range(55600, 61500, 7):
+        detector.load_measured_gain("apo", "a", mjd)
+    with pytest.raises(ValueError):
+        detector.load_measured_gain("apo", "a", 55000)
+
+
+def test_build_detector_measured_gain(detector_environment):
+    load, _ = detector_environment
+    detector.build_detector(57000003, telescope="lco25m", gain="measured", verbose=False)
+    for chip, output in zip("abc", load.product_files("detector", 57000003)):
+        mg = detector.load_measured_gain("lco", chip, detector.frame_mjd(57000003))
+        with fits.open(output) as hdul:
+            np.testing.assert_allclose(hdul["GAIN"].data, mg["gain"], rtol=1e-6)
+            rn_dn = detector.DETECTOR_CONSTANTS["lco"][1][chip]
+            np.testing.assert_allclose(hdul["READNOISE"].data, rn_dn * mg["gain"], rtol=1e-6)
+            hdr = hdul[0].header
+            assert hdr["GAINMETH"] == "measured"
+            assert hdr["GAINEPOC"] == "57000-99999"
+            assert hdr["GAINIPC1"] == pytest.approx(mg["ipc"][0], abs=1e-4)
+
+
+def test_build_detector_measured_gain_with_coupling(detector_environment):
+    load, _ = detector_environment
+    coupling = {"hp": np.full(4, 0.7), "mid": np.full(4, 0.1), "lo_ro": np.zeros((4, 3)),
+                "lo_left": np.zeros((4, 3)), "lo_right": np.zeros((4, 3)),
+                "band_edges_hz": [1.0, 10.0], "row_time_s": 0.0052, "width": 32}
+
+    def measure(darks, chip, **kwargs):
+        return {"coupling": coupling, "rn_utr": np.array([5.0, 5.5, 6.0, 6.5]),
+                "rn_cds": np.array([4.0, 4.0, 4.0, 4.0]), "nslope": 45}
+
+    detector.build_detector(13390003, telescope="apo25m", gain="measured", mjd=57300,
+                            coupling_darks=[1, 2], coupling_function=measure, verbose=False)
+    out_c = load.product_files("detector", 13390003)[2]
+    mg = detector.load_measured_gain("apo", "c", 57300)
+    with fits.open(out_c) as hdul:
+        np.testing.assert_allclose(hdul["READNOISE"].data, np.array([5.0, 5.5, 6.0, 6.5]) * mg["gain"], rtol=1e-6)
+        assert hdul[0].header["GAINMJD"] == 57300
+
+
+def test_build_detector_rejects_unknown_gain_mode(detector_environment):
+    with pytest.raises(ValueError, match="gain must be"):
+        detector.build_detector(400, gain="guess", verbose=False)

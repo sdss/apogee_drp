@@ -1,0 +1,144 @@
+#!/usr/bin/env python
+"""Build the measured per-amplifier gain table (data/cal/detector_gain.yml) from raw frames.
+
+The inputs file (data/cal/detector_gain_inputs.yml) lists, per observatory, the flats for the
+ramp linearity and, per gain epoch, the nights with their flats and darks.  Steps:
+
+    mkgaintable --inputs IN --linearity apo --cache DIR      # per-amp b, c (one per site)
+    mkgaintable --inputs IN --night apo 57000 --cache DIR    # gains of one night (all chips)
+    mkgaintable --inputs IN --combine --cache DIR -o OUT     # epoch means -> table
+    mkgaintable --inputs IN --all --cache DIR -o OUT         # everything, serially
+
+--night computes the site's linearity first if it is not in the cache.  Run the nights in
+parallel (one Slurm task each, about 1-2 hours and 40 GB per night), then --combine.
+"""
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+import yaml
+
+from apogee_drp.apred.cal.detector import measure_gain, measure_ramp_linearity
+
+CHIPS = "abc"
+
+
+def lin_file(cache, site):
+    return os.path.join(cache, f"gainlin_{site}.json")
+
+
+def night_file(cache, site, mjd):
+    return os.path.join(cache, f"gainnight_{site}_{mjd}.json")
+
+
+def do_linearity(cfg, site, cache, apred, verbose):
+    s = cfg["sites"][site]
+    out = {}
+    for chip in CHIPS:
+        lin = measure_ramp_linearity(s["linearity"]["flats"], chip, apred=apred,
+                                     telescope=s["telescope"], bpmid=s.get("bpmid"))
+        out[chip] = {str(a): v for a, v in lin.items()}
+        if verbose:
+            print(site, "linearity", chip, json.dumps(out[chip]), flush=True)
+    json.dump(dict(site=site, source=s["linearity"], amps=out), open(lin_file(cache, site), "w"), indent=1)
+    return out
+
+
+def get_linearity(cfg, site, cache, apred, verbose):
+    f = lin_file(cache, site)
+    if os.path.exists(f):
+        return json.load(open(f))["amps"]
+    return do_linearity(cfg, site, cache, apred, verbose)
+
+
+def find_night(cfg, site, mjd):
+    for e in cfg["sites"][site]["epochs"]:
+        for n in e["nights"]:
+            if int(n["mjd"]) == int(mjd):
+                return n
+    raise SystemExit(f"night {site} {mjd} is not in the inputs file")
+
+
+def do_night(cfg, site, mjd, cache, apred, verbose):
+    s = cfg["sites"][site]
+    n = find_night(cfg, site, mjd)
+    lin = get_linearity(cfg, site, cache, apred, verbose)
+    out = {}
+    for chip in CHIPS:
+        la = {int(a): v for a, v in lin[chip].items()}
+        r = measure_gain(n["flats"], n["darks"], chip, apred=apred, telescope=s["telescope"],
+                         bpmid=s.get("bpmid"), kmin=cfg.get("kmin", 10), linearity=la,
+                         qmax=cfg.get("qmax", 16000.0), verbose=verbose)
+        out[chip] = dict(amps=r["amps"], per_flat={str(k): v for k, v in r["per_flat"].items()},
+                         nread=r["nread"], kmin=r["kmin"])
+        if verbose:
+            print(site, mjd, chip, [round(a["g_conv"], 4) for a in r["amps"]], flush=True)
+    json.dump(dict(site=site, mjd=int(mjd), night=n, chips=out), open(night_file(cache, site, mjd), "w"), indent=1)
+
+
+def fmt(v):
+    return "[" + ", ".join("%.3f" % x for x in v) + "]"
+
+
+def do_combine(cfg, cache, output, inputs):
+    lines = ["description: >-",
+             "  Measured per-amplifier conversion gain (electrons/ADU, IPC-free: variance plus the 8",
+             "  neighbour covariances) from second differences of internal-flat ramps, reads >= %d," % cfg.get("kmin", 10),
+             "  linearity-corrected; per observatory, epoch (MJD range, inclusive) and chip, amps 1-4.",
+             "  ipc = variance gain / conversion gain - 1.  spread = night-to-night rms / mean.",
+             "  Built by bin/mkgaintable from %s (frame lists there)." % os.path.basename(inputs),
+             "  See MASTERCAL_REPORT sections 11-11b.  Used by build_detector(gain=\"measured\").",
+             "sites:"]
+    for site, s in cfg["sites"].items():
+        lines.append(f"  {site}:")
+        for e in s["epochs"]:
+            nights = [json.load(open(night_file(cache, site, n["mjd"]))) for n in e["nights"]]
+            lines += [f"  - mjd: [{e['mjd'][0]}, {e['mjd'][1]}]", f"    note: {e['note']}",
+                      f"    nights: [{', '.join(str(n['mjd']) for n in e['nights'])}]",
+                      f"    systematic: {e.get('systematic', 0.0)}"]
+            for chip in CHIPS:
+                g = np.array([[a["g_conv"] for a in n["chips"][chip]["amps"]] for n in nights])
+                ipc = np.array([[a["ipc"] for a in n["chips"][chip]["amps"]] for n in nights])
+                gm = g.mean(0)
+                sp = g.std(0) / gm if len(nights) > 1 else np.zeros(4)
+                lines += [f"    {chip}:", f"      gain: {fmt(gm)}", f"      ipc: {fmt(ipc.mean(0))}",
+                          f"      spread: {fmt(sp)}"]
+    open(output, "w").write("\n".join(lines) + "\n")
+    print("wrote", output)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="mkgaintable", description=__doc__.split("\n")[1])
+    p.add_argument("--inputs", required=True, help="detector_gain_inputs.yml")
+    p.add_argument("--cache", default=".", help="directory for per-site and per-night results")
+    p.add_argument("--apred", default="daily")
+    p.add_argument("--linearity", metavar="SITE")
+    p.add_argument("--night", nargs=2, metavar=("SITE", "MJD"))
+    p.add_argument("--combine", action="store_true")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("-o", "--output", default="detector_gain.yml")
+    p.add_argument("-q", "--quiet", action="store_true")
+    a = p.parse_args(argv)
+    cfg = yaml.safe_load(open(a.inputs))
+    os.makedirs(a.cache, exist_ok=True)
+    verbose = not a.quiet
+    if a.linearity:
+        do_linearity(cfg, a.linearity, a.cache, a.apred, verbose)
+    if a.night:
+        do_night(cfg, a.night[0], a.night[1], a.cache, a.apred, verbose)
+    if a.all:
+        for site, s in cfg["sites"].items():
+            for e in s["epochs"]:
+                for n in e["nights"]:
+                    if not os.path.exists(night_file(a.cache, site, n["mjd"])):
+                        do_night(cfg, site, n["mjd"], a.cache, a.apred, verbose)
+    if a.combine or a.all:
+        do_combine(cfg, a.cache, a.output, a.inputs)
+    if not (a.linearity or a.night or a.combine or a.all):
+        p.error("nothing to do: give --linearity, --night, --combine or --all")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

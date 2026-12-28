@@ -21,10 +21,13 @@ What :func:`build_detector` does
       (:func:`fit_linearity`).
 
    Without one, the correction is 1 (no correction).
-2. The gain and read noise are fixed values per observatory and chip
-   (``DETECTOR_CONSTANTS``), as in mkdet.pro: they are not measured here.
-3. Writes apDetector-<chip>-<id> with the same values for all four
-   channels.
+2. The gain and read noise: by default (``gain="fixed"``) fixed values per
+   observatory and chip (``DETECTOR_CONSTANTS``), as in mkdet.pro.  With
+   ``gain="measured"`` the gain is the measured per-amplifier value from
+   ``data/cal/detector_gain.yml`` (:func:`load_measured_gain`; built by
+   ``bin/mkgaintable`` with :mod:`.gain`).
+3. Writes apDetector-<chip>-<id> (same values for all four channels with
+   the fixed gain; per-channel gains with the measured one).
 
 The module also has the detector tools that are not part of the build:
 :func:`aplincorr` (the IDL ``aplincorr`` linearity correction of one row),
@@ -53,7 +56,8 @@ from ...datamodel.calibration import Detector
 from ...utils import apload, apzip, lock, numerics, utils
 from .utils import file_build_lock, product_build_lock
 
-__all__ = ["LINEARITY_DTYPE", "aplincorr", "build_detector", "measure_reference_coupling",
+__all__ = ["LINEARITY_DTYPE", "aplincorr", "build_detector", "load_measured_gain",
+           "measure_gain", "measure_ramp_linearity", "measure_reference_coupling",
            "fit_linearity", "fowler_sample", "getrn", "measure_linearity",
            "noise", "rnhtml", "sample_linearity"]
 
@@ -70,6 +74,44 @@ LINEARITY_DTYPE = np.dtype([
 #  as in mkdet.pro
 DETECTOR_CONSTANTS = {"apo": (1.9, {"a":13.0, "b":11.0, "c":10.0}),
                       "lco": (3.0, {"a":7.0, "b":8.0, "c":4.0})}
+
+DETECTOR_GAIN_FILE = Path(__file__).resolve().parents[4] / "data" / "cal" / "detector_gain.yml"
+
+
+def frame_mjd(frameid: int) -> int:
+    """MJD of an APOGEE exposure number (its first digits count days from MJD 55562)."""
+    return int(frameid) // 10000 + 55562
+
+
+def load_measured_gain(observatory: str, chip: str, mjd: int,
+                       path: str | Path | None = None) -> dict:
+    """Measured per-amplifier conversion gain of one chip at one MJD.
+
+    The table (``data/cal/detector_gain.yml``) holds, per observatory, epochs
+    bounded by hardware changes (MJD ranges, inclusive) and, per chip, the
+    conversion gain of amps 1-4 in electrons/ADU (IPC-free: from the variance
+    plus the neighbour covariances of second differences of internal-flat
+    ramps, linearity-corrected), the IPC factor ``ipc`` (variance gain /
+    conversion gain - 1), the night-to-night ``spread`` and the epoch's
+    ``systematic`` uncertainty (fractional).
+
+    Returns a dict with ``gain``, ``ipc``, ``spread`` (float arrays of 4),
+    ``systematic``, ``mjd`` ([start, end]), ``note`` and ``nights``.
+    Raises ``ValueError`` if no epoch covers ``mjd``.
+    """
+    import yaml
+    obs = {"apo": "apo", "lco": "lco"}[observatory[:3].lower()]
+    with open(path or DETECTOR_GAIN_FILE) as fh:
+        table = yaml.safe_load(fh)
+    for epoch in table["sites"][obs]:
+        lo, hi = epoch["mjd"]
+        if lo <= int(mjd) <= hi:
+            c = epoch[chip]
+            return {"gain": np.asarray(c["gain"], float), "ipc": np.asarray(c["ipc"], float),
+                    "spread": np.asarray(c.get("spread", [0.0] * 4), float),
+                    "systematic": float(epoch.get("systematic", 0.0)), "mjd": [lo, hi],
+                    "note": str(epoch.get("note", "")), "nights": list(epoch.get("nights", []))}
+    raise ValueError(f"no measured gain for {obs} at MJD {mjd}")
 
 def sample_linearity(cube: np.ndarray, chip: int, *, nskip: int = 4,
                      reference_counts: float = 3000.0) -> np.ndarray:
@@ -397,6 +439,86 @@ def measure_reference_coupling(darks: Sequence[int], chip: str, *, apred: str = 
     return {"coupling": coupling, "rn_utr": rn_utr, "rn_cds": rn_cds, "nslope": n}
 
 
+def _corrected_ramp_loader(load, chip, *, apred, unlock, ramp_loader=None, maxread=None):
+    """Loader returning a raw ramp reference-corrected with the fitted coupling table."""
+    from ..ap3d import load_reference_coupling, reference_correct
+    loader = ramp_loader or (lambda f: _load_dark_ramp(f, apred=apred, unlock=unlock))
+    coupling = load_reference_coupling(load.telescope[:3], chip)
+
+    def get(num):
+        cube, header = loader(load.filename("R", num=int(num), chip=chip))
+        if maxread is not None:
+            cube = cube[:maxread]
+        out, *_ = reference_correct(np.asarray(cube), fits.Header(header), method="fitted",
+                                    coupling=coupling)
+        return out
+    return get
+
+
+def _bpm_good(load, chip, bpmid):
+    if not bpmid:
+        return np.ones((2048, 2048), bool)
+    return fits.getdata(load.filename("BPM", num=int(bpmid), chip=chip)) == 0
+
+
+def measure_ramp_linearity(flats: Sequence[int], chip: str, *, apred: str = "daily",
+                           telescope: str = "apo25m", bpmid: int | None = None,
+                           unlock: bool = False, ramp_loader: Callable | None = None) -> dict:
+    """Per-amp nonlinearity ``b, c`` (``S = Q (1 + bQ + cQ^2)``) of one chip from internal-flat
+    ramps, with the lamp drift fitted per frame and read (see :mod:`.gain`).
+
+    Returns ``{amp (0-3): {"b": ..., "c": ...}}``."""
+    from .gain import fit_ramp_linearity, linearity_rows
+    load = apload.ApLoad(apred=apred, telescope=telescope)
+    get = _corrected_ramp_loader(load, chip, apred=apred, unlock=unlock, ramp_loader=ramp_loader)
+    good = _bpm_good(load, chip, bpmid)
+    rows = np.concatenate([linearity_rows(get(n), good, frame=i) for i, n in enumerate(flats)])
+    return fit_ramp_linearity(rows)
+
+
+def measure_gain(flats: Sequence[int], darks: Sequence[int], chip: str, *, apred: str = "daily",
+                 telescope: str = "apo25m", bpmid: int | None = None, kmin: int = 10,
+                 linearity: dict | None = None, qmax: float = 16000.0, unlock: bool = False,
+                 verbose: bool = False, ramp_loader: Callable | None = None) -> dict:
+    """Per-amp conversion gain, variance gain and IPC factor of one chip from one night.
+
+    ``flats``: internal-flat exposures (not the first of a sequence); ``darks``: dark ramps
+    with at least as many reads, same night.  ``linearity``: output of
+    :func:`measure_ramp_linearity` (None: no correction).  Reads from ``kmin`` on are used.
+    See :mod:`.gain` for the method.
+
+    Returns ``{"amps": [dict(g_conv, g_var, ipc, icpt_conv, n) x 4],
+    "per_flat": {frame: [g_conv x 4]}, "nread": int, "kmin": int}``.
+    """
+    from .gain import amp_points, fit_gain, second_difference_sums
+    load = apload.ApLoad(apred=apred, telescope=telescope)
+    good = _bpm_good(load, chip, bpmid)
+    get = _corrected_ramp_loader(load, chip, apred=apred, unlock=unlock, ramp_loader=ramp_loader)
+    rows, nread, mmax = [], None, 9
+    for n in flats:
+        cube = get(n)
+        nread = cube.shape[0] if nread is None else min(nread, cube.shape[0])
+        mmax = min(9, (nread - kmin - 1) // 2)
+        rows += second_difference_sums(cube, good, flat=True, kmin=kmin, mmax=mmax, label=int(n))
+        if verbose:
+            print(f"  gain sums: flat {n}, chip {chip}")
+        del cube
+    getd = _corrected_ramp_loader(load, chip, apred=apred, unlock=unlock, ramp_loader=ramp_loader,
+                                  maxread=nread)
+    drows = []
+    for n in darks:
+        drows += second_difference_sums(getd(n), good, flat=False, kmin=kmin, mmax=mmax, label=int(n))
+    lin = linearity or {}
+    amps, per_flat = [], {int(n): [] for n in flats}
+    for a in range(4):
+        la = (lin[a]["b"], lin[a]["c"]) if a in lin else None
+        amps.append(fit_gain(*amp_points(rows, drows, a, qmax=qmax), linearity=la))
+        for n in flats:
+            sel = [r for r in rows if r["frame"] == int(n)]
+            per_flat[int(n)].append(fit_gain(*amp_points(sel, drows, a, qmax=qmax), linearity=la)["g_conv"])
+    return {"amps": amps, "per_flat": per_flat, "nread": int(nread), "kmin": int(kmin)}
+
+
 def build_detector(detid: int, *, linid: int | None = None,
                    apred: str = "daily", telescope: str = "apo25m",
                    unlock: bool = False, clobber: bool = False,
@@ -405,6 +527,8 @@ def build_detector(detid: int, *, linid: int | None = None,
                    coupling_darks: Sequence[int] | None = None,
                    bpmid: int | None = None,
                    coupling_function: Callable[..., dict] = measure_reference_coupling,
+                   gain: str = "fixed",
+                   mjd: int | None = None,
                    ) -> None:
     """Build the APOGEE detector calibration (apDetector) files.
 
@@ -414,7 +538,7 @@ def build_detector(detid: int, *, linid: int | None = None,
 
     The apDetector file gives ap3d the gain, read noise and linearity
     correction of each of the 4 readout channels (512 columns each) of a
-    chip.  Gain and read noise are fixed values, not measured:
+    chip.  By default gain and read noise are fixed values, not measured:
 
     ======  =========  ==================================
     Site    Gain       Read noise (counts), chips a/b/c
@@ -422,6 +546,13 @@ def build_detector(detid: int, *, linid: int | None = None,
     APO     1.9 e-/DN  13, 11, 10
     LCO     3.0 e-/DN  7, 8, 4
     ======  =========  ==================================
+
+    With ``gain="measured"`` the gain is instead the measured per-amplifier
+    conversion gain for the detector's epoch, from ``data/cal/detector_gain.yml``
+    (:func:`load_measured_gain`).  It is the IPC-free gain, right for turning
+    counts into electrons and for the noise of extracted spectra; the IPC
+    factor is recorded in the header (``GAINIPC1``-``4``), so the variance gain
+    of a single pixel is ``GAIN * (1 + GAINIPCn)``.
 
     With ``coupling_darks`` the read noise is instead measured, per channel,
     from those dark ramps after the fitted reference correction, and the
@@ -432,7 +563,7 @@ def build_detector(detid: int, *, linid: int | None = None,
     the correlated (1/f) part as it affects a science ramp; the white
     single-read value is recorded in the header (``RNCDS1``-``4``).
 
-    The read noise is stored in electrons (counts x gain).  The linearity
+    The read noise is stored in electrons (counts x gain, with the gain in use).  The linearity
     coefficients are measured from exposure ``linid`` with
     :func:`measure_linearity` if it is given, and are otherwise
     [1, 0, 0] (no correction).  The same values are used for all 4
@@ -470,6 +601,12 @@ def build_detector(detid: int, *, linid: int | None = None,
         BPM calibration ID used to mask bad pixels in those measurements.
     coupling_function : callable, optional, keyword-only
         Signature of :func:`measure_reference_coupling`.  For tests.
+    gain : {"fixed", "measured"}, optional, keyword-only
+        ``"fixed"`` (default): one gain per site (above).  ``"measured"``:
+        per-amplifier gains from the measured-gain table.
+    mjd : int, optional, keyword-only
+        MJD that picks the measured-gain epoch.  Default: the MJD of exposure
+        ``detid``.
 
     Returns
     -------
@@ -523,14 +660,30 @@ def build_detector(detid: int, *, linid: int | None = None,
                 clobber=clobber, verbose=verbose), dtype=float)
         linearity = np.tile(coefficients[:, np.newaxis], (1, 4)).astype(np.float32)
         
-        # 2. The fixed gain and read noise of this observatory
+        # 2. The gain and read noise of this observatory (fixed constants,
+        #    or the measured per-amplifier gains with gain="measured")
+        if gain not in ("fixed", "measured"):
+            raise ValueError(f"gain must be 'fixed' or 'measured', not {gain!r}")
         gain_value, read_noise_dn = DETECTOR_CONSTANTS[telescope[:3]]
         gain_value = np.float32(gain_value)
+        gain_mjd = frame_mjd(detid) if mjd is None else int(mjd)
         # 3. Write each chip: read noise in electrons, for all 4 channels
         for chip_name, output in outputs.items():
-            gain = np.full(4, gain_value, dtype=np.float32)
             header = fits.Header()
             header["EXTEND"] = True
+            if gain == "measured":
+                mg = load_measured_gain(telescope, chip_name, gain_mjd)
+                gains = mg["gain"].astype(np.float32)
+                header["GAINMETH"] = ("measured", "per-amp conversion gain, detector_gain.yml")
+                header["GAINMJD"] = (gain_mjd, "MJD used to pick the gain epoch")
+                header["GAINEPOC"] = (f"{mg['mjd'][0]}-{mg['mjd'][1]}", "MJD range of the gain epoch")
+                header["GAINSYS"] = (mg["systematic"], "fractional systematic uncertainty of GAIN")
+                for a in range(4):
+                    header[f"GAINIPC{a + 1}"] = (float(round(mg["ipc"][a], 4)),
+                                                 f"IPC factor (var gain/GAIN - 1), output {a + 1}")
+            else:
+                gains = np.full(4, gain_value, dtype=np.float32)
+                header["GAINMETH"] = ("fixed", "one gain per site")
             refcoupling = None
             if coupling_darks:
                 from .refcoupling import coupling_table
@@ -539,7 +692,7 @@ def build_detector(detid: int, *, linid: int | None = None,
                 meas = coupling_function(list(coupling_darks), chip_name, apred=apred,
                                          telescope=telescope, bpmid=bpmid, unlock=unlock,
                                          verbose=verbose)
-                read_noise = (np.asarray(meas["rn_utr"], np.float32) * gain).astype(np.float32)
+                read_noise = (np.asarray(meas["rn_utr"], np.float32) * gains).astype(np.float32)
                 refcoupling = coupling_table(meas["coupling"])
                 header["RNMETH"] = ("measured", "read noise measured from darks, fitted refcorr")
                 header["RNNREAD"] = (int(meas["nslope"]), "reads of the UTR slope defining READNOISE")
@@ -551,11 +704,10 @@ def build_detector(detid: int, *, linid: int | None = None,
                 header["REFCDRK"] = (",".join(str(int(d)) for d in coupling_darks)[:68],
                                      "darks used for REFCOUPLING")
             else:
-                read_noise_value = ( np.float32(read_noise_dn[chip_name]) * gain_value)
-                read_noise = np.full(4, read_noise_value,dtype=np.float32)
+                read_noise = (np.float32(read_noise_dn[chip_name]) * gains).astype(np.float32)
                 header["RNMETH"] = ("fixed", "read noise from fixed per-chip constants")
 
-            dm.write_files(Detector(readnoise=read_noise, gain=gain,
+            dm.write_files(Detector(readnoise=read_noise, gain=gains,
                                     linearity=linearity, refcoupling=refcoupling,
                                     header=header),
                            "Detector", output)
