@@ -259,6 +259,32 @@ def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=Fal
         print(wfile+' wavelength calibration file already exists')
 
 
+# Header cards of the arc kept in its apLines file (wavecal reads them when
+#  the arc's extraction is not on disk, as for a builder's private extraction)
+LINES_HEADER_CARDS = ('LAMPUNE', 'LAMPTHAR', 'DITHPIX', 'EXPTYPE', 'MJD-OBS', 'DATE-OBS', 'NREAD')
+
+
+def write_lines(linesfile, linestr, header=None):
+    """Write an apLines file: the measured lines in HDU 1 and, in HDU 0,
+    the arc's LINES_HEADER_CARDS (from ``header``)."""
+    h0 = fits.Header()
+    if header is not None:
+        for k in LINES_HEADER_CARDS:
+            if k in header:
+                h0[k] = header[k]
+    fits.HDUList([fits.PrimaryHDU(header=h0),
+                  fits.BinTableHDU(Table(linestr).as_array())]).writeto(linesfile, overwrite=True)
+
+
+def lines_header_frame(linesfile):
+    """A stand-in frame (as ``ApLoad.ap1D`` gives, chip a only) holding the
+    apLines file's header cards, or 0 if the file does not have them."""
+    h0 = fits.getheader(linesfile, 0)
+    if 'DITHPIX' not in h0 or ('LAMPUNE' not in h0 and 'LAMPTHAR' not in h0):
+        return 0
+    return {'a': fits.HDUList([fits.PrimaryHDU(header=h0)])}
+
+
 @_single_thread_blas
 def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npoly=4,reject=3,
             plot=False,hard=True,verbose=False,clobber=False,init=False,nofit=False,test=False,
@@ -426,6 +452,10 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
         # The unfluxed extraction: the given files, else the ap1X, else the ap1D
         from .cal.extraction import uncalibrated_frame
         frame = uncalibrated_frame(load,num,None if spectra is None else spectra.get(int(num)))
+        if frame==0 and os.path.exists(linesfile) and not clobber:
+            # A builder's private extraction is gone, but its apLines file
+            #  keeps the header cards needed here (lamp type, dither)
+            frame = lines_header_frame(linesfile)
         if frame==0:
             print(load.filename('1D',num=num)+' NOT FOUND')
             continue
@@ -461,7 +491,7 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
                 print('Finding lines: {:08d}'.format(num))
                 try:
                     flinestr = findlines(frame,rows,waves,arclines,verbose=verbose,estsig=1,plot=plot)
-                    Table(flinestr).write(linesfile,overwrite=True)
+                    write_lines(linesfile,flinestr,frame['a'][0].header)
                 except KeyboardInterrupt: 
                     raise
                 except:
