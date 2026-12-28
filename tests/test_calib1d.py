@@ -16,6 +16,8 @@ What is tested:
      ap1X;
    - a failed sky fit: unshifted wavelengths and WSHIFTOK = F (rule 2);
    - FPI shift: each chip gets its own FPITABLE and fpi1dwavecal's cards;
+   - the FPI - sky check (FPISKY): the sky fit on the same frame, compared
+     with the FPI wavelengths, which stay in the ap1D;
    - a second run gives the same file (from the base calibration only).
 4. ap2d.extract: a missing input is reported, not built; an up-to-date
    ap1X is skipped; a new extraction key re-extracts and deletes the
@@ -280,6 +282,57 @@ def test_run_fpi_shift(load, tmp_path, monkeypatch):
             assert h["FPIFILE"] == h["WAVEFILE"] == "/cal/apWaveFPI-61381-58190010.fits"
             assert list(h["HISTORY"])[-1] == "Added wavelengths from FPI cal, fpiid: 58190010"
             assert h["WSHIFT"] == "fpi" and "FPIFLUX" in h
+
+
+def test_run_fpi_shift_checks_against_sky(load, tmp_path, monkeypatch):
+    # FPI wavelengths = the base solution offset by +0.05 km/s; the sky
+    #   fit finds no shift, so FPI - sky = 0.05 km/s.  The ap1D keeps the
+    #   FPI wavelengths.
+    xfiles, fluxcal = _write_ap1x(load)
+    _write_flux(load, 58190015, fluxcal)
+    monkeypatch.setattr(calib1d, "wave_solution", lambda waveid, load: _wavesol(tmp_path))
+    base = wave.save_apWave(_wavesol(tmp_path)[2], npoly=4)
+    fres = _fpi_result()
+    fres["waves"] = np.array([base[i][2].data * (1 + 0.05 / calib1d.CLIGHT) for i in range(3)])
+    monkeypatch.setattr(calib1d, "fpi_solution",
+                        lambda fpiid, load: {"file": "/cal/apWaveFPI-61381-58190010.fits"})
+    monkeypatch.setattr(fpi, "fpishift", lambda frame, fpiwave, **kw: fres)
+    calls = []
+
+    def fake_skyshift(frame, skyrows, waves, skylines, **kw):
+        calls.append(skyrows)
+        return {"ok": True, "w": np.zeros(4), "linestr": None, "use": None}
+
+    monkeypatch.setattr(wave, "skyshift", fake_skyshift)
+    monkeypatch.setattr(calib1d, "skylines", lambda: None)
+    recipe = {"mjd": 61381, "fluxid": 58190015, "waveid": 61381, "fpiid": 58190010,
+              "shift_method": "fpi"}
+    res = calib1d.run(NUM, load, recipe, skyrows=np.arange(10))
+    assert len(calls) == 1 and res["shift_used"] == "fpi"
+    assert res["fpisky"] == pytest.approx(0.05, abs=1e-6)
+    # (chip a of the toy solution has no positive wavelengths: no value)
+    vals = [v for v in res["fpisky_chips"] if v is not None]
+    assert len(vals) == 2 and all(v == pytest.approx(0.05, abs=1e-6) for v in vals)
+    for ichip, f in enumerate(res["files"]):
+        with fits.open(f) as hdul:
+            np.testing.assert_array_equal(hdul[4].data, fres["waves"][ichip].astype(hdul[4].data.dtype))
+            h = hdul[0].header
+            assert h["FPISKY"] == pytest.approx(0.05, abs=1e-5)
+            assert h["FPISKYB"] == pytest.approx(0.05, abs=1e-5) and "FPISKYA" not in h
+    # Without the check, or a failed sky fit: no FPISKY
+    res = calib1d.run(NUM, load, recipe, skyrows=np.arange(10), fpicheck=False)
+    assert res["fpisky"] is None and len(calls) == 1
+    assert "FPISKY" not in fits.getheader(res["files"][0])
+    monkeypatch.setattr(wave, "skyshift", lambda *a, **k: {"ok": False, "w": None})
+    res = calib1d.run(NUM, load, recipe, skyrows=np.arange(10))
+    assert res["fpisky"] is None and res["shift_used"] == "fpi"
+
+
+def test_wave_difference():
+    w = np.full((3, 64), 16000.0)
+    assert calib1d.wave_difference(w * (1 + 1 / calib1d.CLIGHT), w) == pytest.approx(1.0)
+    bad = w.copy(); bad[:] = np.nan
+    assert calib1d.wave_difference(bad, w) is None
 
 
 def test_run_twice_gives_the_same_file(load, tmp_path, monkeypatch):
