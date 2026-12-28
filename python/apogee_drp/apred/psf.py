@@ -1482,7 +1482,8 @@ def loadepsf(filename):
     Parameters
     ----------
     filename : str or pathlib.Path
-        EPSF FITS filename.
+        EPSF FITS filename, or a merged PSF file (:mod:`.psffile`; its
+        ``cent`` is the trace polynomial evaluated at every column).
 
     Returns
     -------
@@ -1491,6 +1492,10 @@ def loadepsf(filename):
         ``lo``, ``hi``, and ``img`` and includes ``cent`` when present.
     """
     filename = str(filename)
+    # The merged PSF file (apred/psffile.py) holds the same profiles
+    from . import psffile
+    if psffile.is_merged(filename):
+        return psffile.read_psf_file(filename).epsf()
 
     with fits.open(filename, memmap=False) as hdus:
         ntrace = int(hdus[0].header.get("NTRACE", len(hdus) - 1))

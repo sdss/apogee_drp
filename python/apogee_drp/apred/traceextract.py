@@ -98,7 +98,8 @@ def read_psf_calibration(filename):
     Parameters
     ----------
     filename : str
-        The apPSF-[abc]-ID8.fits file of one chip.
+        The apPSF-[abc]-ID8.fits file of one chip, old or merged layout
+        (:mod:`.psffile`).
 
     Returns
     -------
@@ -118,6 +119,13 @@ def read_psf_calibration(filename):
     >>> psfcal = read_psf_calibration('apPSF-a-41530011.fits')
     >>> psfcal['trace']['coef'][0]
     """
+    # The merged PSF file (apred/psffile.py): the same pieces, with the PSF
+    # image summed from the stored profiles
+    from . import psffile
+    if psffile.is_merged(filename):
+        p = psffile.read_psf_file(filename)
+        return {'header': p.header, 'trace': p.trace, 'image': p.image(),
+                'traceset': p.traceset, 'widthset': p.widthset}
     with fits.open(filename) as hdul:
         header = hdul[0].header.copy()
         # 1. TRACE table (HDU 1)
@@ -932,7 +940,8 @@ def _extract_row(fimage, invvar, xcen, sigma, mask, proftype=1, wfixed=(1,),
 
 def gaussfit_extract(chip, xsol, sigma, proftype=1, wfixed=(1,), npoly=0,
                      highrej=7, lowrej=10, maxiter=20, reject=(0.1, 0.6, 0.6),
-                     relative=True, nband=1, verbose=False):
+                     relative=True, nband=1, verbose=False, goodmask=None,
+                     return_ans=False):
     """
     Extraction by fitting Gaussian(-like) profiles to every column
     (extraction type 3; ``ap_extract_image`` + idlspec2d ``extract_row``).
@@ -966,6 +975,13 @@ def gaussfit_extract(chip, xsol, sigma, proftype=1, wfixed=(1,), npoly=0,
         term].  Default [0.1, 0.6, 0.6] as ap2dproc.
     relative : bool, optional
         Scale the rejection threshold by the reduced chi.  Default True.
+    goodmask : numpy array, optional
+        Good-pixel mask [ny, nx] (1 good, 0 bad) to use instead of the one
+        made from ``chip['mask']`` (the IDL ``mask=`` argument).  IDL
+        ``apmkpsf`` passes ``1-(mask eq 1 or mask eq 8)``.
+    return_ans : bool, optional
+        Also return the fit coefficients of every column (IDL
+        ``ansimage``).  Default False.
 
     Returns
     -------
@@ -974,6 +990,11 @@ def gaussfit_extract(chip, xsol, sigma, proftype=1, wfixed=(1,), npoly=0,
         each [nx, ntrace]; reference pixel columns (0-3, 2040-2047) bad.
     model : numpy array
         The 2D model image [ny, nx].
+    ansimage : numpy array
+        Only with ``return_ans``: the coefficients [ntrace*ncoeff + npoly,
+        nx] of each column, trace ``i``'s terms at ``i*ncoeff ...``; zero
+        for the columns that are not fit.  :func:`~apogee_drp.apred.cal.
+        psfwidth.fit_flat_width` uses the width terms.
 
     Examples
     --------
@@ -991,8 +1012,11 @@ def gaussfit_extract(chip, xsol, sigma, proftype=1, wfixed=(1,), npoly=0,
     #    unfixable pixels are masked: bits 1, 4 and 8)
     with np.errstate(divide='ignore'):
         ivar = (np.float32(1.0)/err**2).astype(np.float32)
-    m = np.asarray(chip['mask']).astype(np.int64)
-    mask = (1 - (((m & 1) == 1) | ((m & 4) == 4) | ((m & 8) == 8))).astype(np.uint8)
+    if goodmask is None:
+        m = np.asarray(chip['mask']).astype(np.int64)
+        mask = (1 - (((m & 1) == 1) | ((m & 4) == 4) | ((m & 8) == 8))).astype(np.uint8)
+    else:
+        mask = np.asarray(goodmask).astype(np.uint8).copy()
     xsol = np.asarray(xsol, dtype=np.float32)
     sigma = np.asarray(sigma, dtype=np.float32)
     ntrace = xsol.shape[1]
@@ -1000,6 +1024,7 @@ def gaussfit_extract(chip, xsol, sigma, proftype=1, wfixed=(1,), npoly=0,
     outflux = np.zeros((ncol, ntrace), np.float32)
     finv = np.zeros((ncol, ntrace), np.float32)
     model = np.zeros((ny, ncol), np.float32)
+    ansimage = np.zeros((ntrace*ncoeff + npoly, ncol), np.float32) if return_ans else None
     # 2. Fit each column; the reference-pixel columns are not fit
     for cur in range(ncol):
         if not (ncol == 2048 and 4 <= cur <= 2040):
@@ -1012,6 +1037,8 @@ def gaussfit_extract(chip, xsol, sigma, proftype=1, wfixed=(1,), npoly=0,
                                                 reject=reject, nband=nband)
         mask[:, cur] = mrow
         model[:, cur] = ymod
+        if return_ans:
+            ansimage[:, cur] = ans
         # 3. Flux and inverse variance of each trace (idlspec2d calcflux)
         itr = np.arange(ntrace)*ncoeff
         fl = ans[itr].copy()
@@ -1036,6 +1063,8 @@ def gaussfit_extract(chip, xsol, sigma, proftype=1, wfixed=(1,), npoly=0,
     outerr[2040:2048] = BADERR
     outmask[0:4] = 1
     outmask[2040:2048] = 1
+    if return_ans:
+        return {'flux': outflux, 'err': outerr, 'mask': outmask}, model, ansimage
     return {'flux': outflux, 'err': outerr, 'mask': outmask}, model
 
 
