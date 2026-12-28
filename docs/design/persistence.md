@@ -501,12 +501,49 @@ Scripts are in `prototypes/persistence/`; data and results are on Tempest in `/h
         The difference 77 − 79 (it does not depend on the dark floor): b = 0.65, and the top 1% of pixels give 36 predicted against 18 measured. Covered pixels with no predicted charge sit 1–3 ADU below the uncovered ones.
     - **Cause: the per-pixel offset of the fits.** It is one rate per pixel, shared by all fit nights. Each night's routine cals refill a long-lived tail that looks almost the same every night, so that tail and the offset are degenerate. The fit could grow the slow families' N and cancel them with a negative offset. The pipeline has no offset, so the inflated tail is subtracted. (The prototype's 60700 first dark matched, 16 measured against 18 predicted, but that was net of the offset.)
     - **Conclusion:** persistence-free darks are not needed (the apDark is fine). The fix belongs in the model: refit without the free offset (item 16).
-16. **Next steps:**
-    - old chip c: the ~15% overall under-prediction (scale N, or refit with the offset constrained);
-    - chip b:
-      - build the per-pixel persistence map from the internal-flat darks (median of many nights, row-noise filtered);
-      - fit the trap model to chip b with the dome flat → science → morning dark sequences, where θ sets the dome-flat response;
-      - measure the persistence in sky fibers of the first science exposure after each field's dome flats.
+16. **Chip b refit without the per-pixel offset** (2026-12-28, Tempest; `persist_pixfit.py --no-offset`, `pix_b_full_noff.sh`, `pipetest/noffchain.sh`, test reduction `redux/persistnoff`; scores from `persist_noffscore.py`).
+    - **Idle rate, refit on every 64th pixel, θ unchanged** (held-out nights, residual ADU per dark block; "dome darks" = the 3 darks after the dome flats):
+
+        | fit | dome darks rms / bias | other darks rms / bias | per-pixel rms (none) |
+        |---|---|---|---|
+        | with offset, idle 0.1 (the current file) | 2.71 / +2.29 | 2.75 / +1.56 | 23.84 (28.38) |
+        | no offset, idle 0.03 | 1.21 / −0.24 | 1.41 | 23.75 |
+        | **no offset, idle 0.1** | **1.07 / +0.19** | 1.39 / +0.53 | **23.68** (28.19) |
+        | no offset, idle 0.3 | 1.29 | 1.38 | 23.68 |
+        | no offset, idle 1 | 1.59 | 1.40 | 23.71 |
+
+        Dropping the offset halves the block residuals; idle 0.1 stays best.
+    - **Full-chip N, θ unchanged (models_noff/apPersistModel-b-60840):** 2,265,680 pixels with charge. Through the pipeline on 60700 (meas = a + b·pred, as in item 15):
+
+        | dark | with offset b | no offset b (a) |
+        |---|---|---|
+        | 08 | 0.66 | **1.04** (−1.4) |
+        | 87 | 0.92 | **1.15** (−1.0) |
+        | 91 | 1.09 | 1.09 |
+        | 77 / 78 / 79 | 0.58 / 0.29 / 0.22 | 0.80 / 0.59 / 0.50 |
+        | 77 − 79 | 0.65 | 0.74 (top 1%: 35 pred / 20 meas) |
+
+        The darks right after bright cals are now right, but the model still decays too slowly through the three dome-flat darks. On 59548 the slow tail is still there: in the top 1% of predicted pixels, read 99 of the first frame predicts 32 against 9 measured. ap3d strong − uncovered in the darks: off 0.2–2.0, on −1.4 to −3.8 (before, −1.0 to −4.9).
+    - **θ refit without the offset** (`psearch_bnoff`, 10 fit nights, idle 0.1): the fast population S0 152 → **5895** (p 1.88 → 2.08), the slow (τc 10⁶ s) S0 1825 → **136** (p 2.33 → 2.13). With the offset, the search had put the charge in the slow population, where the offset could cancel it.
+    - **Full-chip N with the new θ (models_noff2/apPersistModel-b-60840; `pix_b_full_noff2.sh`, `pipetest/noff2chain.sh`, `redux/persistnoff2`):** 2,263,975 pixels, ~3.3 core-h. The pipeline reproduces the prototype to 1.5×10⁻³ ADU (max 60 ADU on 60700).
+
+        | 60700 | with offset | no offset, old θ | **no offset, new θ** |
+        |---|---|---|---|
+        | b, dark 08 | 0.66 | 1.04 | **0.99** |
+        | b, dark 87 | 0.92 | 1.15 | **1.10** |
+        | b, dark 91 | 1.09 | 1.09 | **1.08** |
+        | b, darks 77 / 78 / 79 | 0.58 / 0.29 / 0.22 | 0.80 / 0.59 / 0.50 | **1.19 / 0.87 / 0.75** |
+        | b, 77 − 79 (top 1% pred/meas) | 0.65 (36/18) | 0.74 (35/20) | **1.15 (26/20)** |
+        | ap3d darks strong − uncovered, on (off) | −1.0 to −4.9 | −1.4 to −3.8 | **−1.1 to +0.2** (0.9 to 2.8) |
+
+        The prototype's own held-out scores (3 row bands) barely separate the two no-offset fits (dome-dark rms 2.2/3.3/3.2 old θ, 2.2/3.2/3.2 new θ, against 3.0/4.3/3.8 with the offset), so the pipeline darks are what decide it. **Candidate file: the new-θ fit.** It is in `models_noff2/` on Tempest. The file in `models/` (with offset) has not been replaced: that needs the user's OK.
+    - **Still left: the slow tail after a long idle gap.** On 59548 (6 days idle), the top 1% of predicted pixels at read 99: frame 1 9.8 measured / 19.5 predicted, 8 h later 4.2 / 7.5 (measured includes the ~4 ADU dark-current floor). That is half what the old fit gave, but still too high. The idle drain of 0.1 was set from gaps within a night. Over days the slowest family seems to drain faster, or the detector is reset while idle. Possible fixes: a faster idle rate for gaps longer than a few hours, or clearing the state after a gap of more than a day. This matters for the first exposures after a shutdown, not for normal nights.
+    - The 9-h dark stack with the correction off (regression check of the `build_dark` change against the original apDark) ran out of memory at 40 GB; resubmitted at 96 GB.
+17. **Next steps:**
+    - chip b: test an idle-gap rule for the long-gap tail; replace `models/…/apPersistModel-b-60840` with the new-θ no-offset fit (user's OK); check APOGEE-2N (56861–59144) with it;
+    - old chip c: the ~15% overall under-prediction. Its fit (item 13) also used the per-pixel offset, so refit it without the offset first, then check its darks through the pipeline the same way;
+    - chip b: measure the persistence in sky fibers of the first science exposure after each field's dome flats;
+    - copying the model files into a real reduction, and the sdss tree entry for apTrapState (user's to do).
 
 ## 8. Open questions
 
