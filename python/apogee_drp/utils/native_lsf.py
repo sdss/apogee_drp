@@ -85,6 +85,20 @@ def _init_fiber_worker(settings):
     _FIBER_WORKER.update(settings)
 
 
+def _windows_with_fallback(s, load):
+    """Run ``load(catalog)`` with the worker's line list; if that leaves too
+    few lines on a chip and a ``fallback_catalog`` was given, retry with it.
+
+    Returns ``(result, used_fallback)``.
+    """
+    try:
+        return load(s["line_catalog"]), False
+    except ValueError as exc:
+        if s.get("fallback_catalog") is None or "Too few isolated" not in str(exc):
+            raise
+        return load(s["fallback_catalog"]), True
+
+
 def _fit_fiber_worker(task):
     """Fit one fiber (the body of NativeLSFCalibration.fit's fiber loop).
 
@@ -102,11 +116,11 @@ def _fit_fiber_worker(task):
             from .joint_lsf import fit_joint_native, FPIDataUnavailable
 
             try:
-                model, lines, _ = fit_joint_native(
+                (model, lines, _), fallback = _windows_with_fallback(s, lambda cat: fit_joint_native(
                     files,
                     fpi_files,
                     fiber=fiber,
-                    line_catalog=line_catalog,
+                    line_catalog=cat,
                     saved_fit=saved_fit,
                     fpi_catalog=s["fpi_catalog"],
                     degree=fiber_degree,
@@ -114,7 +128,7 @@ def _fit_fiber_worker(task):
                     halfwidth=halfwidth,
                     min_snr=min_snr,
                     **(s["fpi_options"] or {}),
-                )
+                ))
             except (
                 FPIDataUnavailable,
                 RuntimeError,
@@ -122,14 +136,14 @@ def _fit_fiber_worker(task):
             ) as exc:
                 if s["fpi_fallback"] == "raise":
                     raise
-                lines = load_calibration_windows(
+                lines, fallback = _windows_with_fallback(s, lambda cat: load_calibration_windows(
                     files,
                     saved_fit,
                     fiber=fiber,
                     halfwidth=halfwidth,
                     min_snr=min_snr,
-                    line_catalog=line_catalog,
-                )
+                    line_catalog=cat,
+                ))
                 model, lines = fit_native_pixel(
                     lines, files, fiber, degree=fiber_degree, horder=horder
                 )
@@ -139,14 +153,14 @@ def _fit_fiber_worker(task):
                 )
             model.diagnostics["input_provenance"] = lines.provenance
         else:
-            lines = load_calibration_windows(
+            lines, fallback = _windows_with_fallback(s, lambda cat: load_calibration_windows(
                 files,
                 saved_fit,
                 fiber=fiber,
                 halfwidth=halfwidth,
                 min_snr=min_snr,
-                line_catalog=line_catalog,
-            )
+                line_catalog=cat,
+            ))
             if s["coordinate"] == "pixel":
                 # Same profile convention as the joint fit, if it set one.
                 shape = {k: v for k, v in (s["fpi_options"] or {}).items()
@@ -162,6 +176,7 @@ def _fit_fiber_worker(task):
             model.diagnostics.update(
                 validation=validation, input_provenance=lines.provenance
             )
+        model.diagnostics["line_catalog_fallback"] = bool(fallback)
         if not np.isfinite(model.coefficients).all():
             raise ValueError("Nonfinite fitted coefficients")
         return fiber, model, "OK", None
@@ -424,6 +439,7 @@ class NativeLSFCalibration:
         *,
         saved_fit=None,
         line_catalog=None,
+        fallback_catalog=None,
         fibers=None,
         degree=3,
         horder=6,
@@ -478,6 +494,11 @@ class NativeLSFCalibration:
             comparison; replaces the line catalog.
         line_catalog : str, Path or Table, optional, keyword-only
             Lines to use.  Default :func:`default_line_catalog`.
+        fallback_catalog : str, Path or Table, optional, keyword-only
+            Second line list for fibers where ``line_catalog`` leaves too few
+            isolated lines on a chip (for example the full list behind the
+            clean one).  Each model records ``line_catalog_fallback`` in its
+            diagnostics.  Default None (no fallback).
         fibers : sequence of int, optional, keyword-only
             Fiber IDs to fit (1-300).  Default all.
         degree : int, optional, keyword-only
@@ -576,6 +597,8 @@ class NativeLSFCalibration:
             )
             if isinstance(line_catalog, (str, Path)):
                 line_catalog = Table.read(line_catalog, format="ascii.commented_header")
+            if isinstance(fallback_catalog, (str, Path)):
+                fallback_catalog = Table.read(fallback_catalog, format="ascii.commented_header")
         elif isinstance(saved_fit, (str, Path)):
             from scipy.io import readsav
 
@@ -641,6 +664,7 @@ class NativeLSFCalibration:
             files=files,
             saved_fit=saved_fit,
             line_catalog=line_catalog,
+            fallback_catalog=fallback_catalog,
             horder=horder,
             min_snr=min_snr,
             halfwidth=halfwidth,
@@ -1498,13 +1522,15 @@ class NativeLSFCalibration:
                     bool(diagnostics.get("sigma_data_constrained",False)),
                     diagnostics.get("sigma_refinement",{}).get("status",
                         "NOT_CHECKED" if diagnostics.get("filled",False) else "DIRECT_FIT"),
+                    # The fit fell back from the clean to the full line list.
+                    bool(diagnostics.get("line_catalog_fallback", False)),
                 )
             )
         status = Table(
             rows=status_rows,
             names=["FIBER", "STATUS", "FILLED", "ORIGINAL_STATUS", "SOURCES",
                    "FPI_FWHM", "FPI_ERR", "FPIQUAL", "FPI_FIT",
-                   "SIGMA_REFINED", "PEAK_CHECK"],
+                   "SIGMA_REFINED", "PEAK_CHECK", "FULLCAT"],
         )
         status["FPI_FWHM"].unit = "km/s"
         status["FPI_ERR"].unit = "km/s"

@@ -247,7 +247,9 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
      
 
     # Parameters
-    frame = load.ap2D(int(base))
+    # The ap2D files given by inpfile (process(..., outdir=...) puts them
+    # outside the exposures directory, where load.ap2D would look).
+    frame = {ch: fits.open(f) for ch, f in zip(chiptag, files)}
     mjd5 = int(load.cmjd(int(base)))
     nreads = frame['a'][0].header['nread']
     if not silent: 
@@ -805,7 +807,8 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
         waveid = int(os.path.basename(wavefile))
         if not silent:
             print('Sky-line wavelength correction with waveid ',waveid)
-        wave.getskywave(int(baseframeid),waveid,vers=load.apred,telescope=load.telescope)
+        wave.getskywave(int(baseframeid),waveid,vers=load.apred,telescope=load.telescope,
+                        onedfile=os.path.join(outdir,load.prefix+'1D-'+baseframeid+'.fits'))
 
     # Remove the lock file
     lock.lock(onedfile,clear=True)

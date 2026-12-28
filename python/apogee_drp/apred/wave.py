@@ -2192,7 +2192,11 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
     for iframe,name in enumerate(p['APEXP']['name']) :
         name = str(name)  # make sure it's a string
         print('frame: ', name)
-        frame = load.ap1D(int(name))
+        onedfile = p.get('onedfile')   # ap1D outside the exposures directory
+        if onedfile is not None :
+            frame = load._readchip(onedfile,load.prefix+'1D')
+        else :
+            frame = load.ap1D(int(name))
         if waveid > 0 :
             if not nosky : plot = dirname+'/plots/skypixshift-'+name+'-'+skyfile
             if group >= 0 :
@@ -2282,7 +2286,7 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
             allhdu = save_apWave(newpars,npoly=npoly)
 
             # Rewrite out 1D file with adjusted wavelength information
-            outname = load.filename('1D',num=int(name),mjd=load.cmjd(int(name)))
+            outname = onedfile if onedfile is not None else load.filename('1D',num=int(name),mjd=load.cmjd(int(name)))
             for ichip,chip in enumerate(chips) :
                 if int(waveid) < 100000:
                     chipwavefile = reduxdir+'cal/'+load.instrument+'/wave/'+load.prefix+'Wave-%s-%5d.fits' % (chip,waveid)
@@ -2391,11 +2395,14 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
 
     return linestr
 
-def getskywave(frame,waveid,group=-1,fpiid=None,vers='test',telescope='apo25m',plugmap=None) :
+def getskywave(frame,waveid,group=-1,fpiid=None,vers='test',telescope='apo25m',plugmap=None,onedfile=None) :
     """ Given input frame and waveid/group for frame taken without dither move to waveid,
-        return skyline wavelengths
+        return skyline wavelengths.  onedfile (e.g. .../ap1D-12345678.fits, chip
+        files ap1D-[abc]-...) is read and rewritten instead of the frame's
+        exposures-directory ap1D.
     """
     p={}
+    if onedfile is not None : p['onedfile'] = str(onedfile)
     p['APEXP']={}
     p['APEXP']['name']=[str(frame)]
     p['mjd'] = frame // 10000  + 55562
