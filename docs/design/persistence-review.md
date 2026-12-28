@@ -1,5 +1,7 @@
 # Review guide: persistence correction (branch `claude/persistence-correction-6784f8`)
 
+Based on `claude/ap2d-release` (the 2D stage stack on daily), which merges first. Review this PR's diff against that branch.
+
 The method, the fits and all the validation are in [persistence.md](persistence.md) (section 7.2, items 12–17).
 This page is the order to read the code in, and the decisions to make at review.
 
@@ -79,7 +81,7 @@ Read closely first:
    - It seeds from the last apHist within 14 nights; with none, the traps start empty.
    - It measures each lit exposure's rate.
    - It handles idle gaps.
-4. `python/apogee_drp/plan/apogeedrp.py`: `runhist` and the `hist` step in `run()` (it must stay between `master` and `3d`).
+4. `python/apogee_drp/plan/apogeedrp.py`: `runhist`, `'hist'` in `ALLSTEPS`, and the `hist` block in `run()` (it must stay between `master` and `3d`). `plan/runapogee.py`: `run_daily` calls `runhist` right before `runap3d`.
 5. `data/cal/apogee-n.par`: the `persistmodel` lines (the switch).
 
 Then:

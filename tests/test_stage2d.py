@@ -250,7 +250,7 @@ def test_loadsteps_new_steps_and_old_names(monkeypatch):
     stub.colorbar = None
     monkeypatch.setitem(sys.modules, "mpl_toolkits.axes_grid1.colorbar", stub)
     from apogee_drp.plan import apogeedrp
-    assert apogeedrp.loadsteps(None)[2:8] == ["3d", "psf", "2d", "cal", "calib1d", "visit"]
+    assert apogeedrp.loadsteps(None)[2:9] == ["hist", "3d", "psf", "2d", "cal", "calib1d", "visit"]
     assert apogeedrp.loadsteps("apred") == ["2d", "calib1d", "visit"]
     assert apogeedrp.loadsteps("plan") == ["visit"]
     assert apogeedrp.loadsteps("3d-apred") == ["3d", "psf", "2d", "cal", "calib1d", "visit"]

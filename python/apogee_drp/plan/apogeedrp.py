@@ -4947,13 +4947,10 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
          By default, all SDSS-V MJDs are run.
     steps : list, optional
        Processing steps to perform.  The full list is:
-         ['setup','master','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
+         ['setup','master','hist','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
          By default, all steps are run.  The old names still work: 'plan' is
-         'visit', 'apred' is '2d','calib1d','visit'.
-
-
-         ['setup','master','hist','3d','cal','plan','apred','rv','summary','unified','qa']
-         By default, all steps are run.
+         'visit', 'apred' is '2d','calib1d','visit'.  'hist' (the persistence
+         histories, makehist) does nothing for nights without a trap model.
     caltypes : list, optional
        Calibration types to run.  This is used to select a subset of the master cals or daily cals
          to run.  Default is to run all of them.
