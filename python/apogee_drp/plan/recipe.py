@@ -619,6 +619,9 @@ def resolve_night(expinfo,okay,mjd,telescope,apred,products,caldata,
     domegroups = [int(groups[k]) for k in np.where(isdome)[0]]
     quartz = [nums[k] for k in np.where(isquartz)[0]]
     fpi = [nums[k] for k in np.where(isfpi)[0]]
+    # The FPI builder (cal/fpi.build_fpi) extracts all the night's FPI
+    #   exposures, bad ones included, with the one PSF nearest the first
+    allfpi = sorted(nums[k] for k in np.where(ex['exptype']=='FPI')[0])
 
     modelpsf = caldata.get('modelpsf') if caldata is not None else None
     modelpsf = str(modelpsf) if modelpsf not in (None,'') else None
@@ -721,7 +724,11 @@ def resolve_night(expinfo,okay,mjd,telescope,apred,products,caldata,
             r.psfid, r.fluxid, r.fluxid_candidates = psf.value, flux.value, flux.candidates
             r.rule.update({'psfid':psf.rule,'fluxid':flux.rule})
         elif r.category in (CAL,FPI):   # ARCLAMP, FPI: PSF as their builders (makecal --wave/--fpi)
-            c = builder_psf(r.num,modelpsf,products)
+            if r.category==FPI:
+                c = builder_psf(allfpi[0],modelpsf,products)
+                c.rule = c.rule.replace('builder:','FPI builder (first FPI of the night):')
+            else:
+                c = builder_psf(r.num,modelpsf,products)
             psf, flux = own(r.num)
             r.psfid, r.fluxid, r.fluxid_candidates = c.value, flux.value, flux.candidates
             r.rule.update({'psfid':c.rule,'fluxid':flux.rule})
