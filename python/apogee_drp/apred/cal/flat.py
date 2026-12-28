@@ -24,7 +24,7 @@ What :func:`build_flat` does
       (bit 2, grown to the neighbours as mkflat.pro does) and zero pixels
       (bit 8);
    c. for a dithered flat, divides out the spectral shape (a 50-pixel
-      running mean along each row, kept as SPECFLAT) and keeps the large
+      running median along each row, kept as SPECFLAT) and keeps the large
       scale variation; for an undithered one, records a quadratic fit of
       the spectral shape as SPECFLAT but leaves the flat as it is.
 
@@ -196,10 +196,12 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     5. The spectral flat (the large-scale shape along the dispersion
        direction, i.e. the lamp spectrum) is found:
 
-       - ``dithered=True``: the flat is boxcar smoothed 50 pixels along
-         each row; this is divided out of the flat, which is then
-         multiplied by the 100x100 smoothed flat normalized by its row and
-         column means.  This keeps the large-scale pixel response.
+       - ``dithered=True``: a running median 50 pixels along each row
+         (IDL ``zap(flat,[50,1])``) is divided out of the flat, which is
+         then multiplied by the 100x100 smoothed flat normalized by its row
+         and column levels (sums divided by the full length, as IDL
+         ``total(sm,/nan)/2048``).  This keeps the large-scale pixel
+         response.
        - ``dithered=False``: the median of each column is fit with a
          robust quadratic in x.  This is stored as the spectral flat but,
          as in IDL, is not divided out of the flat.
@@ -274,10 +276,13 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
         # Divide out the spectral shape along each row (SPECFLAT), and
         #  keep the large-scale (100-pixel) variation of the flat
         smooth = nan_uniform_filter(flat, size=100)
-        row_level = np.nanmean(smooth, axis=1)[:, None]
-        column_level = np.nanmean(smooth, axis=0)[None, :]
+        # IDL: total(sm,1,/nan)/2048 and total(sm,2,/nan)/2048 -- NaN
+        # pixels count as zero, the divisor is the full row/column length.
+        row_level = (np.nansum(smooth, axis=1) / flat.shape[1])[:, None]
+        column_level = (np.nansum(smooth, axis=0) / flat.shape[0])[None, :]
 
-        spectral_flat = nan_uniform_filter(flat, size=(1, 50))
+        # IDL: sflat = zap(flat,[50,1]) -- a running median along rows.
+        spectral_flat = numerics.zap(flat, (50, 1), dtype=np.float32)
         flat = safe_divide(flat, spectral_flat)
         flat *= safe_divide(
             smooth,
