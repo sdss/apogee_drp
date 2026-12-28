@@ -46,6 +46,10 @@ class FakeLoad:
         del number
         return self.frame
 
+    def _readchip(self, file, root, **kwargs):
+        del file, root, kwargs
+        return self.frame
+
     def cmjd(self, number):
         del number
         return "60000"
