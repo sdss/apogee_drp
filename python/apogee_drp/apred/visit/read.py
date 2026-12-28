@@ -9,7 +9,7 @@ Function                  Reads
 :func:`read_relflux`      Relative fiber throughput from the apFlux file
 :func:`check_files`       Checks input files exist and are for the right MJD
 :func:`read_1d`           ap1D spectra of one exposure
-:func:`attach_calibration`  Adds the apWave and apLSF solutions to a frame
+:func:`attach_calibration`  Adds the apLSF solution (and with newwave the apWave) to a frame
 :func:`read_cframe`       apCframe files of one exposure
 :func:`read_plate`        apPlate files of the visit
 :func:`sanitize_frame`    Zeros NaN pixels in freshly read spectra
@@ -239,9 +239,12 @@ def sanitize_frame(frame: Frame, *, bad_error: float = 1e30) -> int:
 def attach_calibration(frame: Frame, visit: Visit, *, newwave: bool = False) -> Frame:
     """Add the wavelength and LSF calibrations to an ap1D frame.
 
-    For each chip this sets ``lsfcoef`` from the apLSF file, and
-    ``wcoef``/``wavelength`` from the wavelength solution when the frame
-    has none (or always with ``newwave``).  Missing sky and telluric arrays
+    For each chip this sets ``lsfcoef`` from the apLSF file.  The
+    wavelengths are the ap1D's own (written by the calib1d step, with the
+    FPI or sky shift); only ``newwave`` replaces them with the visit's
+    wavelength solution.  A frame without wavelengths is an error: they
+    are no longer filled in silently from the unshifted solution, and the
+    visit is reduced from its other exposures.  Missing sky and telluric arrays
     are set to neutral values (sky 0, telluric 1) so later steps can rely
     on them.
 
@@ -263,8 +266,9 @@ def attach_calibration(frame: Frame, visit: Visit, *, newwave: bool = False) -> 
     Raises
     ------
     ValueError
-        If an apLSF or apWave file lacks its coefficients, or a
-        calibration array does not match the frame shape.
+        If the frame has no wavelengths (and not ``newwave``), an apLSF or
+        apWave file lacks its coefficients, or a calibration array does not
+        match the frame shape.
     """
     wavefiles = visit.wave_files
     lsffiles = visit.lsf_files
@@ -273,12 +277,12 @@ def attach_calibration(frame: Frame, visit: Visit, *, newwave: bool = False) -> 
         nfiber = shape[0]
         chip.lsfcoef = _fiber_major(_lsf_coefficients(_file_key(lsffiles[index])),
                                     nfiber, "LSF coefficients")
-        if newwave or chip.wcoef is None or chip.wavelength is None:
+        if newwave:
             wcoef, wavelength = _wave_solution(_file_key(wavefiles[index]))
-            if newwave or chip.wcoef is None:
-                chip.wcoef = _fiber_major(wcoef, nfiber, "wave coefficients")
-            if newwave or chip.wavelength is None:
-                chip.wavelength = _pixel_image(wavelength, shape, "wavelength image")
+            chip.wcoef = _fiber_major(wcoef, nfiber, "wave coefficients")
+            chip.wavelength = _pixel_image(wavelength, shape, "wavelength image")
+        elif chip.wcoef is None or chip.wavelength is None:
+            raise ValueError("ap1D chip %d has no wavelengths (not calibrated by calib1d)" % index)
         chip.lsffile = str(lsffiles[index])
         chip.wavefile = str(wavefiles[index])
         chip.wave_dir = str(visit.plate_dir)
