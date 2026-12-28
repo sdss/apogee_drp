@@ -464,8 +464,22 @@ Scripts are in `prototypes/persistence/`; data and results are on Tempest in `/h
     - **Files** (`persist_tomodel.py`, on Tempest in `models/cal/apogee-n/persist/`): **apPersistModel-c-56804** (ID = the last fit night): 1 population × 7 families × 1,027,166 pixels (pixels with N > 0), idle rate 1 (as fitted), TRAPS HDU lossless GZIP, 24.7 MB. Listed in `data/cal/apogee-n.par` for MJD 55600–56860 (it replaces the IDL-format 57184, which IDL `ap3d.pro` still expects).
     - **Check** (`persist_modelcheck.py`): the file read through the datamodel and run through `persisttrap` reproduces the prototype's dark-block predictions on 56030 and 56041 to 3×10⁻³ ADU (max model 294 ADU). This check found a timing difference, now fixed in `persisttrap.read_model`: read 1 comes one read time after the reset, so the charge released before it never reaches the ramp, P_j = Σ_k A_k q_k (1 − q_k^(j−1)). The N_k were fit with that timing.
     - **Chip b file** (`pix_b_full.sh`: the "two" model of item 11 with idle rate 0.1, on every selected pixel, 16 row bands, ~15 core-h): **apPersistModel-b-60840** (ID = the last fit night): 2 populations × 7 families × 2,283,127 pixels, 54.5 MB. Held-out rms (median over bands) matches the 1-in-64 run, e.g. 60700: none 87.7, model 68.0. The same check reproduces the prototype on 60700 and 59740 to 1×10⁻³ ADU (two row bands). The slow population's N are large (median 3.5×10⁵ ADU in the 30 s family) because its capture time is 10⁶ s: only N·f matters, and it is self-limiting (a saturated pixel holds at most ~12 + 6 ADU in the 30 s and 100 s families). Listed for MJD 59145–99999 (SDSS-V); APOGEE-2N (56861–59144) stays off until tested.
-    - **Not yet done:** copying the files into a reduction's `cal/apogee-n/persist/` (they are only on Tempest), and a run of makehist + ap3d on real raw files.
-14. **Next steps:**
+    - **Not yet done:** copying the files into a reduction's `cal/apogee-n/persist/` (they are only on Tempest).
+14. **First pipeline run on a real night** (2026-12-27, Tempest; `prototypes/persistence/pipetest/`, test reductions in `persist/devtest/redux/{persiston,persistoff}`). Branch code with real sdss-access/sdss-tree, night 60700 chip b, apPersistModel-b-60840, dark/BPM 39860002.
+    - **makehist** on all 93 exposures: ran without error in 49 min (1 core-equivalent; 10 GB). apHist-b-60700 is 399 MB; apTrapState files are 0.3–25 MB each. (51380002, a 3-read dark, is a corrupt raw file and failed in ap3d too.)
+    - **ap3d** on 16 exposures with the correction on and off: runs 25–30% slower with it on. Persistence removed (off − on, ADU in the ap2D flux image): median over the covered pixels 1.5–4 for science exposures and morning darks, 90th percentile of the strongly persistent pixels 11–26 (32 after the quartz flats, 101 after the internal flats).
+    - **Darks: strongly persistent pixels minus uncovered pixels**:
+
+        | dark | after | off | on |
+        |---|---|---|---|
+        | 08 (60 reads) | evening arcs | 1.3 | −2.8 |
+        | 77 / 78 / 79 (60) | dome flats, 37–60 min | 1.4 / 0.3 / 0.4 | −4.9 / −3.9 / −2.9 |
+        | 87 (30) | quartz flats + arcs | 2.0 | −1.0 |
+        | 91 (30) | internal flats | 78.3 | 12.1 |
+
+    - **The correction over-subtracts by about the persistence already in the apDark.** In the strongly persistent pixels, apDark-b-39860002 itself rises 1, 2 and 4 ADU more than the uncovered pixels by reads 10, 30 and 59 (`darkcheck.py`): it is a stack of darks that carry the average persistence of the calibration sequence. Dark subtraction removes that much persistence, and the trap correction then removes the full amount again. The prototype fits hid this with their per-pixel offset (fitted against the same apDark). Net of it, dark 91 has ~85% of its persistence removed.
+    - **Fix options:** (a) make the darks used for apDark persistence-free (run the trap correction on the dark frames before stacking; needs makehist for the dark nights); (b) store the prototype's per-pixel offset in apPersistModel as a dark correction tied to the dark ID it was fit with; (c) refit N against a persistence-free dark. (a) is the clean one; (b) is quick but only valid for that dark.
+15. **Next steps:**
     - old chip c: the ~15% overall under-prediction (scale N, or refit with the offset constrained);
     - chip b:
       - build the per-pixel persistence map from the internal-flat darks (median of many nights, row-noise filtered);
