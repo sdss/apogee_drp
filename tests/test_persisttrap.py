@@ -232,3 +232,72 @@ def test_split_runs():
     assert split_runs([5, 3, 4, 10, 11, 20], 4) == [[3, 4, 5], [10, 11], [20]]
     runs = split_runs(list(range(0, 40, 2)), 2)   # 20 separate nights
     assert len(runs) <= 4 and sorted(sum(runs, [])) == list(range(0, 40, 2))
+
+
+# 4. Persistence-free darks (apred/cal/dark.py) -------------------------------
+def test_dark_ramp_has_trap_persistence_removed(monkeypatch):
+    """A dark frame with trap persistence added comes out of _prepare_ramp
+    as the clean frame: the same charge ap3d removes, before the read-1
+    baseline."""
+    from apogee_drp.apred import ap3d
+    from apogee_drp.apred.cal import dark
+    from apogee_drp.apred.cal.persisttrap import READTIME
+    nread, n = 8, 4
+    m = TrapModel(taus=np.array([100.0, 1000.0, 10000.0]), pops=[(500.0, 2.0, 1.0)],
+                  N=np.full((1, 3, 3), 30.0), yy=np.array([0, 1, 3]),
+                  xx=np.array([2, 0, 3]), idle_rate=1.0)
+    A = emission_amplitudes(_filled(m), m)
+    rng = np.random.default_rng(1)
+    clean = np.cumsum(rng.normal(2.0, 0.5, (nread, n, n)), axis=0).astype(np.float32)
+    dirty = clean.copy()
+    dirty[:, m.yy, m.xx] += read_model(A, m, nread, READTIME)
+    monkeypatch.setattr(ap3d, "load_raw_ramp", lambda f, **k: (dirty.copy(), {}))
+    monkeypatch.setattr(ap3d, "reference_correct",
+                        lambda cube, header, **k: (cube, None, None, None))
+    monkeypatch.setattr(ap3d, "read_persistence_trap", lambda **files: (m, A))
+    trap = {"trap_state": "s", "persist_model": "p"}
+
+    def baseline(r):
+        r = r.copy(); r[1:] -= r[1]; return r
+    out_on = dark._prepare_ramp("f", 1, None, ".", False, False, trap)[0]
+    out_off = dark._prepare_ramp("f", 1, None, ".", False, False, None)[0]
+    np.testing.assert_allclose(out_on, baseline(clean), atol=1e-4)
+    np.testing.assert_allclose(out_off, baseline(dirty), atol=1e-4)
+    assert np.abs(out_off - out_on)[-1, m.yy, m.xx].min() > 1.0
+
+
+def test_dark_trap_inputs_need_every_trap_state(monkeypatch):
+    from apogee_drp.apred import ap3d
+    from apogee_drp.apred.cal import dark
+
+    class Load:
+        def cmjd(self, num):
+            return 59548
+    have = {1}
+    monkeypatch.setattr(ap3d, "_trap_files", lambda load, pm, num, chip, mjd=None: (
+        {"trap_state": f"s{num}", "persist_model": "p"}, None if num in have else f"s{num}"))
+    assert dark._trap_inputs(Load(), [1], "b", None) is None
+    assert dark._trap_inputs(Load(), [1], "b", 60840) == [{"trap_state": "s1", "persist_model": "p"}]
+    with pytest.raises(FileNotFoundError, match="makehist on \\[59548\\]"):
+        dark._trap_inputs(Load(), [1, 2], "b", 60840)
+    monkeypatch.setattr(ap3d, "_trap_files", lambda *a, **k: ({}, None))
+    assert dark._trap_inputs(Load(), [1, 2], "b", 60840) is None  # no model for this chip
+
+
+# 5. The history seed crosses nights with no data (apred/cal/history.py) --------
+def test_history_seed_skips_nights_without_apHist(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from apogee_drp.apred.cal import history
+    m = _model()
+
+    class Load:
+        def filename(self, kind, mjd, chip):
+            return str(tmp_path / f"apHist-{chip}-{mjd}.fits")
+    (tmp_path / "apHist-b-59541.fits").write_text("x")
+    f = np.full(m.N.shape, 0.25, np.float32)
+    monkeypatch.setattr(history.dm, "read_files", lambda kind, path, fields=None: SimpleNamespace(
+        endstate=f, header={"ENDTIME": 123.0}))
+    st = history._previous_end_state(Load(), 59548, "b", m)
+    assert st is not None and st.t == 123.0 and np.all(st.f == f)
+    assert history._previous_end_state(Load(), 59548, "b", m, maxgap=6) is None
+    assert history._previous_end_state(Load(), 59541, "b", m) is None

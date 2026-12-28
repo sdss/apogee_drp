@@ -444,11 +444,17 @@ def _close_memmap(array):
         mmap.close()
 
 
-def _prepare_ramp(rawfile, number, max_read, directory, unlock, verbose):
+def _prepare_ramp(rawfile, number, max_read, directory, unlock, verbose,
+                  trap=None):
     """Read one raw dark ramp and reference-correct it.
 
     Returns the ramp minus read 1 (float32, (nread, ny, nx)), the raw
     header and the rejected-read mask from ``ap3d.reference_correct``.
+
+    ``trap`` is None or this exposure's {"trap_state": ..., "persist_model":
+    ...} files (see :func:`_trap_inputs`).  With it, the charge the traps
+    release in each read is subtracted first, exactly as ap3d does for a
+    science exposure, so the ramp is free of persistence.
     """
     cube, header = ap3d.load_raw_ramp(
         rawfile, max_read=max_read,
@@ -459,6 +465,14 @@ def _prepare_ramp(rawfile, number, max_read, directory, unlock, verbose):
     ramp, _, read_mask, _ = ap3d.reference_correct(
         cube, header, indiv=3, float_cube=True)
     del cube
+    if trap is not None:
+        # Persistence: the trap model's charge by each read (0 at index 0),
+        # as in ap3d.process_array, before the read-1 baseline.
+        from .persisttrap import READTIME, read_model
+        model, amplitudes = ap3d.read_persistence_trap(**trap)
+        ramp = np.asarray(ramp, dtype=np.float32)
+        ramp[:, model.yy, model.xx] -= read_model(
+            amplitudes, model, ramp.shape[0], READTIME)
     baseline = ramp[1].copy()
     ramp[1:] -= baseline[None, :, :]
     ramp = ramp.astype(np.float32, copy=False)
@@ -474,12 +488,12 @@ def _prepare_ramp(rawfile, number, max_read, directory, unlock, verbose):
 
 
 def _prepare_into_stack(filename, iframe, rawfile, number, max_read,
-                        directory, unlock, verbose):
+                        directory, unlock, verbose, trap=None):
     """Worker for :func:`_load_ramps`: prepare one ramp and write it into
     the stack file ``filename`` at ``iframe``.  Returns the read mask.
     """
     ramp, _, read_mask = _prepare_ramp(
-        rawfile, number, max_read, directory, unlock, verbose)
+        rawfile, number, max_read, directory, unlock, verbose, trap)
     stack = np.load(filename, mmap_mode="r+")
     try:
         if ramp.shape != stack.shape[1:]:
@@ -507,7 +521,7 @@ def _default_nproc(nframes):
 
 
 def _load_ramps(load, images, chip, directory, max_read=None,
-                unlock=False, verbose=False, nproc=None):
+                unlock=False, verbose=False, nproc=None, traps=None):
     """Store corrected ramps in a disk-backed array and return it.
 
     The first exposure is prepared here (it fixes the stack shape and the
@@ -521,7 +535,12 @@ def _load_ramps(load, images, chip, directory, max_read=None,
     nproc : int, optional
         Worker processes.  Default: :func:`_default_nproc`.  1 loads the
         ramps one at a time in this process.
+    traps : list, optional
+        One entry per exposure, None or its trap-model files (see
+        :func:`_trap_inputs`): persistence to subtract from that ramp.
     """
+    if traps is None:
+        traps = [None] * len(images)
     ramps = None
     read_masks = None
     header = None
@@ -534,7 +553,8 @@ def _load_ramps(load, images, chip, directory, max_read=None,
         if verbose:
             print(f"1/{len(images)} {chip} {int(images[0])}")
         ramp, header, read_mask = _prepare_ramp(
-            rawfiles[0], images[0], max_read, directory, unlock, verbose)
+            rawfiles[0], images[0], max_read, directory, unlock, verbose,
+            traps[0])
         header = header.copy()
         ramps = np.lib.format.open_memmap(
             filename, mode="w+", dtype=np.float32,
@@ -559,7 +579,7 @@ def _load_ramps(load, images, chip, directory, max_read=None,
                 futures = [
                     pool.submit(_prepare_into_stack, filename, iframe,
                                 rawfiles[iframe], images[iframe], max_read,
-                                directory, unlock, verbose)
+                                directory, unlock, verbose, traps[iframe])
                     for iframe in rest]
                 # Results in exposure order: the first failing exposure's
                 # error is raised, as when loading one at a time.
@@ -576,7 +596,7 @@ def _load_ramps(load, images, chip, directory, max_read=None,
                     print(f"{iframe + 1}/{len(images)} {chip} {int(images[iframe])}")
                 ramp, _, read_mask = _prepare_ramp(
                     rawfiles[iframe], images[iframe], max_read, directory,
-                    unlock, verbose)
+                    unlock, verbose, traps[iframe])
                 if ramp.shape != ramps.shape[1:]:
                     raise ValueError(
                         f"All ramps must have the same shape; "
@@ -592,6 +612,35 @@ def _load_ramps(load, images, chip, directory, max_read=None,
         _close_memmap(ramps)
         raise
 
+def _trap_inputs(load, images, chip, persistmodelid):
+    """Trap-model files of each dark frame for one chip, or None.
+
+    None when there is no trap-format apPersistModel ``persistmodelid``
+    for this chip (then no persistence is removed).  Otherwise a list of
+    {"trap_state": ..., "persist_model": ...}, one per frame.  Every
+    frame's apTrapState must exist (the nightly history step, makehist,
+    makes them); a missing one is an error rather than a dark that is
+    silently only partly corrected.
+    """
+    if persistmodelid is None or int(persistmodelid) <= 0:
+        return None
+    traps, missing = [], []
+    for number in images:
+        files, miss = ap3d._trap_files(load, persistmodelid, int(number), chip)
+        if not files:
+            return None  # no trap model for this chip
+        traps.append(files)
+        if miss is not None:
+            missing.append(miss)
+    if missing:
+        mjds = sorted({int(load.cmjd(int(n))) for n in images})
+        raise FileNotFoundError(
+            f"{len(missing)} apTrapState files are missing for chip {chip} "
+            f"(first: {missing[0]}).  Run makehist on {mjds} first, or build "
+            "the dark without the persistence correction (persistmodelid=None).")
+    return traps
+
+
 def _add_provenance(header, darkid, load):
     """Add software and execution provenance to a FITS header."""
     provenance.add_provenance(
@@ -600,7 +649,8 @@ def _add_provenance(header, darkid, load):
 
 
 def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
-               clobber=False, unlock=False, verbose=False, nproc=None):
+               clobber=False, unlock=False, verbose=False, nproc=None,
+               persistmodelid=None):
     """Build an APOGEE superdark (apDark) from a set of raw dark exposures.
 
     This is the Python version of IDL ``mkdark.pro``.  ``makecal("dark",
@@ -611,7 +661,11 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
     1. Reads every raw dark ramp (apR, decompressing .apz if needed),
        applies the reference-pixel correction (``ap3d.reference_correct``)
        and subtracts read 1 from all later reads, so each ramp starts at
-       zero counts.  The corrected ramps are kept in a disk-backed memmap
+       zero counts.  With ``persistmodelid``, chips that have that
+       trap-model apPersistModel first have each frame's persistence
+       removed (its apTrapState, from makehist), as ap3d does for science
+       frames.  Otherwise persistence from earlier exposures ends up in the
+       dark and is subtracted from everything reduced with it.  The corrected ramps are kept in a disk-backed memmap
        under ``$APOGEE_LOCALDIR/<apred>/`` so that many long ramps do not
        have to fit in memory at once.
     2. Combines the ramps read by read with a median
@@ -666,6 +720,12 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
         (step 1, about three-quarters of the run time).  Default: the CPUs
         available, at most 4 (each holds ~6 GB).  The result does not
         depend on it.
+    persistmodelid : int, optional
+        apPersistModel ID (the trap model).  Chips with a trap-format file
+        of that ID get their frames' persistence removed; that needs the
+        apTrapState of every frame (run makehist on the dark's nights
+        first).  The dark's header gets PERSMOD.  Default None: no
+        correction.
 
     Returns
     -------
@@ -773,9 +833,13 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
 
             try:
                 # 1. Load and reference-correct the ramps of this chip
+                traps = _trap_inputs(load, images, chip, persistmodelid)
+                if verbose and traps is not None:
+                    print(f"Removing trap-model persistence from the {chip} frames "
+                          f"(apPersistModel {int(persistmodelid)})")
                 ramps, header, read_masks = _load_ramps(
                     load, images, chip, workdir,
-                    unlock=unlock, verbose=verbose, nproc=nproc)
+                    unlock=unlock, verbose=verbose, nproc=nproc, traps=traps)
                 # (optional) The EPSF used to remove the fibers' light
                 epsf = None
                 if psfid is not None:
@@ -795,6 +859,9 @@ def build_dark(ims, apred="daily", telescope="apo25m", psfid=None,
 
                 # 3. Write the apDark and apDarkRate files and the plots
                 _add_provenance(header, darkid, load)
+                header["PERSMOD"] = (
+                    -1 if traps is None else int(persistmodelid),
+                    "apPersistModel removed from frames (-1 none)")
 
                 dm.write_files(DarkCal(dark=dark, chisq=chi2, mask=mask,
                                        header=header),

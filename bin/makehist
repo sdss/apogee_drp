@@ -16,8 +16,8 @@ before; see apogee_drp.apred.cal.history for the details):
   3. Measure the count rate of every lit exposure (flats, arcs, dome
      flats, science) with a quick read-difference reduction.
   4. Write apHist-<chip>-<mjd> in exposures/<instrument>/<mjd>/.
-  5. Run the trap model through the night (seeded by the previous
-     night's apHist, if any) and write apTrapState-<chip>-<num> for every
+  5. Run the trap model through the night (seeded by the last
+     night's apHist within 14 nights, if any) and write apTrapState-<chip>-<num> for every
      exposure, beside its ap2D; store the end-of-night state in apHist.
 
 Nights whose apHist exists are skipped unless --clobber is given.

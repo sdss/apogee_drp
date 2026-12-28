@@ -18,8 +18,8 @@ through ap3d:
    the trap model was fitted, so it is kept that way here.
 3. **Write apHist-<chip>-<mjd>**: the exposure table and the rate images.
 4. **Run the trap model through the night** (``persisttrap``), starting
-   from the previous night's end state if its apHist has one (else from
-   empty traps): before each exposure, the idle gap since the last one
+   from the end state of the last night with an apHist (up to 14 nights
+   back; else from empty traps): before each exposure, the idle gap since the last one
    drains the traps; the trap state at the start of the exposure is
    written as **apTrapState-<chip>-<num>** (emission amplitudes of the
    covered pixels); then the exposure itself fills (lit) or drains
@@ -259,10 +259,18 @@ def build_history(mjd, chip, load, *, persistmodel, dark=None, clobber=False,
     exposures = list_exposures(rawdir, chip, prefix=prefix)
 
     # 2. Rate images of the lit exposures.
+    # The dark is only a small correction to these rates.  It may not
+    # exist yet on a night whose own darks make it (the dark is built after
+    # makehist, from persistence-free frames): then it is left out.
     dark_cube = None
     if dark is not None:
-        from ..ap3d import read_calibrations
-        dark_cube = read_calibrations(dark=load.filename("Dark", num=dark, chip=chip))["dark"]
+        darkfile = load.filename("Dark", num=dark, chip=chip)
+        if os.path.exists(darkfile):
+            from ..ap3d import read_calibrations
+            dark_cube = read_calibrations(dark=darkfile)["dark"]
+        else:
+            print(f"makehist {mjd} {chip}: {darkfile} not found; rates not dark-subtracted")
+            dark = None
     rates = [exposure_rate(row["FILE"], dark_cube, verbose=verbose)
              for row in exposures if row["LIT"]]
 
@@ -297,10 +305,23 @@ def build_history(mjd, chip, load, *, persistmodel, dark=None, clobber=False,
     return written
 
 
-def _previous_end_state(load, mjd, chip, model):
-    """End state of the night before, from its apHist ENDSTATE, or None."""
-    prev = load.filename("Hist", mjd=int(mjd) - 1, chip=chip)
-    if not os.path.exists(prev):
+MAXGAP = 14  # nights back to look for the last apHist (nights with no data have none)
+
+
+def _previous_end_state(load, mjd, chip, model, maxgap=MAXGAP):
+    """End state of the last night before ``mjd`` that has an apHist, or None.
+
+    Looks back up to ``maxgap`` nights, so nights with no exposures (and so
+    no apHist) do not break the chain; the idle drain over the gap is done
+    by :func:`run_night` from ENDTIME.  The search stops at the first
+    apHist found: if that one has no usable end state (or another trap
+    model's), there is no seed.
+    """
+    for back in range(1, int(maxgap) + 1):
+        prev = load.filename("Hist", mjd=int(mjd) - back, chip=chip)
+        if os.path.exists(prev):
+            break
+    else:
         return None
     hist = dm.read_files("Hist", prev, fields=("endstate",))
     if hist.endstate is None or "ENDTIME" not in hist.header:

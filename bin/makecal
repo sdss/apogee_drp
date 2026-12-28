@@ -102,6 +102,8 @@ if __name__ == '__main__' :
     parser.add_argument('--pbskey', type=str, help='Slurm key of the job (stored with the status rows)')
     parser.add_argument('--nocheck', action='store_true', help='Do not check the products afterwards')
     parser.add_argument('--nodb', action='store_true', help='Check the products but do not load the status into the database')
+    parser.add_argument('--darkpersist', action='store_true',
+                        help='Dark: remove trap-model persistence from each frame first (needs makehist; off by default)')
     parser.add_argument('--idl', action='store_true', help='Use the IDL makecal.pro instead of Python')
     args = parser.parse_args()
     argsdict = vars(args)
@@ -161,6 +163,7 @@ if __name__ == '__main__' :
                     unlock=flagset('unlock'),verbose=True,full=flagset('full'))
         if args.wing is not None:
             opts['wing'] = args.wing
+        if args.darkpersist: opts['darkpersist'] = True
         if calfile is not None:
             opts['calfile'] = calfile
         # The PSF to extract flux, wave or fpi exposures with
