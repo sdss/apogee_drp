@@ -7,7 +7,8 @@ import pytest
 from astropy.io import fits
 
 from apogee_drp.apred.cal import fluxcal
-from apogee_drp.apred.cal import makecal
+from apogee_drp.utils import spectra
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
 
 
@@ -81,8 +82,8 @@ def test_obsolete_product_filename_and_load_helpers_are_removed():
 
 def test_planck_shape_and_temperature_dependence():
     wave = np.array([12000.0, 16000.0])
-    cool = fluxcal.planck(wave, 3000)
-    hot = fluxcal.planck(wave, 6000)
+    cool = spectra.planck(wave, 3000)
+    hot = spectra.planck(wave, 6000)
     assert cool.shape == wave.shape
     assert np.all(np.isfinite(cool))
     assert np.all(hot > cool)
@@ -91,7 +92,7 @@ def test_planck_shape_and_temperature_dependence():
 @pytest.mark.parametrize("wave, temperature", [([-1], 3000), ([1], 0)])
 def test_planck_rejects_nonphysical_values(wave, temperature):
     with pytest.raises(ValueError, match="positive"):
-        fluxcal.planck(wave, temperature)
+        spectra.planck(wave, temperature)
 
 
 def simple_frames(npix=64, nfiber=8):
@@ -419,7 +420,7 @@ def test_response_requires_wave_and_temperature():
 def test_makecal_flux_dispatches_current_builder(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_flux",
+        "apogee_drp.apred.cal.fluxcal.build_flux",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},
@@ -437,7 +438,7 @@ def test_makecal_flux_dispatches_current_builder(monkeypatch, tmp_path):
 def test_makecal_response_dispatches_current_builder(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_response",
+        "apogee_drp.apred.cal.fluxcal.build_response",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},

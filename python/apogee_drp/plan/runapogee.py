@@ -7,7 +7,6 @@ import pdb
 
 from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,plan,email,info
-from ..apred import mkcal
 from ..database import apogeedb
 from . import mkplan, check, apogeedrp
 from sdss_access.path import path

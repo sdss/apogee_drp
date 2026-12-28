@@ -29,6 +29,7 @@ import pytest
 from astropy.io import fits
 
 from apogee_drp.apred import ap3d
+from apogee_drp.utils import numerics
 
 from unittest.mock import MagicMock
 
@@ -201,75 +202,26 @@ class TestPlanWrapper:
 class TestSmallNumericalHelpers:
     """Fast unit tests for private numerical building blocks."""
 
-    def test_idl_median_uses_upper_middle_without_even(self):
+    def test_median_uses_upper_middle_without_even(self):
         """IDL's default even-length median selects the upper middle value."""
 
         values = np.array([1.0, 2.0, 3.0, 4.0])
-        assert ap3d.utils.idl_median(values) == 3.0
-        assert ap3d.utils.idl_median(values, even=True) == 2.5
+        assert numerics.median(values) == 3.0
+        assert numerics.median(values, even=True) == 2.5
 
-    def test_idl_median_axis_and_nan_handling(self):
+    def test_median_axis_and_nan_handling(self):
         """Upper medians are computed independently while ignoring NaNs."""
 
         values = np.array(
             [[1.0, 2.0, 3.0, 4.0], [10.0, np.nan, 30.0, 40.0]]
         )
-        result = ap3d.utils.idl_median(values, axis=1)
+        result = numerics.median(values, axis=1)
         np.testing.assert_array_equal(result, [3.0, 30.0])
 
-    def test_idl_median_all_nan(self):
+    def test_median_all_nan(self):
         """An all-NaN sample remains NaN."""
 
-        assert np.isnan(ap3d.utils.idl_median([np.nan, np.nan]))
-
-    def test_rolling_nanmedian_width_one_returns_copy(self):
-        """A width-one rolling median preserves values but returns a copy."""
-
-        values = np.array([[1.0, np.nan, 3.0]], dtype=np.float32)
-        result = ap3d._rolling_nanmedian(values, 1)
-        np.testing.assert_equal(result, values)
-        assert result is not values
-
-    def test_rolling_nanmedian_idl_edge_copy_and_nans(self):
-        """The rolling median ignores NaNs and copies complete-window medians."""
-
-        values = np.array([[1.0, np.nan, 9.0, 3.0]], dtype=np.float32)
-        result = ap3d._rolling_nanmedian(values, 3)
-        np.testing.assert_allclose(result, [[5.0, 5.0, 5.0, 5.0]])
-
-    def test_rolling_nanmedian_matches_ap3d_idl_edges(self):
-        """Width 11 reproduces the asymmetric IDL edges for 45 differences."""
-
-        values = np.arange(45, dtype=np.float32)[None, :]
-        result = ap3d._rolling_nanmedian(values, 11)
-
-        np.testing.assert_array_equal(result[0, :6], 5.0)
-        np.testing.assert_array_equal(result[0, 5:39], np.arange(5, 39))
-        np.testing.assert_array_equal(result[0, 38:], 38.0)
-
-    def test_rolling_nanmedian_even_width_uses_idl_even_median(self):
-        """An even window averages its two middle values like IDL /EVEN."""
-
-        values = np.arange(8, dtype=np.float32)[None, :]
-        result = ap3d._rolling_nanmedian(values, 4)
-
-        np.testing.assert_allclose(
-            result,
-            [[1.5, 1.5, 1.5, 2.5, 3.5, 4.5, 4.5, 4.5]],
-        )
-
-    def test_rolling_nanmedian_rejects_oversized_width(self):
-        """The median-filter width cannot exceed the filtering dimension."""
-
-        with pytest.raises(ValueError, match="must not exceed"):
-            ap3d._rolling_nanmedian(np.ones((2, 3)), 4)
-
-    def test_rolling_nanmedian_full_width(self):
-        """A full-width filter copies the sole complete-window median."""
-
-        values = np.array([[1.0, 4.0, 8.0, 20.0]], dtype=np.float32)
-        result = ap3d._rolling_nanmedian(values, 4)
-        np.testing.assert_allclose(result, [[6.0, 6.0, 6.0, 6.0]])
+        assert np.isnan(numerics.median([np.nan, np.nan]))
 
     def test_expand_quadrants(self):
         """Four values expand into four 512-column detector outputs."""
@@ -319,14 +271,14 @@ class TestSmallNumericalHelpers:
 
         image = np.ones((5, 5), dtype=np.float32)
         image[2, 2] = 100
-        result = ap3d.utils.idl_median_filter_2d(image, 3)
+        result = numerics.idl_median_filter_2d(image, 3)
         assert result[2, 2] == 1
 
     def test_idl_2d_median_filter_preserves_perimeter(self):
         """IDL MEDIAN preserves pixels without a complete neighborhood."""
 
         image = np.arange(25, dtype=np.float32).reshape(5, 5)
-        result = ap3d.utils.idl_median_filter_2d(image, 3)
+        result = numerics.idl_median_filter_2d(image, 3)
 
         np.testing.assert_array_equal(result[[0, -1], :], image[[0, -1], :])
         np.testing.assert_array_equal(result[:, [0, -1]], image[:, [0, -1]])

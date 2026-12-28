@@ -14,7 +14,6 @@ from dlnpyutils import utils as dln, coords
 from apogee_drp.utils import spectra,yanny,apload
 from apogee_drp.utils import plugmap as plmap,bitmask as bmask
 from apogee_drp.plan import mkslurm
-from apogee_drp.apred import mkcal
 from apogee_drp.database import catalogdb,apogeedb
 from sdss_access.path import path
 from astropy.io import fits

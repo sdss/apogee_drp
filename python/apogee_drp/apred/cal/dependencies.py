@@ -1,9 +1,79 @@
-"""Plan APOGEE calibration dependencies before starting worker jobs (v3).
+"""Work out which calibrations each calibration product needs, without building anything.
 
-The calibration builders historically call ``makecal`` recursively.  That is
-convenient interactively, but it means dependencies outside a requested MJD
-range are discovered serially inside a Slurm job.  This module computes the
-complete graph up front without creating any products.
+Most calibration products need others: a flat needs a dark, a PSF needs a
+dark, flat, sparse, fiber and Littrow, an LSF needs a multiwave and a PSF,
+and so on.  IDL makecal found these by calling itself recursively while
+building, so inside one Slurm job, one at a time.  This module computes
+the whole graph up front instead.  It is used by
+
+* ``mkmastercals`` (:func:`calibration_dependency_tree`), to see which
+  master calibrations a range of MJDs needs and which are missing, before
+  it submits the makecal jobs;
+* :func:`apogee_drp.apred.makecal.makecal` with ``dependencies=True``, to
+  build a product's missing prerequisites first.
+
+The pieces
+----------
+:class:`CalibrationNode`
+    One product: its type and name, e.g. ``CalibrationNode("dark",
+    "53540002")``.
+:class:`CalibrationDependencyResolver`
+    Knows the rules.  :meth:`~CalibrationDependencyResolver.direct_dependencies`
+    gives a product's direct prerequisites, read from its row of the
+    master calibration file and the calibrations valid on its MJD;
+    :meth:`~CalibrationDependencyResolver.resolve` follows them
+    recursively.  A product that already exists is a leaf: its own
+    prerequisites are not followed, so old calibrations are never rebuilt
+    because a new product refers to them.
+:class:`CalibrationGraph`
+    The result: the products, which exist, and the edges.
+    :meth:`~CalibrationGraph.topological_levels` orders them so that each
+    level needs only products of earlier levels (the build order), and
+    :meth:`~CalibrationGraph.format_tree` prints them.
+
+The rules (direct prerequisites; "valid" = the one valid on the product's MJD)
+-----------------------------------------------------------------------------
+Each rule lists exactly the calibrations the product's builder uses
+(tests/calibration/test_dependency_rules_match_builders.py checks this).
+"Reduction" means the valid dark, flat and BPM: builders that reduce
+exposures with ``process()`` need all three, as ``process`` reads
+apBPM-<darkid>.  "Its PSF" is the extraction PSF, as makecal's
+``_selected_psf`` chooses it: the ``psfid`` option, else the ``modelpsf``
+option or the valid model PSF.  On nights with no model PSF (the plate
+era) the builder uses the night's nearest existing PSF, which needs no
+building, so the rule then lists none.
+
+=============  ==============================================================
+detector       none
+dark           none (made from the raw ramps alone)
+flat           the valid dark
+bpm            the dark and flat in its row
+fiber          the valid dark, flat and BPM
+sparse         the valid dark, flat, BPM and fiber
+littrow        the valid dark, flat, BPM, sparse and fiber
+psf            as littrow, plus the valid littrow
+modelpsf       the sparse and psf in its row
+wave           reduction, and the row's psfid (else its PSF)
+multiwave      for each arc pair in its row: reduction and the valid model
+               PSF on the pair's night (the builder measures the lines
+               itself, so no wave solutions are needed)
+lsf            reduction, the valid multiwave and the psf in its row
+persist        reduction
+persistmodel   none (made outside the pipeline)
+dailywave      the valid BPM, fiber and model PSF (for the night's arcs)
+fpi            reduction, the night's dailywave, and its PSF
+flux           reduction, the valid littrow, persist and wave, and its PSF
+response       the flux calibration of the same exposure, the valid wave
+telluric       its wave (or dailywave) and lsf (or dailylsf)
+dailylsf       the valid lsf and the night's dailywave
+=============  ==============================================================
+
+Example
+-------
+>>> from apogee_drp.apred.cal.dependencies import calibration_dependency_tree
+>>> graph = calibration_dependency_tree(61390, 61398, apred="daily",   # doctest: +SKIP
+...                                     telescope="apo25m")
+>>> graph.required_by_type()          # the missing products, by type   # doctest: +SKIP
 """
 
 from __future__ import annotations
@@ -14,7 +84,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
-from ..mkcal import getnums
+from .index import getnums
 
 __all__ = [
     "CalibrationNode",
@@ -159,7 +229,7 @@ def calibration_dependency_tree(
 
     See Also
     --------
-    apogee_drp.apred.cal.makecal.makecal : Build a product, with
+    apogee_drp.apred.makecal.makecal : Build a product, with
         ``dependencies=True`` to build its missing prerequisites.
 
     Examples
@@ -210,7 +280,7 @@ def calibration_dependency_tree(
             )
         calfile = os.path.join(drp_dir, "data", "cal", load.instrument + ".par")
 
-    from ..mkcal import readcal
+    from .index import readcal
 
     caldict = readcal(calfile)
     exists = (lambda node: apload_exists(load, node)) if check_exists else None
@@ -426,7 +496,7 @@ class CalibrationDependencyResolver:
     """Work out which calibrations each calibration product needs.
 
     The rules here mirror what each builder in
-    :mod:`apogee_drp.apred.cal.makecal` looks up, so that the whole graph
+    :mod:`apogee_drp.apred.makecal` looks up, so that the whole graph
     can be known before anything is built.  For each product, the
     prerequisites are either named in its master calibration row (e.g. a
     BPM's ``darkid`` and ``flatid``) or are the calibrations valid at the
@@ -446,7 +516,7 @@ class CalibrationDependencyResolver:
         the graph.  Default None: treat everything as missing.
     options : dict, optional
         ``makecal`` options that change which PSF a product uses
-        (``psfid``, ``modelpsf``, ``librarypsf``) and so change its
+        (``psfid``, ``modelpsf``) and so change its
         prerequisites.  Default None.
     """
 
@@ -554,6 +624,26 @@ class CalibrationDependencyResolver:
         """The non-None nodes as a set."""
         return {node for node in nodes if node is not None}
 
+    def _extraction_psf(self, mjd: int, *, use_psfid: bool = True):
+        """The PSF a builder extracts with, as makecal's ``_selected_psf``:
+        the ``psfid`` option, else the ``modelpsf`` option or the model
+        PSF valid at ``mjd`` (none in the plate era: the builder then uses
+        an existing PSF of the night).
+        """
+        psfid = self.options.get("psfid", self.options.get("psf"))
+        if use_psfid and psfid is not None:
+            return self.node("psf", psfid)
+        modelpsf = self.options.get("modelpsf")
+        return (self.node("modelpsf", modelpsf) if modelpsf is not None
+                else self._valid("modelpsf", mjd))
+
+    def _reduction(self, mjd: int) -> list:
+        """What ``process()`` reduces exposures with: the dark and flat
+        valid at ``mjd``, and the BPM (``process`` reads apBPM-<darkid>).
+        """
+        return [self._valid("dark", mjd), self._valid("flat", mjd),
+                self._valid("bpm", mjd)]
+
     def direct_dependencies(self, node: CalibrationNode) -> set[CalibrationNode]:
         """Return the calibrations one product needs directly (not recursively).
 
@@ -583,12 +673,15 @@ class CalibrationDependencyResolver:
             If the row has no frames, or the type has no rule.
         """
 
+        # One rule per calibration type (see the table in the module
+        #  docstring).  _valid(type, mjd) is the calibration of that type
+        #  valid on mjd; node(type, name) one named in the product's row.
         kind, name = node.caltype, node.name
         if kind == "detector":
             return set()
         if kind == "dark":
-            mjd = self._row_mjd("dark", name, "frames")
-            return self._clean([self._valid("det", mjd)])
+            # build_dark uses no other calibration (only the raw ramps)
+            return set()
         if kind == "flat":
             mjd = self._row_mjd("flat", name, "frames")
             return self._clean([self._valid("dark", mjd)])
@@ -604,6 +697,7 @@ class CalibrationDependencyResolver:
             mjd = self._row_mjd("fiber", name)
             return self._clean([
                 self._valid("dark", mjd), self._valid("flat", mjd),
+                self._valid("bpm", mjd),
             ])
         if kind == "sparse":
             mjd = self._row_mjd("sparse", name, "frames")
@@ -615,7 +709,8 @@ class CalibrationDependencyResolver:
             mjd = self._row_mjd("littrow", name) if kind == "littrow" else self._mjd(name)
             dependencies = [
                 self._valid("dark", mjd), self._valid("flat", mjd),
-                self._valid("sparse", mjd), self._valid("fiber", mjd),
+                self._valid("bpm", mjd), self._valid("sparse", mjd),
+                self._valid("fiber", mjd),
             ]
             if kind == "psf":
                 dependencies.append(self._valid("littrow", mjd))
@@ -627,46 +722,43 @@ class CalibrationDependencyResolver:
                 self.node("psf", row["psf"]),
             ])
         if kind == "wave":
+            # The arcs are reduced with process(), and extracted with the
+            #  row's PSF, or else the usual PSF choice
             row = self._row("wave", name, required=False)
             if row is None:
                 mjd = self._mjd(name)
-                psfid = self.options.get("psfid", self.options.get("psf"))
-                if psfid is not None:
-                    psf = self.node("psf", psfid)
-                elif self.options.get("librarypsf"):
-                    psf = None
-                else:
-                    modelpsf = self.options.get("modelpsf")
-                    psf = (
-                        self.node("modelpsf", modelpsf)
-                        if modelpsf is not None else self._valid("modelpsf", mjd)
-                    )
+                psf = self._extraction_psf(mjd)
             else:
                 frames = getnums(str(row["frames"]))
                 mjd = self._mjd(frames[0])
-                psf = self.node("psf", row["psfid"])
-            return self._clean([
-                self._valid("bpm", mjd), self._valid("fiber", mjd), psf,
-            ])
+                psf = (self.node("psf", row["psfid"])
+                       if row["psfid"] not in (None, 0, "0", "")
+                       else self._extraction_psf(mjd))
+            return self._clean(self._reduction(mjd) + [psf])
         if kind == "multiwave":
+            # The builder measures the lines of each arc pair itself
+            #  (build_wave with nofit, extracted with the model PSF valid on
+            #  the pair's night, which it makes if missing), so a multiwave
+            #  needs what those reductions need, not full wave solutions.
             row = self._row("multiwave", name)
             frames = getnums(str(row["frames"])) or []
-            # MKMULTIWAVE calls MAKECAL,WAVE on every other frame; adjacent
-            # entries are normally the paired arc exposures for one solution.
-            return self._clean(self.node("wave", frame) for frame in frames[::2])
+            dependencies = []
+            for frame in frames[::2]:
+                mjd = self._mjd(frame)
+                dependencies += self._reduction(mjd)
+                dependencies.append(self._extraction_psf(mjd, use_psfid=False))
+            return self._clean(dependencies)
         if kind == "lsf":
             row = self._row("lsf", name)
             frames = getnums(str(row["frames"]))
             mjd = self._mjd(frames[0])
-            return self._clean([
+            return self._clean(self._reduction(mjd) + [
                 self._valid("multiwave", mjd),
                 self.node("psf", row["psfid"]),
             ])
         if kind == "persist":
             mjd = self._row_mjd("persist", name)
-            return self._clean([
-                self._valid("dark", mjd), self._valid("flat", mjd),
-            ])
+            return self._clean(self._reduction(mjd))
         if kind == "persistmodel":
             return set()
         if kind == "dailywave":
@@ -674,49 +766,34 @@ class CalibrationDependencyResolver:
             dependencies = [
                 self._valid("bpm", mjd), self._valid("fiber", mjd),
             ]
-            if not self.options.get("librarypsf"):
-                modelpsf = self.options.get("modelpsf")
-                dependencies.append(
-                    self.node("modelpsf", modelpsf)
-                    if modelpsf is not None else self._valid("modelpsf", mjd)
-                )
+            modelpsf = self.options.get("modelpsf")
+            dependencies.append(
+                self.node("modelpsf", modelpsf)
+                if modelpsf is not None else self._valid("modelpsf", mjd)
+            )
             return self._clean(dependencies)
         if kind == "fpi":
+            # The night's FPI exposures are reduced with process(); the
+            #  solution starts from the night's DailyWave
             mjd = self._mjd(name)
-            dependencies = [
-                self._valid("fiber", mjd), self.node("dailywave", mjd),
-            ]
-            psfid = self.options.get("psfid", self.options.get("psf"))
-            if psfid is not None:
-                dependencies.append(self.node("psf", psfid))
-            elif not self.options.get("librarypsf"):
-                modelpsf = self.options.get("modelpsf")
-                dependencies.append(
-                    self.node("modelpsf", modelpsf)
-                    if modelpsf is not None else self._valid("modelpsf", mjd)
-                )
-            return self._clean(dependencies)
+            return self._clean(self._reduction(mjd) + [
+                self.node("dailywave", mjd), self._extraction_psf(mjd),
+            ])
         if kind == "flux":
+            # Reduced with process(), with the Littrow and persistence masks;
+            #  the wave solution is used for blackbody references
             mjd = self._mjd(name)
-            dependencies = [
-                self._valid("littrow", mjd), self._valid("wave", mjd),
-            ]
-            psfid = self.options.get("psfid", self.options.get("psf"))
-            if psfid is not None:
-                dependencies.append(self.node("psf", psfid))
-            elif not self.options.get("librarypsf"):
-                modelpsf = self.options.get("modelpsf")
-                dependencies.append(
-                    self.node("modelpsf", modelpsf)
-                    if modelpsf is not None else self._valid("modelpsf", mjd)
-                )
-            return self._clean(dependencies)
+            return self._clean(self._reduction(mjd) + [
+                self._valid("littrow", mjd), self._valid("persist", mjd),
+                self._valid("wave", mjd), self._extraction_psf(mjd),
+            ])
         if kind == "response":
-            row = self._row("response", name)
+            # build_response uses the flux calibration of the same
+            #  exposure and the wave solution valid on its night
+            self._row("response", name)
             mjd = self._mjd(name)
             return self._clean([
-                self.node("psf", row["psfid"]), self._valid("wave", mjd),
-                self._valid("fiber", mjd), self._valid("littrow", mjd),
+                self.node("flux", name), self._valid("wave", mjd),
             ])
         if kind == "telluric":
             parts = name.split("-")
@@ -804,6 +881,7 @@ class CalibrationDependencyResolver:
             the calibration file.
         """
 
+        # The roots as nodes, with their names normalized
         normalized = set()
         for item in roots:
             if isinstance(item, CalibrationNode):
@@ -838,6 +916,7 @@ class CalibrationDependencyResolver:
                 visit(dependency)
             visiting.remove(node)
 
+        # Resolve every root, depth first
         for root in sorted(normalized):
             visit(root)
         return graph

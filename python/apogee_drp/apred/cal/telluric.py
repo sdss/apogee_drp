@@ -1,11 +1,41 @@
-"""Build APOGEE telluric model calibrations (apTelluric).
+"""Build the APOGEE telluric model calibration (apTelluric).
 
 Python version of IDL ``mktelluric.pro``/``aptelluric_convolve.pro``.  The
-telluric correction of science spectra fits a combination of CH4, CO2 and
-H2O absorption models, each on a grid of airmass and scale (column
-amount).  These models are high resolution, so this module puts them on
-each fiber's wavelength grid and convolves them with the fiber's LSF ahead
-of time.  :func:`build_telluric` is the entry point.
+telluric correction of science spectra (in ap1dvisit) fits a combination
+of CH4, CO2 and H2O absorption models, each on a grid of airmass and scale
+(column amount).  The models are at high resolution, so this module puts
+them on each fiber's wavelength grid and convolves them with the fiber's
+LSF ahead of time.  An apTelluric is named ``<waveid>-<lsfid>``: one for
+every wavelength solution (usually a night's DailyWave) and LSF pair.
+``makecal --telluric <waveid>-<lsfid>`` calls :func:`build_telluric`.
+
+What :func:`build_telluric` does
+--------------------------------
+1. Checks the wavelength solution and LSF exist, and reads the telluric
+   model grids (:func:`load_telluric_models`).
+2. For each chip, and each fiber:
+
+   a. samples the fiber's wavelength solution on a finer grid,
+      ``oversample`` (2) points per pixel, extended ``extend`` (20)
+      pixels past each end (:func:`oversampled_wavelength`);
+   b. convolves every model with the fiber's LSF on that grid: with the
+      full Gauss-Hermite LSF, computed on a finer internal grid
+      (``compute_oversample``, 10) for accuracy
+      (:func:`convolve_gauss_hermite_models`), or with the LSF's Gaussian
+      approximation (:func:`convolve_telluric_models`).
+
+3. Writes apTelluric-<chip>-<waveid>-<lsfid> and the marker file
+   apTelluric-<waveid>-<lsfid>.dat.
+
+``compute_oversample=2`` reproduces IDL; the default of 10 is more
+accurate (the IDL products carry a sampling error of up to a few percent
+of the line depth).
+
+Example
+-------
+>>> from apogee_drp.apred.cal.telluric import build_telluric
+>>> build_telluric("61398-53780015", apred="daily",   # doctest: +SKIP
+...                telescope="apo25m")
 """
 
 from __future__ import annotations
@@ -741,6 +771,7 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
     waveid, lsfid = parse_telluric_id(tellid)
     name = f"{waveid}-{lsfid}"
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(
         load, "telluric", name, clobber=clobber, unlock=unlock,
         waittime=(0 if nowait else 10), verbose=verbose,
@@ -751,7 +782,7 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
             raise RuntimeError(
                 f"Telluric product {name} resolved to {len(outputs)} files; "
                 f"expected {len(CHIPS)}")
-        # A 5-digit wave ID is a daily wavecal named by MJD (apWave-a-61381),
+        # 1. The input files.  A 5-digit wave ID is a daily wavecal named by MJD (apWave-a-61381),
         # not an exposure number, so it needs the unpadded dailywave layout.
         waveproduct = "dailywave" if int(waveid) < 10_000_000 else "wave"
         wavefiles = load.product_files(waveproduct, waveid)
@@ -763,9 +794,12 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
         if missing:
             raise FileNotFoundError(
                 "Missing Telluric dependency files: " + ", ".join(missing))
+        # The high-resolution model grids of the three molecules
         model_wave, models, metadata = load_telluric_models(model_directory)
         for chip, wavefile, lsffile, output in zip(
                 CHIPS, wavefiles, lsffiles, outputs):
+            # 2. This chip's wavelengths and LSF.  The full Gauss-Hermite
+            #  convolution is used when the LSF is Gauss-Hermite
             wave_grid = _load_wave_grid(wavefile)
             lsf_parameters, lsf_array, lsf_method = _load_lsf(lsffile)
             use_full = bool(full) and lsf_method in {
@@ -776,11 +810,13 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
                 raise ValueError(
                     f"Wave and LSF fiber counts differ for chip {chip}: "
                     f"{wave_grid.shape[0]} != {nfiber}")
+            # a. Each fiber's wavelengths on the oversampled grid
             sampled = [oversampled_wavelength(
                 wave_grid[fiber], oversample=oversample, extend=extend)
                 for fiber in range(nfiber)]
             fine_pixel = np.asarray([item[0] for item in sampled])
             fine_wave = np.asarray([item[1] for item in sampled])
+            # b. Convolve every model with each fiber's LSF
             if use_full:
                 convolved = convolve_gauss_hermite_models(
                     model_wave, models, fine_wave, fine_pixel,
@@ -795,6 +831,7 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
                     model_wave, models, fine_wave, lsf_array,
                     oversample=oversample)
                 convolution_method = "GAUSSIAN"
+            # 3. Write apTelluric-<chip>-<waveid>-<lsfid>
             _write_telluric(
                 output, fine_wave, convolved,
                 {**metadata, "convsamp": (compute_oversample if use_full
@@ -805,6 +842,7 @@ def build_telluric(tellid, *, apred="daily", telescope="apo25m",
                 print(f" writing Telluric chip {chip}: {output}")
         if not load.product_exists("telluric", name):
             raise RuntimeError(f"Telluric {name} did not create all chip files")
+        # The marker file IDL makecal checks for
         directory = Path(load.filename("Telluric", num=0, directory=True))
         prefix = getattr(
             load, "prefix", "ap" if "apo" in load.telescope else "as")

@@ -63,7 +63,8 @@ def test_sparse_dependency_closure_has_no_fiber_sparse_cycle():
     fiber = CalibrationNode("fiber", "15001")
     assert fiber in graph.dependencies[sparse]
     assert sparse not in graph.dependencies[fiber]
-    assert CalibrationNode("detector", "10001") in graph.nodes
+    # The dark build uses no other calibration, so no detector is needed
+    assert CalibrationNode("detector", "10001") not in graph.nodes
 
 
 def test_modelpsf_tree_includes_old_sparse_and_psf_dependencies():
@@ -123,9 +124,9 @@ def test_roots_for_mjds_selects_only_overlapping_products():
 
 
 def test_public_function_plans_range(monkeypatch, tmp_path):
-    from apogee_drp.apred import mkcal
+    from apogee_drp.apred.cal import index
 
-    monkeypatch.setattr(mkcal, "readcal", lambda filename: sample_caldict())
+    monkeypatch.setattr(index, "readcal", lambda filename: sample_caldict())
     graph = calibration_dependency_tree(
         12,
         13,
@@ -138,7 +139,7 @@ def test_public_function_plans_range(monkeypatch, tmp_path):
 
     assert graph.roots == {CalibrationNode("sparse", "16001")}
     assert CalibrationNode("fiber", "15001") in graph.nodes
-    assert CalibrationNode("detector", "10001") in graph.nodes
+    assert CalibrationNode("bpm", "14001") in graph.nodes
 
 
 def test_dailywave_dependencies_include_psf_model_by_default():
@@ -157,17 +158,17 @@ def test_dailywave_dependencies_include_psf_model_by_default():
     }
 
 
-def test_library_psf_omits_model_psf_dependencies():
-    resolver = CalibrationDependencyResolver(
-        sample_caldict_with_additional_types(), FakeLoad(),
-        options={"librarypsf": True},
-    )
+def test_no_model_psf_on_the_night_lists_no_psf():
+    # Plate era: no modelpsf row is valid, so the builder uses an existing
+    #  PSF of the night and the rule lists no PSF to build
+    caldict = sample_caldict_with_additional_types()
+    caldict["modelpsf"] = caldict["modelpsf"][:0]
+    resolver = CalibrationDependencyResolver(caldict, FakeLoad())
 
     daily = resolver.direct_dependencies(CalibrationNode("dailywave", "12"))
     fpi = resolver.direct_dependencies(CalibrationNode("fpi", "12001"))
 
-    assert CalibrationNode("modelpsf", "18001") not in daily
-    assert CalibrationNode("modelpsf", "18001") not in fpi
+    assert not any(node.caltype in ("modelpsf", "psf") for node in daily | fpi)
     assert CalibrationNode("dailywave", "12") in fpi
 
 
@@ -179,7 +180,11 @@ def test_flux_dependencies_honor_explicit_psf():
 
     dependencies = resolver.direct_dependencies(CalibrationNode("flux", "12001"))
 
+    # process() reduces it with the dark, flat and BPM (no persist row here)
     assert dependencies == {
+        CalibrationNode("dark", "12001"),
+        CalibrationNode("flat", "13001"),
+        CalibrationNode("bpm", "14001"),
         CalibrationNode("littrow", "17001"),
         CalibrationNode("wave", "19001"),
         CalibrationNode("psf", "18002"),

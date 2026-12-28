@@ -88,9 +88,67 @@ def test_build_dark_validates_empty_input_before_io():
         dark.build_dark([])
 
 
-def test_build_dark_rejects_unported_psf_branch_before_io():
-    with pytest.raises(NotImplementedError, match="psfid"):
-        dark.build_dark([12345678], psfid=12345679)
+def _synthetic_epsf(rows, half=7, sigma=1.2, n=2048):
+    """Gaussian EPSF profiles (unit area per column) at the given rows."""
+    epsf = []
+    for fiber, row in enumerate(rows):
+        lo, hi = row - half, row + half
+        y = np.arange(lo, hi + 1, dtype=float)
+        profile = np.exp(-0.5 * ((y - row) / sigma) ** 2)
+        profile /= profile.sum()
+        epsf.append({"fiber": fiber, "lo": lo, "hi": hi,
+                     "img": np.repeat(profile[:, None], n, axis=1)})
+    return epsf
+
+
+def _fiber_light(epsf, amplitude, n=2048):
+    image = np.zeros((n, n))
+    for p in epsf:
+        image[p["lo"]:p["hi"] + 1, :] += p["img"] * amplitude
+    return image
+
+
+def test_subtract_fiber_light_removes_traces_and_keeps_detector_signal():
+    rows = np.arange(200, 1900, 20)
+    epsf = _synthetic_epsf(rows)
+    light = _fiber_light(epsf, 100.0)            # counts per read
+    nread = 4
+    level = 0.5 * np.arange(nread)               # detector dark current
+    cube = np.stack([level[i] + i * light for i in range(nread)]).astype(np.float32)
+    original = cube.copy()
+    dark.subtract_fiber_light(cube, epsf)
+    # Reads 0 and 1 are not changed
+    np.testing.assert_array_equal(cube[:2], original[:2])
+    # Most of the trace light is gone from reads 2 on.  With IDL's two
+    #  passes about 10% is left: the 10x10 background median also takes
+    #  some trace light, and the second pass only partly corrects it.
+    for i in range(2, nread):
+        residual = cube[i] - level[i]
+        peak = (i * light)[rows[5], 1000]
+        assert np.abs(residual[150:1950, 100:1950]).max() < 0.15 * peak
+    # Between the traces the detector signal is kept
+    np.testing.assert_allclose(cube[3, 1010, 100:1950], level[3], atol=0.05)
+    # More passes converge
+    more = original.copy()
+    dark.subtract_fiber_light(more, epsf, niter=4)
+    assert (np.abs(more[3] - level[3]).max()
+            < 0.2 * np.abs(cube[3] - level[3]).max())
+
+
+def test_combine_dark_ramps_with_epsf_matches_subtraction_then_chi2():
+    rows = np.arange(300, 1800, 25)
+    epsf = _synthetic_epsf(rows)
+    light = _fiber_light(epsf, 40.0).astype(np.float32)
+    nread, nframe = 8, 3
+    ramps = np.stack([np.stack([i * light for i in range(nread)])
+                      for _ in range(nframe)]).astype(np.float32)
+    plain, _, _, _, _ = dark.combine_dark_ramps(ramps)
+    cleaned, chi2, _, _, _ = dark.combine_dark_ramps(ramps, epsf=epsf)
+    # Without the EPSF the traces stay in the dark; with it they are removed
+    assert plain[5, rows[3], 1000] > 0.9 * 5 * light[rows[3], 1000]
+    assert cleaned[5, rows[3], 1000] < 0.2 * plain[5, rows[3], 1000]
+    # chi2 is about the cleaned dark, so it is larger on the traces
+    assert chi2[5, rows[3], 1000] > chi2[5, rows[3] + 12, 1000]
 
 
 def test_combine_dark_ramps_chi2_detects_frame_scatter():

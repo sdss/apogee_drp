@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from apogee_drp.apred.cal import fpi as fv
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
 from apogee_drp.apred.process import process
 
@@ -78,22 +78,6 @@ def test_fpi_exposures_requires_columns():
         fv.fpi_exposures(rows)
 
 
-def test_select_library_psf(monkeypatch):
-    import apogee_drp.apred.cal.getpsfcal as module
-    calls = []
-    monkeypatch.setattr(module, "getpsfcal",
-                        lambda *args, **kwargs: calls.append((args, kwargs)) or 55)
-    assert fv._select_library_psf(123, mjd=60000, telescope="apo25m") == 55
-    assert calls[0][1]["psflibrary"] is True
-
-
-def test_select_library_psf_requires_result(monkeypatch):
-    import apogee_drp.apred.cal.getpsfcal as module
-    monkeypatch.setattr(module, "getpsfcal", lambda *args, **kwargs: -1)
-    with pytest.raises(RuntimeError, match="No library PSF"):
-        fv._select_library_psf(123, mjd=60000, telescope="apo25m")
-
-
 def patch_builder(monkeypatch, tmp_path, *, create_outputs=True):
     load = FakeLoad(tmp_path)
     monkeypatch.setattr(fv.apload, "ApLoad", lambda **kwargs: load)
@@ -139,26 +123,9 @@ def test_build_fpi_uses_model_psf(monkeypatch, tmp_path):
     assert process_calls[0][1]["modelpsf"] == "40-50"
 
 
-def test_build_fpi_resolves_library_psf(monkeypatch, tmp_path):
-    _, _, process_calls, _ = patch_builder(monkeypatch, tmp_path)
-    monkeypatch.setattr(fv, "_select_library_psf", lambda *args, **kwargs: 77)
-    fv.build_fpi(123, librarypsf=True, night_exposures=[123])
-    assert process_calls[0][1]["psfid"] == 77
-
-
-@pytest.mark.parametrize("kwargs", [
-    {"librarypsf": True, "psfid": 5},
-    {"librarypsf": True, "modelpsf": "4-5"},
-])
-def test_build_fpi_rejects_conflicting_psf_selection(monkeypatch, tmp_path, kwargs):
-    patch_builder(monkeypatch, tmp_path)
-    with pytest.raises(ValueError, match="cannot be combined"):
-        fv.build_fpi(123, night_exposures=[123], **kwargs)
-
-
 def test_build_fpi_requires_psf_selection(monkeypatch, tmp_path):
     patch_builder(monkeypatch, tmp_path)
-    with pytest.raises(ValueError, match="psfid, modelpsf, or librarypsf"):
+    with pytest.raises(ValueError, match="psfid or modelpsf is required"):
         fv.build_fpi(123, night_exposures=[123])
 
 
@@ -241,7 +208,7 @@ def test_process_rejects_modelpsf_without_dense_psf_id(tmp_path):
 
 def test_makecal_fpi_dispatches_numbered_builder(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(makecal, "build_fpi",
+    monkeypatch.setattr("apogee_drp.apred.cal.fpi.build_fpi",
                         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},

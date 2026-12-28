@@ -1,9 +1,29 @@
-"""Build the nightly APOGEE Fabry-Perot (FPI) wavelength calibration.
+"""Build the APOGEE nightly Fabry-Perot (FPI) wavelength calibration (apWaveFPI).
 
-The FPI gives a dense comb of lines at very stable wavelengths.  Combined
-with the daily arc solution, it gives a more precise wavelength solution
-for each fiber.  :func:`build_fpi` is the entry point; the fitting is done
-by :func:`apogee_drp.apred.fpi.dailyfpiwave`.
+Python version of the FPI branch of IDL ``makecal.pro`` (``mkfpi``).  The
+FPI etalon gives a dense comb of lines at very stable wavelengths, seen in
+two dedicated fibers in every science exposure and in full-frame FPI
+exposures.  Combined with the night's arc solution (DailyWave), the FPI
+exposures of a night give a more precise wavelength solution for each
+fiber.  ``makecal --fpi <expnum>`` calls :func:`build_fpi` with the
+calibrations valid on the exposure's MJD.
+
+What :func:`build_fpi` does
+---------------------------
+1. Finds all the FPI exposures of the night (:func:`fpi_exposures`, from
+   the exposure log); the requested one must be among them.
+2. Takes the PSF to extract with: the given ``psfid`` or ``modelpsf``
+   (``makecal`` chooses it; see ``_selected_psf`` in
+   :mod:`apogee_drp.apred.makecal`).
+3. Reduces all of them to 1D.
+4. Fits the solution with :func:`apogee_drp.apred.fpi.dailyfpiwave`, and
+   checks that apWaveFPI-<chip>-<mjd>-<expnum> was written.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.fpi import build_fpi
+>>> build_fpi(58190009, apred="daily", telescope="apo25m",   # doctest: +SKIP
+...           darkid=..., flatid=..., modelpsf=...)
 """
 
 from __future__ import annotations
@@ -72,17 +92,6 @@ def _discover_exposures(*, observatory, mjd, verbose=False):
         fieldinfo=False))
 
 
-def _select_library_psf(number, *, mjd, telescope, unlock=False):
-    """Library PSF matching an exposure (via getpsfcal); raise if none."""
-    from .getpsfcal import getpsfcal
-    selected = getpsfcal(
-        number, mjd=mjd, telescope=telescope, psflibrary=True,
-        unlock=unlock)
-    if selected is None or int(selected) <= 0:
-        raise RuntimeError(f"No library PSF was found for exposure {int(number):08d}")
-    return int(selected)
-
-
 def _process_exposures(exposures, *, load, darkid, flatid, psfid,
                        modelpsf, clobber, unlock, verbose):
     """Reduce the FPI exposures to ap1D with the given calibrations."""
@@ -105,7 +114,7 @@ def _run_fpi_solution(mjd, *, observatory, apred, number, clobber, verbose):
 
 def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
               darkid=None, flatid=None, psfid=None, modelpsf=None,
-              fiberid=None, librarypsf=False, clobber=False, unlock=False,
+              fiberid=None, clobber=False, unlock=False,
               verbose=False, night_exposures=None):
     """Build the FPI wavelength solution (apWaveFPI) of one night.
 
@@ -115,7 +124,7 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
     1. Finds the night's FPI exposures in the exposure list (or uses
        ``night_exposures``) and checks that ``fpiid`` is one of them.
     2. Processes them all to ap1D (``process``) with the given dark,
-       flat and PSF, model PSF or library PSF.
+       flat and PSF or model PSF.
     3. Runs :func:`apogee_drp.apred.fpi.dailyfpiwave`: it measures the
        FPI line positions in exposure ``fpiid``, gets their wavelengths
        from the daily arc solution, and refits the wavelength solution of
@@ -145,11 +154,6 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
         Model PSF used for extraction instead of ``psfid``.
     fiberid : int, optional, keyword-only
         Ignored.
-    librarypsf : bool, optional, keyword-only
-        Pick the best-matching PSF from the PSF library
-        (:func:`~.getpsfcal.getpsfcal`).  Cannot be used with ``psfid`` or
-        ``modelpsf``.  One of the three PSF options is required.  Default
-        False.
     clobber : bool, optional, keyword-only
         Rebuild, and reprocess the exposures, even if they exist.
         Default False.
@@ -170,9 +174,9 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
     ValueError
         If ``fpiid`` is empty or not an FPI exposure of its night, ``name``
         differs from it, no FPI exposures are found, or the PSF options are
-        missing or conflict.
+        both missing.
     RuntimeError
-        If no library PSF matches, or the solution files were not written.
+        If the solution files were not written.
 
     Notes
     -----
@@ -195,11 +199,13 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
     load = apload.ApLoad(apred=apred, telescope=telescope)
     mjd = int(load.cmjd(number))
     observatory = telescope[:3].lower()
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "fpi", output_name, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # 1. All the FPI exposures of the night
         exposures = (_discover_exposures(
             observatory=observatory, mjd=mjd, verbose=verbose)
             if night_exposures is None else
@@ -213,19 +219,14 @@ def build_fpi(fpiid, *, name=None, apred="daily", telescope="apo25m",
             print(f"Found {len(exposures)} FPI exposures for MJD {mjd}: "
                   + ", ".join(f"{value:08d}" for value in exposures))
 
-        selected_psf = psfid
-        if librarypsf:
-            if psfid is not None or modelpsf is not None:
-                raise ValueError(
-                    "librarypsf cannot be combined with psfid or modelpsf")
-            selected_psf = _select_library_psf(
-                number, mjd=mjd, telescope=telescope, unlock=unlock)
-        if selected_psf is None and modelpsf is None:
-            raise ValueError("psfid, modelpsf, or librarypsf is required")
+        # 2. The PSF to extract with
+        if psfid is None and modelpsf is None:
+            raise ValueError("psfid or modelpsf is required")
 
+        # 3. Reduce them to 1D, and 4. fit the FPI solution
         _process_exposures(
             exposures, load=load, darkid=darkid, flatid=flatid,
-            psfid=selected_psf, modelpsf=modelpsf, clobber=clobber,
+            psfid=psfid, modelpsf=modelpsf, clobber=clobber,
             unlock=unlock, verbose=verbose)
         _run_fpi_solution(
             mjd, observatory=observatory, apred=apred, number=number,

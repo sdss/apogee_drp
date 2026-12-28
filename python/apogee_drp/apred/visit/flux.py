@@ -14,7 +14,7 @@ import numpy as np
 
 from .output import BADERR
 from ...datamodel.frame import ChipFrame, Frame
-from ...utils import idl
+from ...utils import numerics
 from ...utils.numerics import idl_robust_poly_fit
 
 BADMASK = 16639
@@ -141,7 +141,7 @@ def _fit_relative_response(
                 + star_offsets[star_index]
             )
             # IDL: thresh = 3*mad(flx-modelflx) > 0.1  (mad includes 1.4826)
-            threshold = max(3.0 * idl.mad(logflux - model), 0.1)
+            threshold = max(3.0 * numerics.mad(logflux - model), 0.1)
             logflux[np.abs(logflux - model) > threshold] = np.nan
             design_parts.append(block)
             value_parts.append(logflux)

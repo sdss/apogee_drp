@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import apogee_drp
-from apogee_drp.apred.cal import makecal as makecal_module
+from apogee_drp.apred import makecal as makecal_module
 
 
 class FakeLoad:
@@ -29,7 +29,7 @@ def run_lsf_builder(monkeypatch, table, dailylsf):
     monkeypatch.delenv('APOGEE_DRP_DAILYLSF', raising=False)
     monkeypatch.setitem(apogee_drp.config, 'dailylsf', dailylsf)
     calls = []
-    monkeypatch.setattr(makecal_module, 'build_lsf',
+    monkeypatch.setattr('apogee_drp.apred.cal.lsf.build_lsf',
                         lambda frames, waveid, **kw: calls.append(kw))
     monkeypatch.setattr(makecal_module.CalibrationContext, 'calibrations',
                         lambda self, mjd: {'multiwaveid': 53780001})
@@ -71,7 +71,7 @@ MULTIWAVE_TABLE = np.array(
 @pytest.mark.parametrize('wing', [None, 'table', 'measure'])
 def test_lsf_passes_wing_mode_and_era_arcs(monkeypatch, wing):
     calls = []
-    monkeypatch.setattr(makecal_module, 'build_lsf',
+    monkeypatch.setattr('apogee_drp.apred.cal.lsf.build_lsf',
                         lambda frames, waveid, **kw: calls.append(kw))
     monkeypatch.setattr(makecal_module.CalibrationContext, 'calibrations',
                         lambda self, mjd: {'multiwaveid': 53780001})

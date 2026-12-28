@@ -53,7 +53,7 @@ from scipy.ndimage import median_filter
 from .. import datamodel as dm
 from ..datamodel.fitsio import new_header
 from ..datamodel.frame import ChipFrame
-from ..utils import apzip,utils
+from ..utils import apzip,numerics,utils
 from ..utils.bitmask import PixelBitMask
 
 try:
@@ -174,117 +174,6 @@ class ExposureProcessRecord:
     status: str
     elapsed_seconds: float
     error: str | None = None
-
-
-if NUMBA_AVAILABLE:
-
-    @njit(cache=True)
-    def _rolling_nanmedian_numba_float32(
-        values: np.ndarray,
-        width: int,
-    ) -> np.ndarray:
-        """Numba kernel for IDL-compatible float32 rolling nanmedians."""
-
-        nrow, nvalue = values.shape
-        result = values.copy()
-        if width <= 1:
-            return result
-        left = width // 2
-        right = width - left
-        scratch = np.empty(width, dtype=np.float32)
-
-        for row in range(nrow):
-            for index in range(left, nvalue - right):
-                count = 0
-                start = index - left
-                for offset in range(width):
-                    value = values[row, start + offset]
-                    if np.isfinite(value):
-                        # Insertion sorting is efficient for APOGEE's
-                        # eleven-element windows and avoids allocations.
-                        position = count
-                        while (
-                            position > 0
-                            and scratch[position - 1] > value
-                        ):
-                            scratch[position] = scratch[position - 1]
-                            position -= 1
-                        scratch[position] = value
-                        count += 1
-                if count == 0:
-                    result[row, index] = np.nan
-                elif count % 2 == 1:
-                    result[row, index] = scratch[count // 2]
-                else:
-                    result[row, index] = (
-                        scratch[count // 2 - 1] + scratch[count // 2]
-                    ) / np.float32(2.0)
-
-            for index in range(left):
-                result[row, index] = result[row, left]
-            last = nvalue - right - 1
-            for index in range(nvalue - right, nvalue):
-                result[row, index] = result[row, last]
-        return result
-
-else:
-
-    def _rolling_nanmedian_numba_float32(
-        values: np.ndarray,
-        width: int,
-    ) -> np.ndarray:
-        """Raise when the optional Numba rolling-median kernel is unavailable."""
-
-        raise RuntimeError("Numba is not available")
-
-
-def _rolling_nanmedian(a: np.ndarray, width: int) -> np.ndarray:
-    """Median-filter the last axis using IDL ``MEDFILT2D`` edge behavior.
-
-    This reproduces ``MEDFILT2D(array, width, DIM=2, /EDGE_COPY, /EVEN)``
-    from the APOGEE IDL pipeline.  Only positions containing a complete
-    ``width``-element window are filtered.  The first ``width // 2`` output
-    values are set to the first complete-window median.  The final
-    ``width - width // 2`` values are set to the last complete-window
-    median.  Consequently, an odd-width filter has one more copied value at
-    the end than at the beginning.
-
-    NumPy's median convention for an even number of finite samples—averaging
-    the two middle values—matches IDL's ``/EVEN`` keyword.  NaNs are ignored
-    here because saturated or otherwise rejected read differences are
-    represented by NaNs in the Python implementation.
-
-    Parameters
-    ----------
-    a
-        Input array.  Filtering is performed along its final axis.
-    width
-        Number of samples in each complete median window.  It must not exceed
-        the length of the final axis.
-
-    Returns
-    -------
-    numpy.ndarray
-        Median-filtered array with the same shape as ``a``.
-    """
-
-    values = np.asarray(a)
-    normalized_width = max(1, int(width))
-    if (
-        NUMBA_AVAILABLE
-        and values.ndim == 2
-        and values.dtype == np.dtype(np.float32)
-        and normalized_width < values.shape[-1]
-    ):
-        return _rolling_nanmedian_numba_float32(
-            values,
-            normalized_width,
-        )
-    return utils.idl_median_filter_1d(
-        values,
-        normalized_width,
-        edge_copy=True,
-    )
 
 
 def _expand_quadrants(values: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
@@ -462,7 +351,7 @@ def reference_correct(
         if indiv == 1:
             correction = ref
         elif indiv > 1:
-            correction = utils.idl_median_filter_2d(ref, indiv)
+            correction = numerics.idl_median_filter_2d(ref, indiv)
         elif indiv < 0:
             correction = mean_ref
         else:
@@ -477,18 +366,18 @@ def reference_correct(
         if vertical:
             for q in range(4):
                 sl = slice(q * 512, (q + 1) * 512)
-                rlo = utils.idl_mean_float(red[2:4, sl],ignore_nonfinite=True)
-                rhi = utils.idl_mean_float(red[2045:2047, sl],ignore_nonfinite=True)
+                rlo = numerics.idl_mean_float(red[2:4, sl],ignore_nonfinite=True)
+                rhi = numerics.idl_mean_float(red[2045:2047, sl],ignore_nonfinite=True)
                 # float32 arithmetic as IDL LONG -= FLOAT (see _idl_long_float)
                 red[:,sl] = (_idl_long_float(red[:,sl]) - np.float32(rlo) * (np.float32(1.0) - yfrac[:,None])).astype(work)
                 red[:,sl] = (_idl_long_float(red[:,sl]) - np.float32(rhi) * yfrac[:,None]).astype(work)
 
         if horizontal:
-            clo = utils.idl_mean_float(red[:, 1:4],axis=1,ignore_nonfinite=True,)
-            chi = utils.idl_mean_float(red[:, 2044:2047],axis=1,ignore_nonfinite=True)
+            clo = numerics.idl_mean_float(red[:, 1:4],axis=1,ignore_nonfinite=True,)
+            chi = numerics.idl_mean_float(red[:, 2044:2047],axis=1,ignore_nonfinite=True)
             # aprefcorr: medfilt1d(clo,7,/edge) on 2048 values
-            slo = utils.idl_median_filter_1d(clo[None, :], 7, edge_copy=True, medfilt1d=True)[0]
-            shi = utils.idl_median_filter_1d(chi[None, :], 7, edge_copy=True, medfilt1d=True)[0]
+            slo = numerics.idl_medfilt1d(clo, 7, edge_copy=1, dtype=np.float32)
+            shi = numerics.idl_medfilt1d(chi, 7, edge_copy=1, dtype=np.float32)
             if noflip:
                 red = (red- (slo[:, None]* (np.float32(1.0) - xfrac[None, :])
                         + shi[:, None] * xfrac[None, :])).astype(work)
@@ -504,7 +393,8 @@ def reference_correct(
                             - np.median(red[:, 1024:1125], axis=1)
                             + np.median(red[:, 1536:1637], axis=1)
                             - np.median(red[:, 1435:1536], axis=1))
-            offset = utils.idl_median_filter_1d(offset[None, :], 7, edge_copy=True, medfilt1d=True)[0]
+            offset = numerics.idl_medfilt1d(offset, 7, edge_copy=1,
+                                            dtype=np.result_type(offset, np.float32))
             red[:, 1024:1536] = (_idl_long_float(red[:, 1024:1536]) + np.float32(offset)[:, None]).astype(work)
 
         red[saturated] = 65_535
@@ -720,7 +610,8 @@ def detect_and_fix_cosmic_rays(
     model = np.broadcast_to(median[:, None], dc.shape).copy()
     width = min(11, dc.shape[1])
     if dc.shape[1] > width:
-        model = _rolling_nanmedian(dc, width)
+        # MEDFILT2D(dCounts, 11, dim=2, /edge_copy, /even) in ap3dproc.pro
+        model = numerics.idl_medfilt2d(dc, width, edge_copy=True, even=True)
         bad = ~np.isfinite(model)
         model[bad] = np.broadcast_to(median[:, None], dc.shape)[bad]
     variability = dln.mad(dc - median[:, None], axis=1, zero=True) / np.maximum(median, 0.001)
@@ -1146,9 +1037,9 @@ def process_array(
         # IDL uses MEDIAN(ref, DIM=1) without /EVEN. Because the reference
         # output has 512 columns, it selects the upper middle value rather
         # than averaging the central pair as np.median would.
-        ref_profile = utils.idl_median(ref, axis=1).astype(np.float32)
-        smooth_profile = utils.idl_median_filter_1d(ref_profile[None, :], 7,
-                                                    edge_copy=False)[0]
+        ref_profile = numerics.median(ref, axis=1).astype(np.float32)
+        smooth_profile = numerics.idl_medfilt1d(ref_profile, 7,
+                                                dtype=np.float32)
         ref -= smooth_profile[:, None]
         science = image[:, :2048].copy()
         _reference_subtract_image(science, ref)
@@ -1222,7 +1113,7 @@ def process_array(
     _update_header(hdr,nread=nread,gain=float(np.median(gain_image)),
         # AP3DPROC uses MEDIAN([sample_noise]) without /EVEN. The helper also
         # ignores the minority of non-finite per-pixel noise estimates.
-        readnoise=float(utils.idl_median(sample_noise[np.isfinite(sample_noise)])),
+        readnoise=float(numerics.median(sample_noise[np.isfinite(sample_noise)])),
         up_the_ramp=up_the_ramp,
         nfowler=None if up_the_ramp else nf,
         global_variability=global_variability,
@@ -2035,7 +1926,7 @@ def ap3d(
         if load_factory is None:
             load_factory = _apload.ApLoad
     if make_calibrations and calibration_builder is None:
-        from apogee_drp.apred.cal.makecal import makecal
+        from apogee_drp.apred.makecal import makecal
 
         calibration_builder = makecal
 

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import persistence as persist
 from apogee_drp.apred.cal import utils as cal_utils
 
@@ -335,7 +335,7 @@ def test_unexpected_registry_file_count_fails(monkeypatch, tmp_path):
 def test_makecal_persist_dispatches_current_builder(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(
-        makecal, "build_persist",
+        "apogee_drp.apred.cal.persistence.build_persist",
         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={},

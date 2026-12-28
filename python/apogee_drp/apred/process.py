@@ -18,6 +18,7 @@ import numpy as np
 from ..utils.apload import ApLoad
 from .ap2d import ap2dproc
 from .ap3d import process_file
+from .cal.utils import nearest_night_psf
 
 __all__ = ["ProcessRecord", "process"]
 
@@ -52,28 +53,6 @@ class ProcessRecord:
     input_file: str
     output_file: str | None
     elapsed: float
-
-
-def _nearest_night_psf(load: ApLoad, number: int) -> int | None:
-    """Closest-numbered complete PSF from the same day, as ``mkplan`` picks it.
-
-    The production path (``bin/ap2d`` -> ``mkplan``) traces with the night's
-    PSF and uses the model PSF only for the profiles.
-    """
-    from glob import glob
-    import os
-
-    base = ("%08d" % int(number))[:4]
-    directory = os.path.dirname(str(load.filename("PSF", num=int(number), chip="b")))
-    prefix = getattr(load, "prefix", "ap")
-    candidates = []
-    for filename in glob(os.path.join(directory, f"{prefix}PSF-b-{base}????.fits")):
-        stem = os.path.basename(filename)[len(prefix) + 6:len(prefix) + 14]
-        if stem.isdigit() and load.product_exists("psf", int(stem)):
-            candidates.append(int(stem))
-    if not candidates:
-        return None
-    return min(candidates, key=lambda value: abs(value - int(number)))
 
 
 def _id(current: int | None, legacy: int | None, name: str) -> int | None:
@@ -250,7 +229,7 @@ def process(
     if selected_psfid is None and legacy_psf is None:
         # Trace with the night's PSF (as mkplan does); fall back to the model
         # PSF's own dense PSF only when the night has none.
-        selected_psfid = _nearest_night_psf(load, numbers[0])
+        selected_psfid = nearest_night_psf(load, numbers[0])
         if selected_psfid is None:
             selected_psfid = modelpsf_psfid
 

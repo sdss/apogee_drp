@@ -1,21 +1,66 @@
-"""Build APOGEE Fiber, Sparse, PSF, and ModelPSF calibration products.
+"""Build the APOGEE fiber trace, sparse, PSF and model PSF calibrations.
 
-The four products share tracing and empirical-PSF algorithms but expose
-separate builders and product contracts. Arrays use NumPy/FITS ``(y, x)``
-ordering; trace images use ``(fiber, x)``.
+Python version of IDL ``mkfiber.pro``, ``mkepsf.pro``/``apmkpsf_epsf.pro``
+and ``mkmodelpsf.pro``.  ap2d needs to know where each of the 300 fibers
+falls on the detector (the traces) and the shape of its light across the
+rows (the PSF) to extract spectra.  Four products are made here:
+
+=============  ==============================================  ==================
+Product        What it is                                      Builder
+=============  ==============================================  ==================
+fiber          The row of every fiber on each chip: the        :func:`build_fiber`
+               reference that tells which trace is which
+               fiber (master; from one flat).
+sparse         Profiles from exposures where only every few    :func:`build_sparse`
+               fibers are lit, so neighbours do not overlap
+               (apSparse, apEPSF; master).
+psf            The traces and empirical PSF of one flat        :func:`build_psf`
+               (apPSF, apEPSF, apETrace; daily).  Extraction
+               uses it.
+modelpsf       A grid of PSF profiles by fiber and column,     :func:`build_modelpsf`
+               from a sparse and a PSF (apPSFModel; master).
+=============  ==============================================  ==================
+
+How the builders work
+---------------------
+All of them first reduce the exposures to 2D with ap3d (no cosmic-ray
+detection, Fowler-1 sampling), then for each chip:
+
+1. Find the traces (:func:`find_traces`): smooth each row over
+   ``average`` columns, find the peaks in the middle columns, and match
+   each to the nearest reference fiber position (from the fiber
+   calibration, or the default positions in
+   ``$APOGEE_DRP_DIR/data/cal``), then follow it across the chip.
+2. Measure the PSF profiles (:func:`build_empirical_psf_idl`): for each
+   trace, the light in each column between it and its neighbours.  The
+   sparse build separates neighbours with a Gaussian model; the PSF build
+   uses the sparse profiles to separate them.
+3. Write the products.
+
+The fiber build stops after step 1 (it adds any fibers it did not find,
+from the reference).  The model PSF build reduces nothing: it bins the
+profiles of an existing PSF and sparse into a grid.
+
+Arrays are NumPy ``(y, x)``; trace arrays are ``(fiber, x)``.
+
+Example
+-------
+>>> from apogee_drp.apred.cal.psfcal import build_psf
+>>> build_psf(58190003, apred="daily", telescope="apo25m",   # doctest: +SKIP
+...           darkid=..., flatid=..., bpmid=..., sparseid=..., fiberid=...)
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import warnings
 from pathlib import Path
 from typing import Mapping, Sequence
 
 import numpy as np
 from astropy.io import fits
 from scipy.ndimage import uniform_filter1d
-from scipy.signal import find_peaks
 
 from ... import datamodel as dm
 from ...datamodel.calibration import PSFCal, PSFModel, Sparse, Trace
@@ -23,7 +68,7 @@ from .. import ap3d
 from ..psf import loadepsf, makeprofilegrid, saveepsf
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
-from ...utils import idl
+from ...utils import numerics
 from .utils import average_calibration_frames, product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -65,74 +110,249 @@ class TraceSolution:
     mean_distance: float
 
 
-def _quadratic_peak(profile, index):
-    """Sub-pixel peak position from a parabola through the maximum and its two
-    neighbours (``index`` itself at an edge or for a flat top).
-    """
-    if index <= 0 or index >= len(profile) - 1:
-        return float(index)
-    values = np.asarray(profile[index - 1:index + 2], float)
-    if not np.all(np.isfinite(values)):
-        return float(index)
-    curvature = values[0] - 2 * values[1] + values[2]
-    if curvature == 0:
-        return float(index)
-    offset = 0.5 * (values[0] - values[2]) / curvature
-    return float(index + np.clip(offset, -1, 1))
-
-
 def _match_peaks(peaks, reference, tolerance=2.0):
-    """Match detected peaks to unique reference fibers."""
+    """Match detected peaks to unique reference fibers, as IDL
+    ``apmkpsf_epsf`` does.
+
+    1. Each peak goes to the nearest reference position, if it is closer
+       than ``tolerance`` pixels.
+    2. When several peaks go to the same fiber, the one kept is the one
+       whose signed offset (peak - reference) is closest to the mean
+       offset of all matched peaks, i.e. the closest after allowing for
+       a shift of the whole frame.  IDL only does this when it finds more
+       than 300 peaks (and otherwise keeps every duplicate); here it is
+       always done, since each fiber can only have one trace.
+    """
+    reference = np.asarray(reference, float)
     candidates = []
     for peak in np.asarray(peaks, float):
         fiber = int(np.argmin(np.abs(reference - peak)))
-        distance = float(abs(reference[fiber] - peak))
-        if distance < tolerance:
-            candidates.append((distance, fiber, peak))
+        offset = float(peak - reference[fiber])
+        if abs(offset) < tolerance:
+            candidates.append((fiber, peak, offset))
+    if not candidates:
+        empty = np.array([], dtype=float)
+        return np.array([], dtype=int), empty, empty
+    # IDL: offset1 = offset[ind]-mean(offset), keep the smallest |offset1|
+    mean_offset = float(np.mean([offset for _, _, offset in candidates]))
     best = {}
-    for distance, fiber, peak in sorted(candidates):
-        best.setdefault(fiber, (distance, peak))
+    for fiber, peak, offset in candidates:
+        if (fiber not in best
+                or abs(offset - mean_offset) < abs(best[fiber][1] - mean_offset)):
+            best[fiber] = (peak, offset)
     fibers = np.array(sorted(best), dtype=int)
-    positions = np.array([best[fiber][1] for fiber in fibers], dtype=float)
-    distances = np.array([best[fiber][0] for fiber in fibers], dtype=float)
+    positions = np.array([best[fiber][0] for fiber in fibers], dtype=float)
+    distances = np.array([abs(best[fiber][1]) for fiber in fibers], dtype=float)
     return fibers, positions, distances
 
 
-def _centroid(profile, center, half_width=2):
-    """Flux-weighted centroid of the positive pixels within ``half_width`` of
-    ``center`` (NaN if none).
+def _robust_mean_rows(values, maxiter=20):
+    """IDL ``robust_mean`` (no ``sig``) of each row of a 2-D array.
+
+    Starts from the median and the MAD sigma, then iterates: keep the
+    values within 2.5 sigma of the mean (3, then 4 sigma if none are left),
+    and take their mean and standard deviation, until the mean, the sigma
+    and the number kept stop changing.  NaNs are ignored.
+
+    Parameters
+    ----------
+    values : ndarray, shape (nrow, ncol)
+    maxiter : int, optional
+        Most iterations, as IDL (20).
+
+    Returns
+    -------
+    mean : ndarray, shape (nrow,)
+        NaN for a row with no finite values.
     """
-    lo = max(int(round(center)) - half_width, 0)
-    hi = min(int(round(center)) + half_width + 1, profile.size)
-    values = np.asarray(profile[lo:hi], float)
-    coordinates = np.arange(lo, hi, dtype=float)
-    good = np.isfinite(values) & (values > 0)
-    total = np.sum(values[good])
-    if total <= 0:
-        return np.nan
-    return float(np.sum(coordinates[good] * values[good]) / total)
+    data = np.asarray(values, float)
+    finite = np.isfinite(data)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mean = np.nanmedian(data, axis=1)
+        sigma = numerics.mad(data, axis=1)
+        nkeep = finite.sum(axis=1)
+        for _ in range(maxiter + 1):
+            dev = np.abs(data - mean[:, None])
+            keep = finite & (dev <= 2.5 * sigma[:, None])
+            for nsig in (3.0, 4.0):
+                empty = keep.sum(axis=1) == 0
+                keep[empty] = (finite & (dev <= nsig * sigma[:, None]))[empty]
+            nosigma = ~(sigma > 0)
+            keep[nosigma] = finite[nosigma]
+            n = keep.sum(axis=1)
+            new_mean = np.where(n > 0, np.nansum(np.where(keep, data, 0.0), axis=1)
+                                / np.maximum(n, 1), np.nan)
+            resid = np.where(keep, data - new_mean[:, None], 0.0)
+            new_sigma = np.where(n > 1, np.sqrt(np.sum(resid**2, axis=1)
+                                                / np.maximum(n - 1, 1)), 0.0)
+            done = (np.abs(new_mean - mean) < 1e-24) & \
+                (np.abs(new_sigma - sigma) < 1e-24) & (n == nkeep)
+            mean, sigma, nkeep = new_mean, new_sigma, n
+            if np.all(done | ~np.isfinite(mean)):
+                break
+    return mean
+
+
+def _idl_smooth_nan(values, width):
+    """IDL ``SMOOTH(values, width, /NAN)`` in 1-D.
+
+    A boxcar mean of the finite values in a window of ``width`` (one more
+    if ``width`` is even, as IDL); the first and last ``width // 2``
+    values are left as they are (IDL with no ``/EDGE_*`` keyword).
+    """
+    data = np.asarray(values, float)
+    width = int(width) + (1 - int(width) % 2)
+    half = width // 2
+    good = np.isfinite(data)
+    total = uniform_filter1d(np.where(good, data, 0.0), width, mode="constant") * width
+    count = uniform_filter1d(good.astype(float), width, mode="constant") * width
+    out = data.copy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        inner = slice(half, len(data) - half)
+        out[inner] = np.where(count[inner] > 0.5, total[inner] / count[inner], np.nan)
+    return out
+
+
+def _findpeak(y, level):
+    """IDL ``findpeak(y, level=level)``: indices higher than both neighbours.
+
+    Where a neighbour difference is not finite the next-but-one neighbour
+    is used.  Neighbours wrap around at the ends (IDL ``SHIFT``).  Only
+    peaks above ``level`` are kept.
+    """
+    y = np.asarray(y, float)
+    with np.errstate(invalid="ignore"):
+        d0 = y - np.roll(y, 1)
+        bad = ~np.isfinite(d0)
+        d0[bad] = (y - np.roll(y, 2))[bad]
+        d1 = y - np.roll(y, -1)
+        bad = ~np.isfinite(d1)
+        d1[bad] = (y - np.roll(y, -2))[bad]
+        peaks = np.flatnonzero((d0 > 0) & (d1 > 0))
+        return peaks[y[peaks] > level]
+
+
+def _refine_peak(profile, index):
+    """IDL 3-point quadratic refinement of a peak, as ``apmkpsf_epsf``.
+
+    The vertex of the parabola through ``profile[index-1:index+2]``; the
+    integer index when the vertex falls outside that window (or the peak is
+    at an edge).
+    """
+    if index < 1 or index > len(profile) - 2:
+        return float(index)
+    ym, y0, yp = profile[index - 1:index + 2]
+    b = 0.5 * (yp - ym)
+    c = 0.5 * (yp + ym) - y0
+    if c == 0 or not np.isfinite(b / c):
+        return float(index)
+    center = index - b / (2 * c)
+    return float(center) if abs(center - index) <= 1 else float(index)
+
+
+def _follow_traces(flux, mask, centers, *, average=50, wind=2, smooth=None):
+    """Follow traces across the chip from the middle column, as IDL does.
+
+    Port of the trace-following loops of IDL ``apmkpsf_epsf.pro``.
+
+    1. Smooth each row with a running median over ``average`` columns
+       (IDL ``zap``), skipping NaN (bad) pixels.  Rows that are entirely
+       bad (mask bit 0), except the first and last 4, are set to 0 so they
+       do not stop the traces next to them.
+    2. Step from the middle column to column ``nx - 1 - average``, and from
+       the column left of the middle to column ``average``.  In each
+       column the centroid of a trace is the flux-weighted mean row of the
+       rows within ``wind`` of the previous position, rounded (IDL
+       ``TOTAL(y*psf)/TOTAL(psf)``: all pixels count, negative ones too).
+    3. A NaN in the window makes the centroid NaN: the column is left
+       out of the fit and the trace keeps its previous position.  (The
+       old port skipped NaN and negative pixels instead, so part-masked
+       windows biased the centroid and the trace walked onto a
+       neighbour.)
+
+    Parameters
+    ----------
+    flux : ndarray, shape (ny, nx)
+        Image with bad pixels already set to NaN.
+    mask : ndarray, shape (ny, nx)
+        Pixel mask (bit 0 marks an entirely bad row).
+    centers : ndarray, shape (ntrace,)
+        Row of each trace at the middle column.
+    average : int, optional, keyword-only
+        Running-median width, and the number of edge columns not
+        followed.  Default 50.
+    wind : int, optional, keyword-only
+        Half width in rows of the centroid window.  Default 2.
+    smooth : ndarray, shape (ny, nx), optional, keyword-only
+        The running-median image, if already made (``find_traces`` makes
+        it once for both the peak search and the trace following).
+
+    Returns
+    -------
+    trace : ndarray, shape (ntrace, nx)
+        Centroid of each trace in each column; NaN where not measured.
+    """
+    ny, nx = flux.shape
+    if smooth is None:
+        smooth = numerics.zap(flux, (2 * (int(average) // 2), 1))
+    smooth = np.array(smooth, float, copy=True)
+    rowbad = np.all((mask.astype(np.int64) & 1) != 0, axis=1)
+    rowbad[:4] = rowbad[ny - 4:] = False
+    smooth[rowbad] = 0.0
+
+    ntrace = len(centers)
+    trace = np.full((ntrace, nx), np.nan, dtype=float)
+    offsets = np.arange(-wind, wind + 1)
+    for columns in (range(nx // 2, nx - average),
+                    range(nx // 2 - 1, average - 1, -1)):
+        position = np.asarray(centers, float).copy()
+        for column in columns:
+            # IDL nint (round half away from zero) on rows >= 0, clipped
+            middle = np.clip(np.floor(position + 0.5).astype(int), 0, ny - 1)
+            rows = middle[:, None] + offsets[None, :]
+            inside = (rows >= 0) & (rows <= ny - 1)
+            rows = np.clip(rows, 0, ny - 1)
+            values = np.where(inside, smooth[rows, column], 0.0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                measured = (np.sum(values * rows, axis=1)
+                            / np.sum(values, axis=1))
+            trace[:, column] = measured
+            good = np.isfinite(measured)
+            position[good] = measured[good]
+    return trace
 
 
 def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
                 match_tolerance=2.0, bad_pixel_bits=None):
     """Find the fiber traces on one chip of a flat-field exposure.
 
-    1. Masked pixels are set to NaN and each row is boxcar smoothed over
-       ``average`` columns, ignoring NaNs.
-    2. A vertical profile is made by summing the 201 middle columns, and
-       peaks above ``threshold`` x the highest peak (and at least 5000
-       counts) are found and refined to sub-pixel positions with a
-       parabola.
+    1. Masked pixels are set to NaN and each row is smoothed with a running
+       median over ``average`` columns (IDL ``zap``), which also rejects
+       cosmic-ray remnants and hot pixels.
+    2. As IDL ``apmkpsf_epsf``: a vertical profile is the robust
+       (2.5-sigma clipped) mean of columns 900-1100 of each row, times 201,
+       smoothed over 5 rows (IDL ``smooth(p,4,/nan)``).  Peaks higher than
+       both neighbours and above ``threshold`` x the highest peak (and at
+       least 5000) are found (IDL ``findpeak``) and refined with a
+       3-point parabola.
     3. Each peak is matched to the nearest reference position within
        ``match_tolerance`` pixels; this gives the fiber row of the trace.
-       When two peaks match the same fiber, the closer one is kept.
+       When two peaks match the same fiber, the one kept is the one
+       closest once the mean offset of all peaks (a shift of the whole
+       frame) is allowed for, as IDL does.
        Unmatched peaks are dropped, and fibers with no peak (e.g. dead
        fibers) are left out.
     4. Each trace is followed column by column outward from the middle,
-       with a flux-weighted centroid in a 5-pixel window around the
-       previous column's position.
-    5. A quadratic in x is fit to each trace's centroids, ignoring
-       ``min(average, nx/4)`` columns at each edge.
+       as IDL ``apmkpsf_epsf`` does (see :func:`_follow_traces`): on a
+       running median of each row over ``average`` columns (IDL ``zap``),
+       a flux-weighted centroid of the 5 rows around the previous
+       column's position.  A column whose window has a masked pixel gives
+       no centroid, and the trace keeps its last position, so masked
+       regions can not pull a trace onto its neighbour.  Columns within
+       ``average`` of the edges are not followed.
+    5. A quadratic in x is fit to each trace's centroids between columns
+       ``average`` and ``nx - 1 - average`` (exclusive).
 
     Parameters
     ----------
@@ -144,7 +364,7 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
         order (usually 300 values).  From the Fiber calibration or the
         default fiber positions file.
     average : int, optional, keyword-only
-        Width in columns of the boxcar smoothing.  Default 50.
+        Width in columns of the running median.  Default 50.
     threshold : float, optional, keyword-only
         Smallest peak to keep, as a fraction of the highest peak.
         Default 0.05.
@@ -178,23 +398,20 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
         raise ValueError("average is incompatible with the detector width")
     bits = PixelBitMask().badval() if bad_pixel_bits is None else bad_pixel_bits
     flux[(mask.astype(np.uint64) & int(bits)) != 0] = np.nan
-    values = np.where(np.isfinite(flux), flux, 0.0)
-    weights = np.isfinite(flux).astype(float)
-    smooth_values = uniform_filter1d(values, average, axis=1, mode="nearest")
-    smooth_weights = uniform_filter1d(weights, average, axis=1, mode="nearest")
-    smooth = np.full_like(flux, np.nan)
-    np.divide(smooth_values, smooth_weights, out=smooth,
-              where=smooth_weights > 0)
+    # IDL: psf = zap(red,[average,1]), a running median along each row
+    smooth = numerics.zap(flux, (2 * (int(average) // 2), 1))
 
+    # IDL: p[i] = robust_mean(psf[900:1100,i])*201; ps = smooth(p,4,/nan);
+    # ploc = findpeak(ps,level=max([thresh*high,5000.]))
     nx = flux.shape[1]
     center = nx // 2
-    lo, hi = max(center - 100, 0), min(center + 101, nx)
-    profile = np.nansum(smooth[:, lo:hi], axis=1)
+    lo, hi = max(center - 124, 0), min(center + 77, nx)    # columns 900-1100
+    profile = _robust_mean_rows(smooth[:, lo:hi]) * (hi - lo)
+    profile = _idl_smooth_nan(profile, 4)
     high = float(np.nanmax(profile))
     minimum = max(threshold * high, 5000.0)
-    peak_indices, _ = find_peaks(profile, height=minimum, distance=3)
-    refined = np.array([_quadratic_peak(profile, index)
-                        for index in peak_indices])
+    peak_indices = _findpeak(profile, minimum)
+    refined = np.array([_refine_peak(profile, index) for index in peak_indices])
     fibers, centers, distances = _match_peaks(
         refined, reference, tolerance=match_tolerance)
     if fibers.size == 0:
@@ -202,29 +419,15 @@ def find_traces(frame, reference_positions, *, average=50, threshold=0.05,
     if fibers.size > reference.size:
         raise ValueError("More traces were matched than reference fibers")
 
-    trace = np.full((fibers.size, nx), np.nan, dtype=float)
-    trace[:, center] = centers
-    previous = centers.copy()
-    for column in range(center + 1, nx):
-        for index in range(fibers.size):
-            measured = _centroid(smooth[:, column], previous[index])
-            if np.isfinite(measured):
-                trace[index, column] = measured
-                previous[index] = measured
-    previous = centers.copy()
-    for column in range(center - 1, -1, -1):
-        for index in range(fibers.size):
-            measured = _centroid(smooth[:, column], previous[index])
-            if np.isfinite(measured):
-                trace[index, column] = measured
-                previous[index] = measured
+    trace = _follow_traces(flux, mask, centers, average=average, smooth=smooth)
 
     x = np.arange(nx, dtype=float)
     coefficients = np.zeros((fibers.size, 3), dtype=float)
     fitted = np.empty_like(trace)
-    edge = min(average, max(nx // 4, 1))
     for index in range(fibers.size):
-        good = np.isfinite(trace[index]) & (x > edge) & (x < nx - edge)
+        # IDL: gd = where(y gt average and y lt 2047-average and finite(trace))
+        good = (np.isfinite(trace[index]) & (x > average)
+                & (x < nx - 1 - average))
         if good.sum() < 3:
             raise ValueError(f"Insufficient valid centroids for fiber {fibers[index]}")
         coefficients[index] = np.polynomial.polynomial.polyfit(
@@ -294,53 +497,6 @@ def build_empirical_psf(frame, solution, *, half_width=7,
         })
     return output
 
-
-
-def _idl_scat_level(flux):
-    """Level subtracted by IDL ``scat_remove, a, scat=1`` (no mask)."""
-    flux = np.asarray(flux, dtype=float)
-    bottom = idl.median(flux[5:11, 100:1948], dtype=np.float64)
-    top = idl.median(flux[2038:2043, 100:1948], dtype=np.float64)
-    return 0.5 * (bottom + top)
-
-
-def _idl_scat_grid(flux, nbox=51):
-    """Scattered-light surface of IDL ``scat_remove, a, scat=2``.
-
-    MMM sky values of nbox x nbox boxes on a 41x41 grid, bilinearly
-    interpolated; pixels within 4 of the edges get 0.
-    """
-    t = np.asarray(flux, dtype=float).copy()
-    t[~np.isfinite(t) | (t < -10)] = 1e10
-    half = nbox // 2
-    centers = list(range(4, 2045, nbox))
-    grid = np.zeros((len(centers), len(centers)))      # [ix, iy] as in IDL
-    for ii, i in enumerate(centers):
-        i1, i2 = max(4, i - half), min(2044, i + half)
-        for jj, j in enumerate(centers):
-            j1, j2 = max(4, j - half), min(2044, j + half)
-            value, sigma = idl.mmm(t[j1:j2 + 1, i1:i2 + 1], highbad=1e5)
-            if sigma > 0:
-                grid[ii, jj] = value
-    ramp = np.arange(nbox, dtype=float)
-    yramp, xramp = np.meshgrid(ramp, ramp, indexing="ij")   # numpy [y, x]
-    w1 = (nbox - xramp) / nbox * (nbox - yramp) / nbox
-    w2 = xramp / nbox * (nbox - yramp) / nbox
-    w3 = (nbox - xramp) / nbox * yramp / nbox
-    w4 = xramp / nbox * yramp / nbox
-    out = np.zeros_like(t)
-    starts = list(range(4 + half, 2044 - half + 1, nbox))
-    for ii, i in enumerate(starts):
-        for jj, j in enumerate(starts):
-            v1, v2 = grid[ii, jj], grid[ii + 1, jj]
-            v3, v4 = grid[ii, jj + 1], grid[ii + 1, jj + 1]
-            if v1 > 1e9:
-                v1 = v2
-            if v2 > 1e9:
-                v2 = v1
-            out[j - half:j + half + 1, i - half:i + half + 1] = (
-                v1 * w1 + v2 * w2 + v3 * w3 + v4 * w4)
-    return out
 
 
 def _idl_fill_bad_x(image, widths=(10, 50, 100, 200, 300)):
@@ -469,12 +625,12 @@ def build_empirical_psf_idl(frame, solution, *, sparse_profiles=None, dmax=7,
     mask = np.asarray(frame.get("mask", np.zeros(red.shape, int)))
     ny, nx = red.shape
     if scat == 2:
-        red -= _idl_scat_grid(red)
+        red -= numerics.scat_remove_surface(red)
     elif scat:
-        red -= _idl_scat_level(red)
+        red -= numerics.scat_remove_level(red)
     bits = PixelBitMask().badval() if bad_pixel_bits is None else int(bad_pixel_bits)
     red[(mask.astype(np.uint64) & bits) != 0] = np.nan
-    psf = idl.zap(red, (2 * (int(average) // 2), 1))
+    psf = numerics.zap(red, (2 * (int(average) // 2), 1))
     # IDL: where(mask[*,j] and badmask() gt 0) -- precedence makes this
     # bit 0 only; rows that are entirely bad are zeroed.
     rowbad = np.all((mask.astype(np.int64) & 1) != 0, axis=1)
@@ -828,17 +984,22 @@ def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
     ...             flatid=2410013, bpmid=15640003)
     """
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "fiber", frameid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # The y shift of the reference positions, per chip
         shifts = np.broadcast_to(0.0 if yshift is None else yshift, (3,))
+        # Reduce the flat to 2D
         ap3d.process_exposures(
             [frameid], load=load, darkid=darkid, flatid=flatid,
             bpmid=bpmid, overwrite=clobber, verbose=verbose,
             detect_cosmic_rays=False, up_the_ramp=False, nfowler=1)
         frames = load.frame(frameid)
+        # Find the traces of each chip, add the fibers not found from the
+        #  reference, and write them
         for index, chip in enumerate(CHIPS):
             frame = frames[chip]
             reference = (reference_positions[chip] if reference_positions
@@ -945,11 +1106,14 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
         raise ValueError("frames must contain at least one exposure")
     load = apload.ApLoad(apred=apred, telescope=telescope)
     outid = exposures[0]
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "sparse", outid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # Reduce the sparse exposures (up to maxread reads per chip), and
+        #  the darks taken with them, to 2D
         ap3d.process_exposures(
             exposures, load=load, darkid=darkid, flatid=flatid,
             bpmid=bpmid, maxread=maxread, overwrite=clobber,
@@ -977,6 +1141,8 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
         for index, chip in enumerate(CHIPS):
             # IDL mkepsf: NaN-propagating means, dark subtraction, then
             # /filter (makecal passes /filter, thresh=0.2, scat=2).
+            # The mean of the sparse frames, minus the mean of the darks,
+            #  with bad pixels filled along x
             red = _idl_mean_frames(
                 [frames_by_exposure[exposure][chip] for exposure in exposures],
                 bits)
@@ -993,6 +1159,7 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
                 "mask": (~np.isfinite(red)).astype(np.int64),
                 "header": frames_by_exposure[exposures[0]][chip]["header"].copy(),
             }
+            # 1. The traces, matched to the fiber calibration
             reference = _reference_positions(load, index, fiberid=fiberid)
             solution = find_traces(
                 frame, reference, average=average, threshold=threshold)
@@ -1001,6 +1168,7 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
             profiles = build_empirical_psf_idl(
                 frame, solution, sparse_profiles=None, dmax=int(dmax),
                 average=average, scat=scat)
+            # 3. Write apEPSF-<chip>-<id>, then the combined images (apSparse)
             saveepsf(outputs[index + 1], profiles, header=frame["header"],
                      compress=False)
         dm.write_files(Sparse(images=np.stack(chip_images),
@@ -1091,14 +1259,17 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
     if sparseid is None or int(sparseid) <= 0:
         raise ValueError("sparseid is required to build a full PSF calibration")
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "psf", frameid, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # The product files: apPSF, apEPSF and apETrace, for chips a, b, c
         psf_files = outputs[0:3]
         epsf_files = outputs[3:6]
         trace_files = outputs[6:9]
+        # Reduce the flat to 2D
         ap3d.process_exposures(
             [frameid], load=load, darkid=darkid, flatid=flatid,
             bpmid=bpmid, littrowid=littrowid, overwrite=clobber,
@@ -1107,15 +1278,17 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
         frames = load.frame(frameid)
         for index, chip in enumerate(CHIPS):
             frame = frames[chip]
+            # 1. The traces, matched to the fiber calibration
             reference = _reference_positions(load, index, fiberid=fiberid)
             solution = find_traces(frame, reference, average=average)
-            # IDL apmkpsf_epsf: deblend rows between neighbouring traces
+            # 2. The profiles.  IDL apmkpsf_epsf: deblend rows between neighbouring traces
             # using the sparse-PSF profiles (/scat level removal).
             sparse_profiles = loadepsf(
                 load.filename("EPSF", num=sparseid, chip=chip))
             profiles = build_empirical_psf_idl(
                 frame, solution, sparse_profiles=sparse_profiles, dmax=7,
                 average=average, scat=1)
+            # 3. Write the three files of this chip
             _write_psf(psf_files[index], frame, solution, profiles)
             saveepsf(epsf_files[index], profiles, header=frame["header"],
                      compress=False)
@@ -1274,11 +1447,13 @@ def build_modelpsf(name, *, sparseid, psfid, apred="daily",
     if int(nfbin) <= 0 or int(ncbin) <= 0:
         raise ValueError("nfbin and ncbin must be positive")
     load = apload.ApLoad(apred=apred, telescope=telescope)
+    # Skip if the product exists (unless clobber); otherwise lock it
     with product_build_lock(load, "modelpsf", name, clobber=clobber,
                             unlock=unlock, verbose=verbose) as (build, outputs):
         if not build:
             return
 
+        # The inputs: the sparse images and the PSF's apEPSF files
         sparse_file = load.filename("Sparse", num=sparseid)
         epsf_files = [load.filename("EPSF", num=psfid, chip=chip)
                       for chip in CHIPS]
@@ -1291,6 +1466,7 @@ def build_modelpsf(name, *, sparseid, psfid, apred="daily",
             raise FileNotFoundError(
                 "Missing ModelPSF inputs: " + ", ".join(missing))
 
+        # Average the profiles in bins of nfbin fibers by ncbin columns
         for chip, epsf_file, output in zip(CHIPS, epsf_files, outputs):
             _, mean_x, mean_y, profiles, offsets, _ = makeprofilegrid(
                 epsf_file, sparse_file, nfbin=nfbin, ncbin=ncbin,

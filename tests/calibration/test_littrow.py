@@ -7,8 +7,9 @@ import pytest
 from astropy.io import fits
 
 from apogee_drp.apred.cal import littrow as lit
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
+from apogee_drp.utils import numerics
 
 
 class FakeLoad:
@@ -88,14 +89,14 @@ def test_subtract_scattered_light_requires_finite_edges():
 
 def test_fill_nonfinite_nearest():
     values = np.array([[1.0, np.nan, 3.0], [4.0, 5.0, 6.0]])
-    filled = lit._fill_nonfinite_nearest(values)
+    filled = numerics.fill_nonfinite_nearest(values)
     assert np.all(np.isfinite(filled))
     assert filled[0, 0] == 1
 
 
 def test_fill_nonfinite_rejects_all_bad():
     with pytest.raises(ValueError, match="no finite"):
-        lit._fill_nonfinite_nearest(np.full((3, 3), np.nan))
+        numerics.fill_nonfinite_nearest(np.full((3, 3), np.nan))
 
 
 def test_make_littrow_mask_corrects_idl_axis_order():
@@ -241,7 +242,7 @@ def test_build_littrow_clears_lock_after_failure(monkeypatch, tmp_path):
 
 def test_makecal_littrow_dispatches_numbered_builder(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(makecal, "build_littrow",
+    monkeypatch.setattr("apogee_drp.apred.cal.littrow.build_littrow",
                         lambda *args, **kwargs: calls.append((args, kwargs)))
     load = FakeLoad(tmp_path)
     context = makecal.CalibrationContext(

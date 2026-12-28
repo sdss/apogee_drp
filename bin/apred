@@ -53,7 +53,7 @@ if __name__ == '__main__' :
     calmode = (base in ['cal.yaml','dailycal.yaml'] or '.cal' in base)
     if calmode:
         from apogee_drp.utils import plan as plan_utils
-        from apogee_drp.apred.cal import makecal as pymakecal
+        from apogee_drp.apred import makecal as pymakecal
         try:
             planstr = plan_utils.load(planfile,np=True)
         except Exception:

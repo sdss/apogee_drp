@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import copy
+import warnings
 import numpy as np
 import os
 import shutil
@@ -13,7 +14,7 @@ from scipy.signal import argrelextrema
 from scipy.optimize import curve_fit
 from astropy.table import Table
 import statsmodels.api as sm
-from ..utils import peakfit, mmm, apload, utils, plan
+from ..utils import peakfit, numerics, apload, utils, plan
 from numba import njit
 import copy
 import matplotlib
@@ -924,6 +925,51 @@ def avgprofile(fibs,cols,hdulist,fiber2hdu):
     return data, xbin, ybin, ybinsm
 
 
+def sparse_column_profile(sim, column, ncbin):
+    """Median row profile of a sparse image over ``ncbin`` columns.
+
+    The profile ``makeprofilegrid`` finds the sparse traces in: the median
+    of each row (4-2043) over columns ``column`` to ``column+ncbin``, with
+    rows 0-3 and 2044-2047 left at zero.  A row that is NaN in every one of
+    those columns (masked by the bad pixel mask) is filled by linear
+    interpolation from its neighbors.  Without this, one masked row made
+    ``np.max`` of the profile NaN, so no peak passed the threshold and the
+    model PSF build failed.
+
+    Parameters
+    ----------
+    sim : ndarray, shape (2048, 2048)
+        Sparse image of one chip, scattered light subtracted.
+    column : int
+        First column of the chunk.
+    ncbin : int
+        Number of columns in the chunk.
+
+    Returns
+    -------
+    sflux : ndarray of float, shape (2048,)
+        The row profile.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> sim = np.ones((2048, 2048)); sim[100, :50] = np.nan
+    >>> prof = sparse_column_profile(sim, 0, 50)
+    >>> bool(np.isfinite(prof).all()), float(prof[100]), float(prof[0])
+    (True, 1.0, 0.0)
+    """
+    sflux = np.zeros(2048, float)
+    with warnings.catch_warnings():
+        # An all-NaN row warns; it is filled below
+        warnings.simplefilter("ignore", RuntimeWarning)
+        sflux[4:2044] = np.nanmedian(sim[4:2044, column:column+ncbin], axis=1)
+    bad = ~np.isfinite(sflux)
+    if bad.any() and (~bad).any():
+        rows = np.arange(2048)
+        sflux[bad] = np.interp(rows[bad], rows[~bad], sflux[~bad])
+    return sflux
+
+
 def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False):
     """
     Construct a grid in X and Y across the detector of average
@@ -1020,9 +1066,8 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False):
     # Column loop
     for i,c in enumerate(columns):
         
-        # Get sparse profile
-        sflux = np.zeros(2048,float)
-        sflux[4:2044] = np.nanmedian(sim[4:2044,c:c+ncbin],axis=1)
+        # Get sparse profile (masked rows filled from their neighbors)
+        sflux = sparse_column_profile(sim, c, ncbin)
         # Find the peaks
         maxind, = argrelextrema(sflux, np.greater)
         gd, = np.where(sflux[maxind] > 0.1*np.max(sflux))
@@ -1521,8 +1566,12 @@ def loadepsf(filename):
 #    return epsf
 
 def scat_remove(a,scat=None,mask=None):
-    """
-    remove scattered light
+    """Remove scattered light from a transposed [x, y] chip image.
+
+    ``scat=1``: subtract one level, the mean of the median of rows 5-10 and
+    2038-2042 (columns 100-1947), ignoring masked pixels.  Otherwise
+    subtract the MMM surface of IDL ``scat_remove, scat=2``
+    (:func:`apogee_drp.utils.numerics.scat_remove_surface`).
     """
 
     if scat==1:
@@ -1540,61 +1589,11 @@ def scat_remove(a,scat=None,mask=None):
         flux -= scatlevel
 
     else:
-        # variable scattered light, but only works for sparse exposures
-        sz = a.ndim
-        t = np.copy(a)
-        bad = (~np.isfinite(t) | (t < -10))
-        t[bad] = 1e10
-        nbox = 51
-        grid = np.zeros((41,41),float)
-        ii = 0
-        for i in range(4,2045,nbox):
-            print(i)
-            jj = 0
-            for j in range(4,2045,nbox):
-                i1 = i-nbox//2
-                i2 = i+nbox//2
-                j1 = j-nbox//2
-                j2 = j+nbox//2
-                i1 = np.max([4,i1])
-                i2 = np.min([2044,i2])
-                j1 = np.max([4,j1])
-                j2 = np.min([2044,j2])
-                sky = t[i1:i2+1,j1:j2+1]
-                val,sig,skew = mmm.mmm(sky.ravel(),highbad=1e5)
-                if sig > 0: grid[ii,jj]=val
-                jj += 1
-            ii += 1
-  
-        vec1 = np.arange(nbox).astype(int)
-        vec2 = np.ones(nbox,float)
-        xramp = vec1.reshape(-1,1)*vec2.reshape(1,-1)
-        yramp = vec1.reshape(1,-1)*vec2.reshape(-1,1)
-        
-        w1 = (nbox-xramp)/nbox*(nbox-yramp)/nbox
-        w2 = xramp/nbox*(nbox-yramp)/nbox
-        w3 = (nbox-xramp)/nbox*yramp/nbox
-        w4 = xramp/nbox*yramp/nbox
-        
-        out = np.zeros((2048,2048),float)
-        ii = 0
-
-        for i in range(4+nbox//2,2045-nbox//2,nbox):
-            jj = 0
-            for j in range(4+nbox//2,2045-nbox//2,nbox):            
-                v1 = grid[ii,jj]
-                v2 = grid[ii+1,jj]
-                v3 = grid[ii,jj+1]
-                v4 = grid[ii+1,jj+1]
-                if v1 > 1e9: v1=v2
-                if v2 > 1e9: v2=v1
-                out[i-nbox//2:i+nbox//2+1,j-nbox//2:j+nbox//2+1] = v1*w1+v2*w2+v3*w3+v4*w4
-                jj += 1
-            ii += 1
-
+        # IDL scat=2: variable scattered light, only for sparse exposures.
+        # ``a`` is the transposed [x, y] image; numerics works in [y, x].
         flux = np.copy(a)
-        flux -= out
-        
+        flux -= numerics.scat_remove_surface(np.asarray(a).T).T
+
     return flux
 
 

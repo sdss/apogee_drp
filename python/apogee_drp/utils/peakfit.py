@@ -286,3 +286,33 @@ def findlines(frame,rows,waves,lines,out=None,verbose=False,estsig=2) :
 
     return linestr[0:nline]
 
+
+def quadratic_peak(profile, index):
+    """Sub-pixel peak position from a parabola through the maximum and its two
+    neighbours (``index`` itself at an edge or for a flat top).
+    """
+    if index <= 0 or index >= len(profile) - 1:
+        return float(index)
+    values = np.asarray(profile[index - 1:index + 2], float)
+    if not np.all(np.isfinite(values)):
+        return float(index)
+    curvature = values[0] - 2 * values[1] + values[2]
+    if curvature == 0:
+        return float(index)
+    offset = 0.5 * (values[0] - values[2]) / curvature
+    return float(index + np.clip(offset, -1, 1))
+
+
+def centroid(profile, center, half_width=2):
+    """Flux-weighted centroid of the positive pixels within ``half_width`` of
+    ``center`` (NaN if none).
+    """
+    lo = max(int(round(center)) - half_width, 0)
+    hi = min(int(round(center)) + half_width + 1, profile.size)
+    values = np.asarray(profile[lo:hi], float)
+    coordinates = np.arange(lo, hi, dtype=float)
+    good = np.isfinite(values) & (values > 0)
+    total = np.sum(values[good])
+    if total <= 0:
+        return np.nan
+    return float(np.sum(coordinates[good] * values[good]) / total)

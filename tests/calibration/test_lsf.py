@@ -8,7 +8,7 @@ from astropy.io import fits
 
 from apogee_drp.apred import process as process_module
 from apogee_drp.apred.cal import lsf as lv
-from apogee_drp.apred.cal import makecal
+from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
 
 
@@ -410,7 +410,7 @@ def test_build_lsf_full_uses_gauss_hermite_fitter(monkeypatch, tmp_path):
 
 def test_makecal_lsf_dispatches_current_builder(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(makecal, "build_lsf",
+    monkeypatch.setattr("apogee_drp.apred.cal.lsf.build_lsf",
                         lambda *args, **kwargs: calls.append((args, kwargs)))
     context = makecal.CalibrationContext(
         load=FakeLoad(tmp_path), calfile="cal.par", allcaldict={}, verbose=True)
@@ -429,7 +429,7 @@ def test_makecal_lsf_dispatches_current_builder(monkeypatch, tmp_path):
 def test_makecal_lsf_builds_missing_multiwave_and_psf_first(monkeypatch, tmp_path):
     """As mklsf.pro (MKPSF) and makecal.pro: missing inputs are made first."""
     order = []
-    monkeypatch.setattr(makecal, "build_lsf",
+    monkeypatch.setattr("apogee_drp.apred.cal.lsf.build_lsf",
                         lambda *args, **kwargs: order.append("lsf"))
     monkeypatch.setattr(makecal, "multiwave",
                         lambda name, ctx: order.append(("multiwave", name, ctx.clobber)))

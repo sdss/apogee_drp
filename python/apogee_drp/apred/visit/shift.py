@@ -17,7 +17,7 @@ from scipy.signal import find_peaks
 
 from ...datamodel.frame import ChipFrame, Frame
 
-from ...utils import idl
+from ...utils import numerics
 
 
 @dataclass
@@ -473,7 +473,7 @@ def dither_shift(
             values = fit_values[rows, columns]
             pars, *_ = np.linalg.lstsq(design, values, rcond=None)
             residual = values - design @ pars
-            mad = idl.mad(residual)       # IDL mad(), with the 1.4826 factor
+            mad = numerics.mad(residual)       # IDL mad(), with the 1.4826 factor
             if not np.isfinite(mad) or mad == 0:
                 break
             reject = np.abs(residual) > 5.0 * mad
