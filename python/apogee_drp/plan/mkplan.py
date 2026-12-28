@@ -370,8 +370,8 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
            dark=False,extra=False,sky=False,plugid=None,fixfiberid=None,stars=None,
            names=None,onem=False,hmags=None,mapper_data=None,suffix=None,
            ignore=False,test=False,logger=None,configid=None,designid=None,
-           fieldid=None,fps=False,force=False,fpi=None,ap3d=False,ap2d=False,
-           waveid=None,psflibrary=None,modelpsf=None,clobber=False):
+           fieldid=None,fps=False,force=False,fpi=None,ap3d=False,
+           waveid=None,modelpsf=None,clobber=False):
     """
     Makes plan files given input image numbers, MJD, psfid, fluxid
     includes options for dark frames, calibration frames, sky frames,
@@ -438,13 +438,9 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
         The exposure number for a full-frame FPI exposure.  Default is None.
     ap3d : boolean, optional
         This is a simple plan file for a ap3d run.
-    ap2d : boolean, optional
-        This is a simple plan file for a ap2d run.
     waveid : int, optional
         Name of wavelength calibration file.  By default the multiwave
           calibration file from the master calibration inventory is used.
-    psflibrary : boolean, optional
-        Use PSF library for extraction.
     modelpsf : str, optional
         The Model PSF calibration file to use.
     clobber : boolean, optional
@@ -484,8 +480,6 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
 
     if ap3d:
         logger.info('Making simple 3D plan for: '+str(im1))
-    elif ap2d:
-        logger.info('Making simple 2D plan for: '+str(im1))
     else:
         logger.info('Making plan for MJD: '+str(mjd))
 
@@ -513,11 +507,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
             
 
     # Planfile name and directory
-    if ap2d:
-        planfile = load.filename('2D',num=im1,mjd=mjd)
-        planfile = os.path.dirname(planfile)+'/logs/'+os.path.basename(planfile)
-        planfile = planfile.replace('2D','2DPlan').replace('.fits','.yaml')
-    elif cal:
+    if cal:
         planfile = load.filename('CalPlan',mjd=mjd)
     elif dark:
         planfile = load.filename('DarkPlan',mjd=mjd)
@@ -591,7 +581,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
         out['fieldid'] = int(fieldid)
     out['mjd'] = mjd
     out['planfile'] = os.path.basename(planfile)
-    if ap3d==False and ap2d==False:
+    if ap3d==False:
         out['logfile'] = 'apDiag-'+str(plate)+'-'+str(mjd)+'.log'
         out['plotfile'] = 'apDiag-'+str(plate)+'-'+str(mjd)+'.ps'
 
@@ -637,7 +627,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
     plateid = head.get('PLATEID')
     configid = head.get('CONFIGID')
     exptype = head.get('EXPTYPE')
-    if (ignore==False) and not ap3d and not ap2d:
+    if (ignore==False) and not ap3d:
         if fps==False and (plate!=0) and (plate!=plateid):
             raise ValueError('plateid in header does not match plate!')
 
@@ -647,7 +637,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
         
     # plugmap
     mapa = False  # use plugmapM by default
-    if ap3d==False and ap2d==False:
+    if ap3d==False:
         logger.info(str(plugid))
         if plugid is None:
             rawfile = sdss_path.full(load.prefix+'R',num=ims[0],chip='a',mjd=mjd)
@@ -663,7 +653,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
             else:
                 plugid = 'header'
     logger.info(str(im1))
-    if (cal==False) and (dark==False) and (extra==False) and (onem==False) and (ap3d==False) and (ap2d==False):
+    if (cal==False) and (dark==False) and (extra==False) and (onem==False) and (ap3d==False):
         logger.info(str(plugid))
         tmp = plugid.split('-')
         if mjd<59556:
@@ -768,15 +758,11 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
             else:
                 logger.info('No PSF files for MJD='+str(mjd))
                 out['psfid'] = 0
-        # Use psflibrary for all FPS exposures
-        if fps and psflibrary:
-            out['psflibrary'] = 1
         # Use Model PSF for extraction
-        if psflibrary is None or modelpsf:
-            if modelpsf is not None and str(modelpsf).isnumeric():
-                out['modelpsf'] = str(modelpsf)
-            elif caldata['modelpsf'] is not None:
-                out['modelpsf'] = str(caldata['modelpsf'])  # use from library
+        if modelpsf is not None and str(modelpsf).isnumeric():
+            out['modelpsf'] = str(modelpsf)
+        elif caldata['modelpsf'] is not None:
+            out['modelpsf'] = str(caldata['modelpsf'])  # use from library
         # Flux calibration file
         if fluxid is not None:
             out['fluxid'] = fluxid
@@ -1135,7 +1121,6 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
                        'plate':plate, 'psfid':psf1, 'fluxid':flux1, 'ims':exp, 'fps':fps}
             # Use PSF library during FPS era
             #   quartzflat PSFID is a "backup" 
-            #objplan['psflibrary'] = 1  
             objplan['modelpsf'] = True
             if len(fpi)>0 and mjd>=59604:  # two-FPI fibers weren't used routinely until 59604
                 # Get closest FPI to this exposure
@@ -1171,7 +1156,6 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
             if fps:
                 # Use PSF library during FPS era
                 #   quartzflat PSFID is a "backup" 
-                #skyplan['psflibrary'] = 1  
                 skyplan['modelpsf'] = True
                 skyplan['configid'] = str(expinfo['configid'][i])
                 if skyplan['configid'] is None or str(skyplan['configid'])=='': skyplan['configid']='0'
@@ -1210,7 +1194,6 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         if fps:
             # Use PSF library during FPS era
             #   quartzflat PSFID is a "backup" 
-            #darkplan['psflibrary'] = 1  
             darkplan['modelpsf'] = True
             darkplan['configid'] = str(expinfo['configid'][i])
             if darkplan['configid'] is None or str(darkplan['configid'])=='': darkplan['configid']='0'
@@ -1240,7 +1223,6 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         if fps:
             # Use PSF library during FPS era
             #   quartzflat PSFID is a "backup" 
-            #calplan['psflibrary'] = 1  
             calplan['modelpsf'] = True
             calplan['configid'] = str(expinfo['configid'][i])
             if calplan['configid'] is None or str(calplan['configid'])=='': calplan['configid']='0'
