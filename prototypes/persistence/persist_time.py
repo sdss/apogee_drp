@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 import numpy as np
 from astropy.io import fits
 
+import persist_pixfit
 from persist_pixfit import ROW0, ROW1, load, simulate
 
 TAUS = np.array([30, 100, 300, 1000, 3000, 10000, 30000], float)
@@ -55,7 +56,10 @@ def main():
     ap.add_argument("--pixstride", type=int, default=4)
     ap.add_argument("--maxinc", type=int, default=0, help="use only dark blocks ending at or before this increment (0: all)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--idle", type=float, default=1.0, help="emission rate during idle gaps relative to during "
+                    "reads, as in persist_pixfit.py (use the value the N were fit with)")
     a = ap.parse_args()
+    persist_pixfit.IDLE = a.idle  # simulate() reads the module's IDLE
     os.makedirs(a.out, exist_ok=True)
 
     # 1. pixels and their trap amounts
