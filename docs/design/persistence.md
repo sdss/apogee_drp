@@ -538,10 +538,21 @@ Scripts are in `prototypes/persistence/`; data and results are on Tempest in `/h
 
         The prototype's own held-out scores (3 row bands) barely separate the two no-offset fits (dome-dark rms 2.2/3.3/3.2 old θ, 2.2/3.2/3.2 new θ, against 3.0/4.3/3.8 with the offset), so the pipeline darks are what decide it. **Candidate file: the new-θ fit.** It is in `models_noff2/` on Tempest. The file in `models/` (with offset) has not been replaced: that needs the user's OK.
     - **Still left: the slow tail after a long idle gap.** On 59548 (6 days idle), the top 1% of predicted pixels at read 99: frame 1 9.8 measured / 19.5 predicted, 8 h later 4.2 / 7.5 (measured includes the ~4 ADU dark-current floor). That is half what the old fit gave, but still too high. The idle drain of 0.1 was set from gaps within a night. Over days the slowest family seems to drain faster, or the detector is reset while idle. Possible fixes: a faster idle rate for gaps longer than a few hours, or clearing the state after a gap of more than a day. Scale: the excess over the floor in frame 1 is ~5.6 against 19.5 predicted. Matching it over the 6-day gap takes an idle rate of ~0.17 instead of 0.1 (the 3×10⁴ s family, exp(−r·5.2×10⁵ s/3×10⁴ s)), so the two rules are not far apart. But the measured excess is gone in ~1.5 h, faster than that family drains even at the full rate, so the charge after a long gap may sit in faster traps than the model puts it. This is one gap on one night; more shutdown nights are needed before adding a rule. It matters for the first exposures after a shutdown, not for normal nights.
-    - The 9-h dark stack with the correction off (regression check of the `build_dark` change against the original apDark) ran out of memory at 40 GB; resubmitted at 96 GB.
+    - **Regression check of the `build_dark` change:** the 30-frame stack rebuilt with the branch code and the correction off (`stackdark.py off`, 80 GB peak, 1.7 h) equals apDark-b-39860002 exactly (max |diff| 0).
+    - **Old chip c without the offset** (`chain_c3noff.sh VARIANT IDLE`, ~1 h × 8 cores each; `persist_time.py` now takes `--idle`). Night amplitudes A (1 = model right), single-quartz / three-quartz routine nights:
+
+        | fit | θ | single A | three A |
+        |---|---|---|---|
+        | free, with offset (the current file) | S0 1547, τc 310 s | 1.15 ± 0.11 | 1.20 ± 0.03 |
+        | free, no offset, idle 1 | S0 1400, p 2.01, τc 318 s | 1.11 ± 0.11 | 1.15 ± 0.01 |
+        | free, no offset, idle 0.1 | S0 2216, p 1.94, τc 215 s | 1.16 ± 0.11 | 1.19 ± 0.05 |
+        | twof, no offset, idle 1 | S0 164 / 2039, τc 1 / 308 s | 0.86 ± 0.08 | 0.97 ± 0.06 |
+        | twof, no offset, idle 0.1 | S0 192 / 2634, τc 1 / 233 s | 0.91 ± 0.08 | 0.97 ± 0.09 |
+
+        On chip c the offset was not the problem: θ barely moves and the ~15% under-prediction of "free" stays. The idle rate makes no difference there either. (persist_time still projects out a per-night offset when it measures A; that is the same for every row.) The current chip c file stays.
 17. **Next steps:**
-    - chip b: test an idle-gap rule for the long-gap tail; replace `models/…/apPersistModel-b-60840` with the new-θ no-offset fit (user's OK); check APOGEE-2N (56861–59144) with it;
-    - old chip c: the ~15% overall under-prediction. Its fit (item 13) also used the per-pixel offset, so refit it without the offset first, then check its darks through the pipeline the same way;
+    - chip b: an idle rule for long gaps (more shutdown nights first); replace `models/…/apPersistModel-b-60840` with the new-θ no-offset fit (user's OK); check APOGEE-2N (56861–59144) with it;
+    - old chip c: the ~15% under-prediction is not the offset (item 16). Next: scale N by 1/A, or a pipeline-dark check like chip b's (needs APOGEE-1 raw data on Tempest);
     - chip b: measure the persistence in sky fibers of the first science exposure after each field's dome flats;
     - copying the model files into a real reduction, and the sdss tree entry for apTrapState (user's to do).
 
