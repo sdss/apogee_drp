@@ -205,7 +205,8 @@ _add(Layout("Hist", PersistHist, (
     EMPTY,
     HDU("exposures", "EXPOSURES", kind="table", case="upper"),
     HDU("endstate", "ENDSTATE", dtype="f4", optional=True),
-    HDU("rates", "RATE", dtype="f4", repeat=True, compress=("RICE_1", 0.1),
+    # One per lit exposure; a night of darks only has none.
+    HDU("rates", "RATE", dtype="f4", repeat=True, optional=True, compress=("RICE_1", 0.1),
         cards=(("BUNIT", "ADU/read"),)),
 ), chips=("b", "c"), description="nightly exposure history for persistence"))
 _add(Layout("TrapState", TrapState, (

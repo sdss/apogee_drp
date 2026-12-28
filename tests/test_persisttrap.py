@@ -301,3 +301,21 @@ def test_history_seed_skips_nights_without_apHist(tmp_path, monkeypatch):
     assert st is not None and st.t == 123.0 and np.all(st.f == f)
     assert history._previous_end_state(Load(), 59548, "b", m, maxgap=6) is None
     assert history._previous_end_state(Load(), 59541, "b", m) is None
+
+
+def test_hist_with_no_lit_exposures_round_trips(tmp_path):
+    """A night of darks only: apHist has no RATE HDUs, and its end state
+    still reads back (it seeds the next night)."""
+    from astropy.table import Table
+    from apogee_drp import datamodel as dm
+    ex = Table(rows=[[1, "DARK", 0.0, 60, 10.6, False]],
+               names=["NUM", "IMAGETYP", "TSTART", "NREAD", "READTIME", "LIT"])
+    hist = dm.PersistHist(exposures=ex, rates=[])
+    hist.endstate = np.full((1, 3, 4), 0.5, np.float32)
+    hist.header["ENDTIME"] = 99.0
+    f = str(tmp_path / "apHist-b-59541.fits")
+    dm.write_files(hist, "Hist", f)
+    back = dm.read_files("Hist", f, fields=("endstate",))
+    np.testing.assert_array_equal(back.endstate, hist.endstate)
+    assert float(back.header["ENDTIME"]) == 99.0
+    assert len(dm.read_files("Hist", f).rates or []) == 0

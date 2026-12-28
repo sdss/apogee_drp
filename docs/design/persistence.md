@@ -477,9 +477,31 @@ Scripts are in `prototypes/persistence/`; data and results are on Tempest in `/h
         | 87 (30) | quartz flats + arcs | 2.0 | −1.0 |
         | 91 (30) | internal flats | 78.3 | 12.1 |
 
-    - **The correction over-subtracts by about the persistence already in the apDark.** In the strongly persistent pixels, apDark-b-39860002 itself rises 1, 2 and 4 ADU more than the uncovered pixels by reads 10, 30 and 59 (`darkcheck.py`): it is a stack of darks that carry the average persistence of the calibration sequence. Dark subtraction removes that much persistence, and the trap correction then removes the full amount again. The prototype fits hid this with their per-pixel offset (fitted against the same apDark). Net of it, dark 91 has ~85% of its persistence removed.
-    - **Fix options:** (a) make the darks used for apDark persistence-free (run the trap correction on the dark frames before stacking; needs makehist for the dark nights); (b) store the prototype's per-pixel offset in apPersistModel as a dark correction tied to the dark ID it was fit with; (c) refit N against a persistence-free dark. (a) is the clean one; (b) is quick but only valid for that dark.
-15. **Next steps:**
+    - **The correction over-subtracts in the darks.** In the strongly persistent pixels, apDark-b-39860002 itself rises 1, 2 and 4 ADU more than the uncovered pixels by reads 10, 30 and 59 (`darkcheck.py`). The first guess was that the apDark carries persistence, so the correction removes it twice. **Item 15 shows that guess was wrong:** the excess is dark current, and the over-subtraction is the model's own.
+15. **Persistence-free darks? The apDark test** (2026-12-28, Tempest; `pipetest/{darkframes,darkslow,dk60700,dkpair,stackdark}.py`, `dkchain.sh`). apDark-b-39860002 is the median of 30 100-read darks, 39860002–031, taken over 9 h on night 59548. makehist was run on 59536–59541 and 59548 to give each frame its apTrapState. The detector took no exposures from 59541 (one 3-read dark) to 59548: a 6-day gap.
+    - **Code** (commit 89acc610 and later): `build_dark(persistmodelid=...)` subtracts each frame's trap-model charge before the median, exactly as ap3d does (a missing apTrapState is an error). `makecal --darkpersist` turns it on. **It is off by default**, for the reasons below. makehist now seeds from the last apHist within 14 nights (nights with no data have none). It also measures a night without dark subtraction when that night's own dark does not exist yet. And an apHist with no lit exposures (no RATE HDUs) reads back.
+    - **The apDark's excess is dark current, not persistence.** Strong pixels minus uncovered, (read r − read 1), per frame: reads 10/30/60/99 are 3/8/11/18 ADU in the first frame, ~1/5/8/12 at 0.5–1.5 h, then a constant **~1/3.5/6/9 ADU from ~2 h to 9 h**. The model predicts ~0 here. The median of the 30 frames sits on that floor. The small excess that fades in the first ~2 h starts 30 min after the first exposure in six days, and the model has none of it: probably a start-up effect, not light. **So the apDark is already essentially persistence-free in these pixels.**
+    - **The model's slowest family holds charge the darks do not show.** After the 6-day gap (idle drain 0.1), the trap states keep only the 3×10⁴ s family: p99 amplitude ~840 ADU. In the 1% of pixels where it predicts the most, the per-frame charge by read 99 is:
+
+        | frame | 1 (00:00) | 2 (00:18) | 6 (01:29) | 10 (02:40) | 20 (05:37) | 30 (08:34) |
+        |---|---|---|---|---|---|---|
+        | measured | 9.8 | 6.4 | 6.3 | 5.0 | 4.5 | 3.8 |
+        | model | 35.9 | 34.7 | 30.1 | 26.1 | 18.4 | 12.9 |
+
+        The measured values are flat at ~4 (the dark-current floor) after ~1.5 h. Subtracting the model from these frames would make the apDark ~20 ADU too low in those pixels, so `stackdark.py on` is a test only.
+    - **On 60700 the model is right after the bright flats and too high after the dome flats.** Measured (raw ramp minus the apDark, relative to the uncovered pixels) against predicted, in deciles of predicted charge: meas = a + b·pred.
+
+        | dark | after | b | a |
+        |---|---|---|---|
+        | 91 (30 reads) | internal flats | 1.09 | (zero shifted: the uncovered pixels hold 74 ADU too) |
+        | 87 (30) | quartz flats + arcs | 0.92 | −1.1 |
+        | 08 (60) | evening arcs | 0.66 | −0.8 |
+        | 77 / 78 / 79 (60/55/60) | dome flats, 1st/2nd/3rd dark | 0.58 / 0.29 / 0.22 | −1.5 / −0.5 / −0.2 |
+
+        The difference 77 − 79 (it does not depend on the dark floor): b = 0.65, and the top 1% of pixels give 36 predicted against 18 measured. Covered pixels with no predicted charge sit 1–3 ADU below the uncovered ones.
+    - **Cause: the per-pixel offset of the fits.** It is one rate per pixel, shared by all fit nights. Each night's routine cals refill a long-lived tail that looks almost the same every night, so that tail and the offset are degenerate. The fit could grow the slow families' N and cancel them with a negative offset. The pipeline has no offset, so the inflated tail is subtracted. (The prototype's 60700 first dark matched, 16 measured against 18 predicted, but that was net of the offset.)
+    - **Conclusion:** persistence-free darks are not needed (the apDark is fine). The fix belongs in the model: refit without the free offset (item 16).
+16. **Next steps:**
     - old chip c: the ~15% overall under-prediction (scale N, or refit with the offset constrained);
     - chip b:
       - build the per-pixel persistence map from the internal-flat darks (median of many nights, row-noise filtered);
