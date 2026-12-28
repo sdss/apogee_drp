@@ -198,7 +198,8 @@ _add(Layout("PersistModel", PersistModel, (
     HDU("taus", "TAUS", dtype="f8", cards=(("BUNIT", "s"),)),
     HDU("pops", "POPULATIONS", kind="table", case="upper"),
     HDU("pixels", "PIXELS", kind="table", case="upper"),
-    HDU("N", "TRAPS", dtype="f4", cards=(("BUNIT", "ADU"),)),
+    HDU("N", "TRAPS", dtype="f4", compress=("GZIP_2", 0.0),  # lossless
+        cards=(("BUNIT", "ADU"),)),
 ), chips=("b", "c"), description="persistence trap model"))
 _add(Layout("Hist", PersistHist, (
     EMPTY,

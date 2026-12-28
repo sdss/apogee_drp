@@ -37,8 +37,12 @@ the state f is known at the start of an exposure, the persistence it
 adds to read j (counting from read 1, the first read, which the ramp
 fit uses as its zero point) is
 
-    P_j = sum_k A_k (1 - q_k^(j-1)),   A_k = sum_p N_pk f_pk,
+    P_j = sum_k A_k q_k (1 - q_k^(j-1)),   A_k = sum_p N_pk f_pk,
     q_k = exp(-readtime/tau_k).
+
+Read 1 comes one read time after the start of the exposure (the reset),
+so the charge released before it (the factor q_k) never reaches the
+ramp.  The prototype fits of N used this same timing.
 
 The A_k ("emission amplitudes") are what ``apTrapState`` stores.
 
@@ -251,12 +255,13 @@ def read_model(A, model, nread, readtime):
     Returns
     -------
     (nread, npix) float32 array, zero for read 1 (the ramp's zero point):
-    P_j = sum_k A_k (1 - q_k^(j-1)).  Subtract it from the reads of the
+    P_j = sum_k A_k q_k (1 - q_k^(j-1)); read 1 is one read time after
+    the start of the exposure.  Subtract it from the reads of the
     covered pixels before the ramp fit.
     """
     j = np.arange(int(nread), dtype=np.float64)  # j - 1 for reads 1..nread
     qk = np.exp(-readtime / model.taus)          # (K,)
-    frac = 1.0 - qk[None, :] ** j[:, None]       # (nread, K)
+    frac = qk[None, :] * (1.0 - qk[None, :] ** j[:, None])  # (nread, K)
     return (frac.astype(np.float32) @ np.asarray(A, np.float32))
 
 

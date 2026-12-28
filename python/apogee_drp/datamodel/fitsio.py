@@ -85,7 +85,8 @@ class HDU:
         Write a new image as a tile-compressed HDU: (compression type,
         quantization step).  A float image is quantized to the step given
         (absolute, in the image's units) before compressing, e.g.
-        ``("RICE_1", 0.01)``.  Not for the primary HDU.
+        ``("RICE_1", 0.01)``; step 0 with a GZIP type is lossless.  Not
+        for the primary HDU.
     """
 
     field: Optional[str]

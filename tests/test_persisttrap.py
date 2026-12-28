@@ -6,7 +6,8 @@ Small synthetic cases with known answers:
 2. a lit exposure fills traps toward g(S), faster with a shorter capture
    time, and one flat fills fewer traps than three when capture is slow;
 3. read_model's per-read charge equals the drain of the state over the
-   same reads (charge is conserved), and is zero at read 1.
+   same reads (charge is conserved; read 1 is one read time after the
+   start), and is zero at read 1.
 
 Run with ``pytest -q tests/test_persisttrap.py``.
 """
@@ -88,9 +89,10 @@ def test_read_model_conserves_charge():
     assert P.shape == (30, m.npix)
     assert np.all(P[0] == 0)
     assert np.all(np.diff(P, axis=0) >= 0)
-    # Charge given up between read 1 and read 30 = drop in A over 29 reads.
-    after = emission_amplitudes(read_dark(st, m, 29, 10.6), m)
-    np.testing.assert_allclose(P[-1], (A - after).sum(axis=0), rtol=1e-5)
+    # Charge given up between read 1 (one read time in) and read 30.
+    first = emission_amplitudes(read_dark(st, m, 1, 10.6), m)
+    after = emission_amplitudes(read_dark(st, m, 30, 10.6), m)
+    np.testing.assert_allclose(P[-1], (first - after).sum(axis=0), rtol=1e-5)
 
 
 def test_model_shape_check():
