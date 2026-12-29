@@ -37,7 +37,7 @@ CREATE TABLE apogee_drp.exposure_recipe (
     SHIFT_USED       text,              --/D Shift actually used: fpi, sky or none
     SHIFT_OK         boolean,           --/D False if the shift failed (unshifted wavelengths)
     FPIFLUX          real,              --/D FPI-fiber flux per read measured on the exposure
-    FPISKY           real,              --/D FPI minus sky shift (pixels), when both were fitted
+    FPISKY           real,              --/D FPI minus sky shift (km/s, median over fibers), when both were fitted
     EXTRACTION_KEY   text,              --/D Hash of the extraction part of the recipe
     CALIBRATION_KEY  text,              --/D Hash of the calibration part of the recipe
     RULE             text,              --/D Rule-table entry that chose the recipe
