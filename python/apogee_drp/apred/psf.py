@@ -27,6 +27,52 @@ BADERR = 1.00000e+10
 maskval = {'NOT_ENOUGH_PSF': 16384}
 chips = ['a','b','c']
 
+# Model-PSF wing taper (extraction type 5, extractwing).
+#  The apPSFModel profiles carry a flat "wing" of 2-5e-4 per pixel from
+#  about 5 px out to the 15 px edge of the model.  makeprofilegrid takes it
+#  from the sparse-pack (continuum lamp) frame, where it is real light: a
+#  broad halo that falls off slowly out to 50+ px and is most likely spread
+#  along the dispersion direction as well, like scattered light.  On science
+#  frames that halo carries no absorption lines, but a 1D cross-dispersion
+#  wing copies the core's spectrum.  The wing sits on the neighbours' cores
+#  (fibers are 6.6 px apart), so the extraction subtracted each bright star's
+#  line pattern from its slit neighbours: -0.15% at +-1 fiber, -0.06% at
+#  +-2, at APO and LCO.  The profiles are multiplied by a logistic taper,
+#  1 in the core and 0 beyond the radius; with 4.5 px the +-1 and +-2 terms
+#  are zero to 1e-4 on both telescopes.
+#  This is the switch: extractwing, ap2d.ap2dproc and ap2d.extraction_key
+#  read WING_TAPER_RADIUS when they run, so setting it to 0 restores the
+#  untapered extraction and the old extraction keys everywhere.
+WING_TAPER_RADIUS = 4.5   # pixels from the trace centre
+WING_TAPER_WIDTH = 0.5    # pixels, logistic scale length
+
+
+def wing_taper(dy,radius=WING_TAPER_RADIUS,width=WING_TAPER_WIDTH):
+    """
+    Logistic taper of a spatial profile's wing.
+
+    Parameters
+    ----------
+    dy : float or numpy array
+       Offset from the trace centre in pixels.
+    radius : float, optional
+       Offset where the taper is 0.5.  Default WING_TAPER_RADIUS.
+    width : float, optional
+       Logistic scale length in pixels.  Default WING_TAPER_WIDTH.
+
+    Returns
+    -------
+    taper : float or numpy array
+       1/(1+exp((|dy|-radius)/width)): 1 in the core, 0 far out.
+
+    Example
+    -------
+
+    t = wing_taper(np.arange(-14,15))
+
+    """
+    return 1.0/(1.0+np.exp((np.abs(dy)-radius)/width))
+
 
 #####  EMPIRICAL PSF MODEL CLASS #######
 
@@ -662,7 +708,46 @@ class PSF(object):
 
         return epsf
 
-    
+
+    def taper_wings(self,radius=WING_TAPER_RADIUS,width=WING_TAPER_WIDTH):
+        """
+        A copy of this grid PSF with its profiles multiplied by wing_taper().
+
+        The EPSF built from it (buildepsf) is normalized per column as before,
+        so the taper only moves the wing's share of the flux into the core.
+
+        Parameters
+        ----------
+        radius : float, optional
+           Taper radius in pixels.  Default WING_TAPER_RADIUS.
+        width : float, optional
+           Logistic scale length in pixels.  Default WING_TAPER_WIDTH.
+
+        Returns
+        -------
+        newpsf : PSF
+           The tapered PSF.  This one is not changed.
+
+        Example
+        -------
+
+        psf2 = psf.taper_wings(4.5)
+
+        """
+        if self.kind != 'grid':
+            raise ValueError('taper_wings needs a grid PSF')
+        if self._grid is None:
+            self.mkgrid()
+        taper = wing_taper(self.y,radius,width)
+        if self._log:
+            grid = self._grid + np.log10(np.maximum(taper,1e-300))
+        else:
+            grid = self._grid * taper
+        new = PSF((grid,self._labels,self.y),kind='grid',log=self._log)
+        new.wingtaper = (radius,width)
+        return new
+
+
     def mkgrid(self,nx=None,ny=None):
         """ Make a grid of models to be used later."""
 
@@ -2800,9 +2885,17 @@ def fullepsfgrid(psf,traceim,fibers,offcoef,verbose=True):
     return epsf
         
 
-def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile):
+def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile,wingtaper=None):
     """
     Extract taking wings into account.
+
+    1. Measure the exposure's trace offset from the PSF exposure (getoffset).
+    2. Build the per-exposure EPSF from the model PSF, after tapering the
+       model's far wing (PSF.taper_wings, see WING_TAPER_RADIUS).
+    3. Tridiagonal extraction (each fiber and its two neighbours).
+    4. Extract again with the first pass as a guess: all other fibers'
+       models are subtracted first.  An exact banded solve over +-3 fibers
+       gives the same spectra (tested on APO 61386), so this is converged.
 
     Parameters
     ----------
@@ -2816,6 +2909,10 @@ def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile):
        Name of the trace filename.
     trace2dfile : str
        Name of the ap2D file used to generate the traces.
+    wingtaper : float, optional
+       Radius (pixels) of the taper applied to the model PSF's wing.
+       None (default) uses WING_TAPER_RADIUS, read at call time.  0 keeps
+       the model as it is (the extraction before 2026-12-28).
 
     Returns
     -------
@@ -2846,6 +2943,11 @@ def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile):
 
     # Load PSF
     psf = PSF.read(modelpsffile)
+    # Taper the model's far wing (the sparse-frame halo; see WING_TAPER_RADIUS)
+    if wingtaper is None:
+        wingtaper = WING_TAPER_RADIUS
+    if wingtaper:
+        psf = psf.taper_wings(wingtaper)
 
     # Load the data
     if type(frame) is str:
@@ -2874,7 +2976,6 @@ def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile):
 
     # Step 2) Generate full PSFs for this image
     # Generate the input that extract() expects
-    # this currently takes about 176 sec. to run
     print('Generating full EPSF grid with spatial offsets')
     #epsf = fullepsfgrid(psf,traceim,fibers,offcoef)
     epsf = psf.buildepsf(traceim,trace_fiber_indices,offcoef)
@@ -2897,5 +2998,8 @@ def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile):
     out['header']['toffpar1'] = offcoef[1],'X term'
     out['header']['toffpar2'] = offcoef[2],'X*Y term'
     out['header']['toffpar3'] = offcoef[3],'Y term'
+    out['header']['wingtapr'] = (float(wingtaper) if wingtaper else 0.0),'model PSF wing taper radius (px), 0=none'
+    if wingtaper:
+        out['header']['HISTORY'] = 'psf.extractwing: model PSF wing tapered at %.2f px (width %.2f px)' % (wingtaper,WING_TAPER_WIDTH)
     
     return out,back,model,epsf

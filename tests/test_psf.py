@@ -642,3 +642,105 @@ def test_sparse_column_profile_fills_a_masked_row():
     # An unmasked chunk is unchanged
     np.testing.assert_array_equal(psf.sparse_column_profile(sim, 400, 200)[4:2044],
                                   sim[4:2044, 400])
+
+
+def make_wing_psf(pedestal=0.0, sigma=0.9, logscale=False):
+    """A 2x2 grid PSF: a Gaussian core plus a flat pedestal out to +-14.95 px,
+    the shape of the apPSFModel far wing (0.1 px samples, as makeprofilegrid)."""
+    profile_dy = np.arange(300) * 0.1 - 14.95
+    xvalues = np.array([0.0, 2047.0])
+    xgrid, ygrid = np.meshgrid(xvalues, xvalues, indexing="ij")
+    prof = np.exp(-0.5 * (profile_dy / sigma) ** 2)
+    prof /= np.sum(prof) * 0.1
+    prof = prof + pedestal
+    grid = np.broadcast_to(prof, (2, 2, profile_dy.size)).copy()
+    if logscale:
+        grid = np.log10(grid)
+    return psf.PSF((grid, np.stack((xgrid, ygrid)), profile_dy), kind="grid", log=logscale)
+
+
+class TestWingTaper:
+    def test_taper_values(self):
+        assert psf.wing_taper(0.0) == pytest.approx(1.0, abs=1e-3)
+        assert psf.wing_taper(psf.WING_TAPER_RADIUS) == pytest.approx(0.5)
+        assert psf.wing_taper(psf.WING_TAPER_RADIUS + 5.0) < 1e-4
+        dy = np.linspace(-14, 14, 57)
+        np.testing.assert_allclose(psf.wing_taper(dy), psf.wing_taper(-dy))
+
+    def test_taper_wings_linear_and_log_agree(self):
+        lin = make_wing_psf(pedestal=4e-4).taper_wings(4.5)
+        log = make_wing_psf(pedestal=4e-4, logscale=True).taper_wings(4.5)
+        np.testing.assert_allclose(10 ** log._grid, lin._grid, rtol=1e-10)
+        expected = make_wing_psf(pedestal=4e-4)._grid * psf.wing_taper(lin.y, 4.5)
+        np.testing.assert_allclose(lin._grid, expected, rtol=1e-12)
+        e1 = lin.buildepsf(np.full((1, 2048), 1000.3), [0])[0]["img"]
+        np.testing.assert_allclose(e1.sum(axis=0), 1.0)
+        assert lin.wingtaper == (4.5, psf.WING_TAPER_WIDTH)
+
+    def test_taper_wings_leaves_original_unchanged(self):
+        p = make_wing_psf(pedestal=4e-4)
+        before = p._grid.copy()
+        p.taper_wings(4.5)
+        np.testing.assert_array_equal(p._grid, before)
+
+    def test_taper_removes_neighbour_crosstalk(self):
+        """A model wing that the data do not have puts a negative copy of a
+        bright fiber into its neighbours; the taper removes it.
+
+        30 fibers 6.6 px apart (as APO), the true profile a Gaussian core,
+        the model the same core plus a 4e-4 per pixel pedestal (as the
+        apPSFModel files).  One bright fiber, the others faint.  Extracted
+        as extractwing does it: two passes of psf.extract.
+        """
+        nfib, ncol = 30, 2048
+        trace = 900.0 + 6.6 * np.arange(nfib)[:, None] + np.zeros((1, ncol))
+        fibers = np.arange(nfib)
+        truth_epsf = make_wing_psf(pedestal=0.0).buildepsf(trace, fibers)
+        spec = np.full((ncol, 300), 50.0)
+        bright = 15
+        spec[:, bright] = 1e5 * (1 + 0.2 * np.sin(np.arange(ncol) / 7.0))
+        image = np.zeros((2048, ncol))
+        for e in truth_epsf:
+            image[e["lo"]:e["hi"] + 1] += e["img"] * spec[:, e["fiber"]][None, :]
+        frame = {"flux": image, "err": np.ones_like(image),
+                 "mask": np.zeros(image.shape, dtype=np.int64), "header": fits.Header()}
+
+        def leak(model):
+            epsf = model.buildepsf(trace, fibers)
+            out1, _, _ = psf.extract(frame, epsf)
+            out, _, _ = psf.extract(frame, epsf, guess=out1["flux"])
+            cols = slice(100, 1900)
+            k = [np.polyfit(spec[cols, bright], out["flux"][cols, bright + d], 1)[0] for d in (-2, -1, 1, 2)]
+            return np.array(k)
+
+        model = make_wing_psf(pedestal=4e-4)
+        k_old = leak(model)
+        k_new = leak(model.taper_wings())
+        assert np.all(k_old[[1, 2]] < -5e-4)        # +-1: over-subtracted
+        assert np.all(np.abs(k_new) < 1e-4)
+
+
+def test_extraction_key_includes_wing_taper():
+    from apogee_drp.apred import ap2d
+    # exttype 4 is unchanged; exttype 5 without a taper gives the old key
+    import hashlib
+    old5 = hashlib.sha1(b"psfid=50;modelpsf=40-50;exttype=5").hexdigest()[:16]
+    assert ap2d.extraction_key(50, "40-50", 5, wingtaper=0) == old5
+    assert ap2d.extraction_key(50, "40-50", 5) != old5
+    assert ap2d.extraction_key(50, "40-50", 5) == ap2d.extraction_key(50, "40-50", 5, psf.WING_TAPER_RADIUS)
+    assert ap2d.extraction_key(50, "40-50", 5, 4.5) != ap2d.extraction_key(50, "40-50", 5, 5.0)
+    old4 = hashlib.sha1(b"psfid=50;modelpsf=;exttype=4").hexdigest()[:16]
+    assert ap2d.extraction_key(50, None, 4) == old4
+
+
+def test_wing_taper_switch_turns_off_everywhere(monkeypatch):
+    # psf.WING_TAPER_RADIUS is the release switch: set to 0, the extraction
+    # key is the pre-taper one and extractwing/ap2dproc (default None) use no taper
+    import hashlib
+    import inspect
+    from apogee_drp.apred import ap2d
+    old5 = hashlib.sha1(b"psfid=50;modelpsf=40-50;exttype=5").hexdigest()[:16]
+    monkeypatch.setattr(psf, "WING_TAPER_RADIUS", 0)
+    assert ap2d.extraction_key(50, "40-50", 5) == old5
+    assert inspect.signature(psf.extractwing).parameters["wingtaper"].default is None
+    assert inspect.signature(ap2d.ap2dproc).parameters["wingtaper"].default is None
