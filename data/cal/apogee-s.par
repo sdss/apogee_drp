@@ -1,5 +1,7 @@
 # darks:   start end   name     frames
-dark       57800 99999 22620001 22620001-22620030
+dark       57800 61408 22620001 22620001-22620030
+# 2025-02-13 dark, from the start of SDSS-6 on (with its bpm below)
+dark       61409 99999 51580001 51580001-51580017
 dark       99999 99999 26710001 26710001-26710025
 dark       99999 99999 33640001 33640001-33640030
 # flats:   start  end  name     frames     nexpperframe
@@ -7,7 +9,12 @@ flat       57800 99999 22660002 22660002-22660031 1 0
 flat       99999 99999 26710029 26710029-26710058 1 0
 flat       99999 99999 33640032 33640032-33640061 1 0
 # bpm      start end   name     darkid   flatid 
-bpm        57822 99999 22620001 22620001 22660002
+bpm        57822 61408 22620001 22620001 22660002
+# 22620001's pixels plus those of dark 51580001 and of deep flat 57380077 (213
+# frames, 2026).  Change it together with the dark: calibration builders use
+# the bpm named after the dark.  Copy the asBPM files in before using this row;
+# flat 57380077 is not in production, so makecal cannot rebuild them there.
+bpm        61409 99999 51580001 51580001 57380077
 # det      start end   name     linid
 det        57000 99999 22810006 0
 #
