@@ -2,6 +2,7 @@
 #
 # Make APOGEE daily FPI wavelength solutions
 
+import os
 import traceback
 from argparse import ArgumentParser
 from apogee_drp.apred import fpi
@@ -15,12 +16,16 @@ if __name__ == "__main__":
     parser.add_argument('--num', type=str, nargs=1, help='Exposure Number')
     parser.add_argument('--clobber', action='store_true', help='Overwrite any existing files')
     parser.add_argument('--verbose', action='store_true', help='Verbose output')
+    parser.add_argument('--fpiwave', type=str, choices=['lines','physical'],
+                        help='FPI wavelength method for this run (overrides the fpiwave setting)')
     args = parser.parse_args()
 
     mjd = args.mjd[0]
     apred = args.apred[0]
     observatory = args.observatory[0]
     num = args.num[0]
+    if args.fpiwave is not None:
+        os.environ['APOGEE_DRP_FPIWAVE'] = args.fpiwave
 
     try:
         fpi.dailyfpiwave(mjd,observatory=observatory,apred=apred,num=num,clobber=args.clobber,verbose=args.verbose)

@@ -87,3 +87,43 @@ def skysub_method():
     if value not in SKYSUB_METHODS:
         raise ValueError(f'skysub must be one of {SKYSUB_METHODS}, not {value!r}')
     return value
+
+
+def fpiwave_method(observatory):
+    """Which FPI wavelength solution the daily pipeline writes to apWaveFPI.
+
+    'lines' (the line-by-line solution, fpi.fpiwavesol) or 'physical' (the
+    comb model, apred/fpiphys.py), per observatory.  The ``fpiwave`` setting
+    of the configuration (a dict keyed by 'apo' and 'lco'; default 'lines'),
+    unless the environment variable ``APOGEE_DRP_FPIWAVE`` is set: either one
+    method for both ("physical") or per observatory ("apo=physical,lco=lines").
+
+    Parameters
+    ----------
+    observatory : str
+        'apo' or 'lco'.
+
+    Returns
+    -------
+    str
+        'lines' or 'physical'.
+    """
+    obs = observatory.lower()[:3]
+    value = os.environ.get('APOGEE_DRP_FPIWAVE')
+    method = None
+    if value is not None and value.strip() != '':
+        for item in value.split(','):
+            item = item.strip().lower()
+            if '=' in item:
+                k, v = [t.strip() for t in item.split('=', 1)]
+                if k == obs:
+                    method = v
+            else:
+                method = item
+    if method is None:
+        setting = config.get('fpiwave', 'lines')
+        method = setting.get(obs, 'lines') if isinstance(setting, dict) else setting
+    method = str(method).strip().lower()
+    if method not in ('lines', 'physical'):
+        raise ValueError('fpiwave must be "lines" or "physical", not ' + repr(method))
+    return method

@@ -25,3 +25,14 @@ dailylsf: false
 # environment variable APOGEE_DRP_SKYSUB, or per visit with an apPlan
 # "skysub" keyword.
 skysub: nearest
+
+# FPI wavelength solution written to apWaveFPI, per observatory:
+#   lines    - line-by-line solution (fpi.fpiwavesol), the default
+#   physical - FPI comb model with per-era spacing and arc-shape tables
+#              (apred/fpiphys.py, data/fpi/fpiphys-<obs>.json); falls back
+#              to "lines" for a night or fiber where it cannot be used
+# Override for one run with APOGEE_DRP_FPIWAVE=physical or
+# APOGEE_DRP_FPIWAVE=apo=physical,lco=lines.
+fpiwave:
+    apo: lines
+    lco: lines

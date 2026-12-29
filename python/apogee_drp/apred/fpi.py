@@ -27,6 +27,7 @@ from ..utils import apload, yanny, plan, peakfit, info
 from ..plan import mkplan
 from ..database import apogeedb
 from . import wave
+from .. import fpiwave_method
 #from holtztools import plots, html
 from astropy.table import Table,hstack,vstack
 from dlnpyutils import utils as dln, robust, coords
@@ -272,11 +273,20 @@ def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,ver
         # 3) Refit the wavelength solution
         print('  3) Refit the wavelength solution using FPI line wavelengths')
         fpiwcoef,fpiwaves,fpilines = fpiwavesol(fpilinestr,fpilines,wpars)
+        # 4) Physical FPI model, if selected (apogee_drp.fpiwave_method)
+        #    it replaces the fibers it can solve; the line-by-line solution stays for the rest
+        header = {'WAVEMETH':('lines','FPI wavelength method (lines/physical)')}
+        if fpiwave_method(observatory)=='physical':
+            print('  4) Physical FPI model')
+            fpiwcoef,fpiwaves,header = physical_fpiwave(mjd5,observatory,fpilines,fpilinestr,
+                                                        wfile.replace('.fits','_lines.fits'),
+                                                        fpiwcoef,fpiwaves)
 
         # Save the results
         #-----------------
         print('  Writing new FPI wavelength information to '+fpiwavefile)
-        save_fpiwave(fpiwavefile,mjd5,fpinum1,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred=apred)
+        save_fpiwave(fpiwavefile,mjd5,fpinum1,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred=apred,
+                     header=header)
         # table of FPI lines data: chip, gauss center, Gaussian parameters, wavelength, flux
         # wavelength coefficients
         # wavelength array??
@@ -657,7 +667,85 @@ def fpiwavesol(fpilinestr,fpilines,wcoef,verbose=True,doplot=False):
 
     return newwcoef,newwaves,fpilines
     
-def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred='daily'):
+def physical_fpiwave(mjd5,observatory,fpilines,fpilinestr,arclinesfile,linewcoef,linewaves,
+                     maxdev=3000.0,verbose=True):
+    """Replace the line-by-line FPI solution with the physical FPI model where it can be used.
+
+    Parameters
+    ----------
+    mjd5 : int
+        Day MJD (selects tonight's arc lines and the era).
+    observatory : str
+        'apo' or 'lco'.
+    fpilines : table
+        Measured FPI peaks with line ids (output of fpiwavesol).
+    fpilinestr : table
+        Unique FPI lines (output of getfpiwave).
+    arclinesfile : str
+        DailyWave arc line table, apWave-<MJD>_lines.fits.
+    linewcoef : numpy.ndarray
+        Line-by-line coefficients, (3, 5, 300).
+    linewaves : numpy.ndarray
+        Line-by-line wavelengths, (3, 300, 2048).
+    maxdev : float, optional
+        A fiber whose physical solution departs from its line-by-line one by
+        more than this (m/s) anywhere keeps the line-by-line one.  Default 3000.
+
+    Returns
+    -------
+    wcoef, waves : numpy.ndarray
+        The merged solution, same shapes as the inputs.
+    header : dict
+        FITS cards (name -> (value, comment)) describing what was done.
+    """
+    from . import fpiphys
+    header = {'WAVEMETH':('lines','FPI wavelength method (lines/physical)')}
+    if not os.path.exists(arclinesfile):
+        print('  No arc line table '+arclinesfile+'. Using the line-by-line solution.')
+        header['PHYSNOTE'] = ('no arc line table','why the physical model was not used')
+        return linewcoef,linewaves,header
+    era = fpiphys.select_era(fpiphys.load_eras(observatory),mjd5)
+    arcs = fpiphys.read_arclines(arclinesfile,mjd5)
+    try:
+        out = fpiphys.physical_wavesol(fpilines,fpilinestr,arcs,era,norder=linewcoef.shape[1]-1,
+                                       verbose=verbose)
+    except Exception as exc:
+        print('  Physical FPI model failed ('+str(exc)+'). Using the line-by-line solution.')
+        header['PHYSNOTE'] = ('model failed','why the physical model was not used')
+        return linewcoef,linewaves,header
+    if out is None:
+        print('  Too few arc lines or FPI fibers for the physical model. Using the line-by-line solution.')
+        header['PHYSNOTE'] = ('too few arc lines or fibers','why the physical model was not used')
+        return linewcoef,linewaves,header
+    pwcoef,pwaves,ok,info = out
+    wcoef = linewcoef.copy()
+    waves = linewaves.copy()
+    nused = 0
+    ndev = 0
+    for r in np.where(ok)[0]:
+        dev = 299792458.0*np.abs(pwaves[:,r,:]-linewaves[:,r,:])/linewaves[:,r,:]
+        if not np.all(np.isfinite(pwaves[:,r,:])) or np.nanmax(dev)>maxdev:
+            ndev += 1
+            continue
+        wcoef[:,:,r] = pwcoef[:,:,r]
+        waves[:,r,:] = pwaves[:,r,:]
+        nused += 1
+    if nused==0:
+        header['PHYSNOTE'] = ('no fiber passed the checks','why the physical model was not used')
+        return linewcoef,linewaves,header
+    print('  Physical FPI model used for %d fibers (%d kept line-by-line: departure > %.0f m/s)' % (nused,ndev,maxdev))
+    header['WAVEMETH'] = ('physical','FPI wavelength method (lines/physical)')
+    header['PHYSERA'] = (info['era'],'physical FPI model era')
+    header['PHYSD'] = (info['D'],'FPI cavity size D (Angstrom), set by the arcs')
+    header['PHYSEPS'] = (info['eps'],'FPI order offset eps (fixed per era)')
+    header['PHYSNFIB'] = (nused,'fibers with the physical solution')
+    header['PHYSNARC'] = (info['narc'],'arc lines used to set D')
+    header['PHYSARMS'] = (info['arc_rms_ms'],'arc line rms about the model (m/s)')
+    header['PHYSFRMS'] = (info['fiber_rms_ms'],'median FPI peak rms per fiber (m/s)')
+    return wcoef,waves,header
+
+
+def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred='daily',header=None):
     """Write the apWaveFPI files, one per chip, through the datamodel.
 
     Parameters
@@ -678,6 +766,8 @@ def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred
         Every FPI line measured in the full frame (with a ``chip`` column).
     apred : str, optional
         Reduction version (APRED card).  Default "daily".
+    header : dict, optional
+        Extra primary-header cards, name -> (value, comment), e.g. WAVEMETH.
 
     Returns
     -------
@@ -700,6 +790,9 @@ def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred
         hdu[0].header['COMMENT'] = 'HDU#4 : table of full-frame FPI line measurements'
         hdu[0].header['V_APRED'] = (plan.getgitvers(), 'APOGEE software version')
         hdu[0].header['APRED'] = (apred, 'APOGEE reduction version')
+        if header is not None:
+            for k,v in header.items():
+                hdu[0].header[k] = v
         hdu.append(fits.ImageHDU(fpiwcoef[ichip,:,:]))
         hdu[1].header['COMMENT'] = 'Wavelength calibration parameters [5,300]'
         hdu[1].header['EXTNAME'] = 'WAVEPARS'
