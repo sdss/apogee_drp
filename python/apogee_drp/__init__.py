@@ -56,3 +56,34 @@ def dailylsf_enabled():
     if value is not None:
         return value.strip().lower() in ('1', 'true', 'yes', 'on')
     return bool(config.get('dailylsf', False))
+
+
+#: Sky-subtraction methods (:func:`apogee_drp.apred.visit.sky.sky_subtract`).
+SKYSUB_METHODS = ('nearest', 'airglow', 'rows', 'hybrid')
+
+
+def skysub_method():
+    """The sky-subtraction method ap1dvisit uses.
+
+    The ``skysub`` setting of the configuration (default ``'nearest'``,
+    the production APSKYSUB method), unless the environment variable
+    ``APOGEE_DRP_SKYSUB`` is set.  An apPlan ``skysub`` keyword overrides
+    both for that visit (:meth:`apogee_drp.apred.visit.visit.Visit.from_planfile`).
+
+    Returns
+    -------
+    str
+        One of :data:`SKYSUB_METHODS`.
+
+    Raises
+    ------
+    ValueError
+        If the setting is not a known method.
+    """
+    value = os.environ.get('APOGEE_DRP_SKYSUB')
+    if value is None or not value.strip():
+        value = config.get('skysub', 'nearest')
+    value = str(value).strip().lower()
+    if value not in SKYSUB_METHODS:
+        raise ValueError(f'skysub must be one of {SKYSUB_METHODS}, not {value!r}')
+    return value
