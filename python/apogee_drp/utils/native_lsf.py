@@ -259,6 +259,16 @@ def shared_wing(observatory, mjd, with_type=False):
     raise ValueError(f"No measured shared wing for {observatory} MJD {mjd}")
 
 
+def _publish_mode(path):
+    """Give a file made by tempfile.mkstemp (mode 0600) the mode a plainly
+    created file would have (0666 less the umask), so other accounts can read
+    the published product.
+    """
+    mask = os.umask(0)
+    os.umask(mask)
+    os.chmod(path, 0o666 & ~mask)
+
+
 def _atomic_fits(hdul, filename, overwrite):
     """Write an HDU list with checksums to a temporary file and rename it into
     place, so readers never see a partial file.
@@ -271,6 +281,7 @@ def _atomic_fits(hdul, filename, overwrite):
     os.close(fd)
     try:
         hdul.writeto(temporary, overwrite=True, checksum=True)
+        _publish_mode(temporary)
         if overwrite:
             os.replace(temporary, path)
         else:
@@ -1637,6 +1648,7 @@ class NativeLSFCalibration:
                 dm.write_files(
                     dm.from_hdus("LSF", product, {"lsfcoef": pars, "lsfarray": cube}),
                     "LSF", temp, overwrite=True, checksum=True)
+                _publish_mode(temp)
                 del cube, product
             if global_output is not None:
                 head = fits.Header()

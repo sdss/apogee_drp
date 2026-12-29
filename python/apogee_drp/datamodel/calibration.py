@@ -293,6 +293,20 @@ class WaveFPI(FileData):
 
 
 @dataclass
+class LSFMonitor(FileData):
+    """Per-night LSF width measurement of DailyLSF (apLSFMon-<FPI|ARC>-<refid>-<MJD>),
+    one file for all chips.  ``monitor``: one row per fiber (fiber, status,
+    sigma_offset[3], scale[3], nlines, chi2, nexp); the primary header has MJD,
+    REFLSF, SOURCE, FRAMES, NFIBOK and MEDLINES.
+    """
+
+    monitor: Table | None = None
+    header: fits.Header = _header()
+    filename: str = ""
+    extra: dict[str, Any] = _extra()
+
+
+@dataclass
 class LineList(FileData):
     """A table of measured lines: apLines (arc lines) or apFPILines (FPI
     lines), one file for all chips.  ``lines``: one row per line.

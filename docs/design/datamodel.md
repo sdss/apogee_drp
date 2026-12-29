@@ -94,7 +94,7 @@ Each file type is declared once in `layouts.py`. An `HDU` spec has the container
 | Exposures and visits | 2D, 1D, Cframe, Plate (`ChipFrame`; three chips make a `Frame`); Visit (`StarSpectrum`) |
 | Detector | BPM, Dark, DarkRate, Detector, Flat, Littrow, Persist |
 | Traces and PSFs | PSF (`PSFCal`), EPSF (one table per fiber), ETrace and Fiber (`Trace`), PSFModel, Sparse |
-| Spectral | Flux, LSF, Wave, DailyWave (`WaveCal`), WaveFPI, Telluric (`TelluricGrid`, one HDU per airmass), Lines and FPILines (`LineList`) |
+| Spectral | Flux, LSF, Wave, DailyWave (`WaveCal`), WaveFPI, Telluric (`TelluricGrid`, one HDU per airmass), Lines and FPILines (`LineList`), LSFMon (`LSFMonitor`, the DailyLSF per-night measurement) |
 
 Not yet covered: ap2Dmodel, apPersistModel, apResponse and apLSF diagnostics files (none were found in production to check against), apStar, and the old 3-chip apWaveFPI format (`apWaveFPI-<mjd>-<num>`).
 
@@ -127,7 +127,7 @@ Other cases the reader handles:
 
 **`StarSpectrum`** (`spectrum.py`) is one star's apVisit, with the chips as rows. `utils/apspec.ApSpec` stays until `rv` is moved over.
 
-**Calibration containers** (`calibration.py`): `BPM`, `DarkCal`, `DarkRate`, `Detector`, `FlatCal`, `Littrow`, `Persist`, `PSFCal`, `EPSF`, `Trace`, `PSFModel`, `Sparse`, `FluxCal`, `LSFCal`, `WaveCal`, `WaveFPI`, `TelluricGrid` and `LineList`. Their field names say what each array is; the docstrings give shapes and, where the files have no EXTNAMEs, which IDL routine wrote them.
+**Calibration containers** (`calibration.py`): `BPM`, `DarkCal`, `DarkRate`, `Detector`, `FlatCal`, `Littrow`, `Persist`, `PSFCal`, `EPSF`, `Trace`, `PSFModel`, `Sparse`, `FluxCal`, `LSFCal`, `WaveCal`, `WaveFPI`, `TelluricGrid`, `LineList` and `LSFMonitor`. Their field names say what each array is; the docstrings give shapes and, where the files have no EXTNAMEs, which IDL routine wrote them.
 
 ### 4.5 Public API
 
