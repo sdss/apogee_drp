@@ -534,8 +534,8 @@ def _reference_correct_fitted(
                 # running median, as aprefcorr: a window of about one fiber
                 # spacing (~6.8 rows) suppresses the small trace-shaped signal
                 # that bright frames leak into the side reference columns
-                side = utils.idl_median_filter_1d(side[None, :].astype(np.float32), side_smooth,
-                                                  edge_copy=True, medfilt1d=True)[0]
+                side = numerics.idl_medfilt1d(side.astype(np.float32), side_smooth,
+                                              edge_copy=1, dtype=np.float32)
             red -= side[:, None]
         red[saturated] = 65_535
         out[i] = red
