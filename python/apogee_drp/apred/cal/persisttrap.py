@@ -82,6 +82,9 @@ __all__ = ["TrapModel", "TrapState", "idle", "read_dark", "read_lit",
 # Seconds per read (APOGEE detectors, all eras).
 READTIME = 10.6
 
+# Pixels per block in read_lit (float32 arrays of this size fit in the CPU cache).
+_BLOCK = 16384
+
 # Exposure types (IMAGETYP) that put light on the detector.
 LIT_TYPES = ("INTERNALFLAT", "QUARTZFLAT", "DOMEFLAT", "ARCLAMP", "OBJECT")
 
@@ -213,22 +216,42 @@ def read_lit(state, model, rate, nread, readtime, fluence_max=None):
     family drains for one read time.
     """
     P, K, npix = state.f.shape
+    nread = int(nread)
     rate = np.maximum(np.nan_to_num(np.asarray(rate, np.float32)), 0.0)
-    S0 = np.array([p[0] for p in model.pops], np.float32)[:, None, None]
-    pw = np.array([p[1] for p in model.pops], np.float32)[:, None, None]
-    tc = np.array([p[2] for p in model.pops], np.float32)[:, None, None]
-    cap = 1.0 - np.exp(-readtime / tc)  # fraction of the gap closed per read
-    q = _q(model, readtime)
+    q = np.exp(-readtime / model.taus).astype(np.float32)
     f = state.f.copy()
-    S = np.zeros(npix, np.float32)
-    for _ in range(int(nread)):
-        S = S + rate
-        if fluence_max is not None:
-            S = np.minimum(S, fluence_max)
-        with np.errstate(over="ignore"):
-            g = 1.0 - np.exp(-np.power(S[None, None, :] / S0, pw))
-        f = np.where(f < g, f + (g - f) * cap, f)
-        f *= q
+    # The fluence after read j is j * rate, so (S/S0)^pow is x * j^pow with
+    # x = (rate/S0)^pow: the slow power is needed only once per pixel.
+    # Working through the pixels in blocks that fit in the CPU cache makes
+    # the read loop several times faster; the pixels are independent.
+    for lo in range(0, npix, _BLOCK):
+        sl = slice(lo, min(lo + _BLOCK, npix))
+        for p, (S0, pw, tau_c) in enumerate(model.pops):
+            # Half the part of the gap g - f that is closed per read.
+            halfcap = np.float32(0.5 * (1.0 - np.exp(-readtime / tau_c)))
+            with np.errstate(over="ignore"):
+                x = np.power(rate[sl] / np.float32(S0), np.float32(pw))
+                xmax = None if fluence_max is None else \
+                    np.power(np.asarray(fluence_max, np.float32)[sl] / np.float32(S0), np.float32(pw))
+            fp = [f[p, k, sl].copy() for k in range(K)]
+            gap, absgap = np.empty_like(x), np.empty_like(x)
+            for j in range(1, nread + 1):
+                with np.errstate(over="ignore"):
+                    y = x * np.float32(float(j) ** pw)
+                if xmax is not None:
+                    y = np.minimum(y, xmax)
+                g = 1.0 - np.exp(-y)
+                for k in range(K):
+                    # f += max(g - f, 0) * cap, then drain for one read.
+                    # max(d, 0) = (d + |d|) / 2, which numpy does faster.
+                    np.subtract(g, fp[k], out=gap)
+                    np.abs(gap, out=absgap)
+                    gap += absgap
+                    gap *= halfcap
+                    fp[k] += gap
+                    fp[k] *= q[k]
+            for k in range(K):
+                f[p, k, sl] = fp[k]
     return TrapState(f, state.t + nread * readtime)
 
 

@@ -194,8 +194,8 @@ class PersistHist(FileData):
     IMAGETYP, TSTART (Unix s), NREAD, READTIME (s) and LIT (whether it put
     light on the detector); ``rates``: one (2048, 2048) float32 image per
     lit exposure, in table order, the count rate in ADU per read (for a
-    saturated pixel, the ramp's total over nread - 1, as the trap model
-    was fitted), stored compressed to 0.1 ADU; ``endstate``: the
+    saturated pixel, the ramp's average including the saturated reads, as
+    the trap model was fitted), stored compressed to 0.1 ADU; ``endstate``: the
     trap fill fractions (P, K, npix) at the end of the night (time ENDTIME
     in the header), which seed the next night.
     """

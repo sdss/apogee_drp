@@ -9,23 +9,27 @@ through ap3d:
 
 1. **List the night's exposures** from the raw files (apR / asR): number,
    IMAGETYP, start time, number of reads and read time, in time order.
-2. **Measure each lit exposure** (flats, arcs, dome flats, science): a
-   quick read-difference reduction with ap3d's own reader and reference
-   correction, minus the dark ramp, gives the count rate image in ADU per
-   read: (last read - read 1 - dark) / (nread - 1).  No ramp fit, CR
-   repair or linearity correction (linearity is off by decision).  For a
+2. **Measure each lit exposure** (flats, arcs, dome flats, science): the
+   count rate image in ADU per read, (last read - read 2) / (nread - 2),
+   minus the dark's.  The raw .apz file already stores the average read
+   difference, so the reads are never uncompressed.  Read 1 is left out
+   because it is always corrupted at APO.  There is no reference-pixel
+   correction: persistence comes from pixels with a lot of light, and
+   leaving the correction out changes the predicted persistence by a
+   negligible amount (design doc, section 7.2 item 14).  Also no ramp fit,
+   CR repair or linearity correction (linearity is off by decision).  For a
    saturated pixel this rate is low (its ramp stops growing); that is how
    the trap model was fitted, so it is kept that way here.
-3. **Write apHist-<chip>-<mjd>**: the exposure table and the rate images.
-4. **Run the trap model through the night** (``persisttrap``), starting
+3. **Run the trap model through the night** (``persisttrap``), starting
    from the end state of the last night with an apHist (up to 14 nights
    back; else from empty traps): before each exposure, the idle gap since the last one
    drains the traps; the trap state at the start of the exposure is
    written as **apTrapState-<chip>-<num>** (emission amplitudes of the
    covered pixels); then the exposure itself fills (lit) or drains
    (dark) the traps.
-5. **Store the end-of-night state** in apHist (ENDSTATE), to seed the
-   next night.
+4. **Write apHist-<chip>-<mjd>**: the exposure table, the rate images and
+   the end-of-night state (ENDSTATE), which seeds the next night.  It is
+   written last, so a night that has an apHist is complete.
 
 Only chips with an apPersistModel get a history (chip c of APOGEE-1 and
 chip b of SDSS-V APO today); for other chips this step does nothing.
@@ -104,26 +108,41 @@ def list_exposures(rawdir, chip, prefix="ap"):
 # ---------------------------------------------------------------------------
 # 2. The rate image of a lit exposure
 # ---------------------------------------------------------------------------
-def exposure_rate(filename, dark_cube=None, *, verbose=False):
+def exposure_rate(filename, dark_cube=None):
     """Count rate (ADU per read) of a raw exposure, (2048, 2048) float32.
 
-    (last read - read 1) after the reference correction, minus the same
-    reads of the dark ramp, over (nread - 1).
+    (last read - read 2) / (nread - 2), minus the same for the dark ramp.
+
+    It comes straight from two small images in the .apz file (see
+    utils/apzip.py for the format):
+
+    * HDU1: the average read difference, (last - read 1) / (nread - 1),
+      rounded to a whole ADU;
+    * HDU3: (read 2 - read 1) minus HDU1.
+
+    So last - read 1 = HDU1 x (nread - 1), and taking off read 2 - read 1
+    leaves last - read 2, good to 0.5 ADU per read.
+
+    An exposure with fewer than 3 reads has no usable read difference
+    (read 1 is corrupted); its rate is zero.
     """
-    from ..ap3d import load_raw_ramp, reference_correct
-    cube, header = load_raw_ramp(filename, verbose=verbose)
-    corrected = reference_correct(cube, header, verbose=verbose)[0]
-    nread = corrected.shape[0]
-    total = corrected[-1].astype(np.float32) - corrected[0].astype(np.float32)
+    with fits.open(filename, memmap=False) as hdul:
+        nread = len(hdul) - 2  # HDU0 header, HDU1 average, then one per read
+        if nread < 3:
+            return np.zeros((2048, 2048), np.float32)
+        average = hdul[1].data[:, :2048].astype(np.float32)
+        first = hdul[3].data[:, :2048].astype(np.float32) + average  # read 2 - read 1
+    rate = (average * (nread - 1) - first) / (nread - 2)
     if dark_cube is not None:
-        total -= (dark_cube[nread - 1] - dark_cube[0]).astype(np.float32)
-    return total / max(nread - 1, 1)
+        last = min(nread, dark_cube.shape[0]) - 1  # a longer exposure uses the whole dark
+        rate -= ((dark_cube[last] - dark_cube[1]) / (last - 1)).astype(np.float32)
+    return rate
 
 
 # ---------------------------------------------------------------------------
-# 4. The trap model through the night
+# 3. The trap model through the night
 # ---------------------------------------------------------------------------
-def run_night(exposures, rates, model, start_state=None):
+def run_night(exposures, rates, model, start_state=None, save=None):
     """Trap states at the start of each exposure, and at the end of the night.
 
     Parameters
@@ -136,10 +155,14 @@ def run_night(exposures, rates, model, start_state=None):
     start_state : persisttrap.TrapState, optional
         State at the end of the previous night; drained over the gap to
         the first exposure.  Default: empty traps.
+    save : function, optional
+        Called as save(row, amplitudes) for each exposure, instead of
+        collecting the amplitudes (~60 MB each) in memory.
 
     Returns
     -------
     amplitudes : list of (K, npix) float32 arrays, one per exposure
+        (empty if ``save`` is given)
     end_state : persisttrap.TrapState
     """
     if len(exposures) == 0:
@@ -150,7 +173,11 @@ def run_night(exposures, rates, model, start_state=None):
     for row in exposures:
         # The detector was idle since the end of the last exposure.
         state = pt.idle(state, model, row["TSTART"] - state.t)
-        amplitudes.append(pt.emission_amplitudes(state, model))
+        A = pt.emission_amplitudes(state, model)
+        if save is None:
+            amplitudes.append(A)
+        else:
+            save(row, A)
         if row["LIT"]:
             state = pt.read_lit(state, model, model.take(rates[ilit]),
                                 row["NREAD"], row["READTIME"])
@@ -167,7 +194,7 @@ def night_calibrations(load, mjd):
     """(persistmodel ID or None, dark ID or None) for a night, from the
     master calibration index ($APOGEE_DRP_DIR/data/cal/<instrument>.par),
     the same lookup mkplan does for the night's plans."""
-    from .mkcal import getcal
+    from .index import getcal
     calfile = os.path.join(os.environ["APOGEE_DRP_DIR"], "data", "cal",
                            load.instrument + ".par")
     cal = getcal(calfile, int(mjd), verbose=False)
@@ -221,7 +248,7 @@ def split_runs(mjds, ntask):
 
 
 # ---------------------------------------------------------------------------
-# The step: 1-5 for one chip and night
+# The step: 1-4 for one chip and night
 # ---------------------------------------------------------------------------
 def build_history(mjd, chip, load, *, persistmodel, dark=None, clobber=False,
                   verbose=False):
@@ -241,7 +268,7 @@ def build_history(mjd, chip, load, *, persistmodel, dark=None, clobber=False,
 
     Returns
     -------
-    list of str: the files written (apHist first).
+    list of str: the files written (apHist last).
     """
     histfile = load.filename("Hist", mjd=mjd, chip=chip)
     if os.path.exists(histfile) and not clobber:
@@ -271,27 +298,13 @@ def build_history(mjd, chip, load, *, persistmodel, dark=None, clobber=False,
         else:
             print(f"makehist {mjd} {chip}: {darkfile} not found; rates not dark-subtracted")
             dark = None
-    rates = [exposure_rate(row["FILE"], dark_cube, verbose=verbose)
-             for row in exposures if row["LIT"]]
+    rates = [exposure_rate(row["FILE"], dark_cube) for row in exposures if row["LIT"]]
 
-    # 4. Seed from the previous night's end state, then run the night.
-    start = _previous_end_state(load, mjd, chip, model)
-    amplitudes, end = run_night(exposures, rates, model, start)
+    # 3. Seed from the previous night's end state, then run the night,
+    # writing each exposure's apTrapState as it is reached.
+    written = []
 
-    # 3 and 5. apHist, with the end-of-night state.
-    hist = dm.PersistHist(exposures=exposures[[c for c in exposures.colnames if c != "FILE"]],
-                          rates=[r.astype(np.float32) for r in rates])
-    hist.header["CHIP"] = chip
-    hist.header["MJD"] = int(mjd)
-    hist.header["PMODEL"] = (int(persistmodel), "apPersistModel ID")
-    hist.header["DARKID"] = (-1 if dark is None else int(dark), "apDark ID subtracted")
-    if end is not None:
-        hist.endstate = end.f.astype(np.float32)
-        hist.header["ENDTIME"] = (end.t, "Unix time of ENDSTATE")
-    written = dm.write_files(hist, "Hist", histfile)
-
-    # 4. One apTrapState per exposure.
-    for row, A in zip(exposures, amplitudes):
+    def save(row, A):
         ts = dm.TrapState(amplitudes=A)
         for key, value, comment in (("NUM", int(row["NUM"]), "exposure number"),
                                     ("TSTART", float(row["TSTART"]), "exposure start (Unix s)"),
@@ -299,9 +312,25 @@ def build_history(mjd, chip, load, *, persistmodel, dark=None, clobber=False,
                                     ("READTIME", float(row["READTIME"]), "s per read"),
                                     ("PMODEL", int(persistmodel), "apPersistModel ID")):
             ts.header[key] = (value, comment)
-        written += dm.write_files(ts, "TrapState",
-                                  load.filename("TrapState", num=int(row["NUM"]), mjd=mjd,
-                                                chip=chip))
+        written.extend(dm.write_files(ts, "TrapState",
+                                      load.filename("TrapState", num=int(row["NUM"]), mjd=mjd,
+                                                    chip=chip)))
+
+    start = _previous_end_state(load, mjd, chip, model)
+    _, end = run_night(exposures, rates, model, start, save=save)
+
+    # 4. apHist, with the end-of-night state.  It is written last: a
+    # night whose apHist exists is skipped, so it must mean "complete".
+    hist = dm.PersistHist(exposures=exposures[[c for c in exposures.colnames if c != "FILE"]],
+                          rates=rates)
+    hist.header["CHIP"] = chip
+    hist.header["MJD"] = int(mjd)
+    hist.header["PMODEL"] = (int(persistmodel), "apPersistModel ID")
+    hist.header["DARKID"] = (-1 if dark is None else int(dark), "apDark ID subtracted")
+    if end is not None:
+        hist.endstate = end.f.astype(np.float32)
+        hist.header["ENDTIME"] = (end.t, "Unix time of ENDSTATE")
+    written += dm.write_files(hist, "Hist", histfile)
     return written
 
 

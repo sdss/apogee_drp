@@ -180,6 +180,13 @@ def test_run_night_matches_step_by_step():
     st = idle(st, m, 900.0 - st.t)
     np.testing.assert_allclose(amps[2], emission_amplitudes(st, m), rtol=1e-6)
     assert end.t == pytest.approx(3100.0 + 30 * 10.6)
+    # With save, the same amplitudes are handed over one at a time instead.
+    got = []
+    none, end2 = run_night(ex, rates, m, save=lambda row, A: got.append((row["NUM"], A)))
+    assert none == [] and [n for n, _ in got] == [1, 2, 3, 4, 5]
+    for (_, A), B in zip(got, amps):
+        np.testing.assert_array_equal(A, B)
+    np.testing.assert_array_equal(end2.f, end.f)
 
 
 def test_hist_endstate_round_trip(tmp_path):
@@ -319,3 +326,82 @@ def test_hist_with_no_lit_exposures_round_trips(tmp_path):
     np.testing.assert_array_equal(back.endstate, hist.endstate)
     assert float(back.header["ENDTIME"]) == 99.0
     assert len(dm.read_files("Hist", f).rates or []) == 0
+
+
+# 7. The rate of a lit exposure ------------------------------------------------
+def _write_apz(path, reads):
+    """Write reads (nread, ny, nx) in the .apz layout of utils/apzip.py."""
+    from astropy.io import fits
+    reads = np.asarray(reads, np.int32)
+    nread = len(reads)
+    average = np.round((reads[-1] - reads[0]) / max(nread - 1, 1)).astype(np.int32)
+    hdus = [fits.PrimaryHDU(), fits.ImageHDU(average), fits.ImageHDU(reads[0])]
+    hdus += [fits.ImageHDU(reads[j] - reads[j - 1] - average) for j in range(1, nread)]
+    fits.HDUList(hdus).writeto(path)
+
+
+def test_exposure_rate_ignores_corrupted_first_read(tmp_path):
+    """The rate is (last - read 2)/(nread - 2) minus the dark's, whatever
+    read 1 holds, to the 0.5 ADU rounding of the stored average."""
+    from apogee_drp.apred.cal.history import exposure_rate
+    rng = np.random.default_rng(3)
+    true = rng.uniform(0, 500, (2048, 2560)).astype(np.float32)
+    j = np.arange(12)[:, None, None]
+    reads = np.round(5000 + true * j).astype(np.int32)
+    reads[0] -= 250  # corrupted
+    f = str(tmp_path / "apR-b-00000001.apz")
+    _write_apz(f, reads)
+    expect = (reads[-1] - reads[1])[:, :2048] / 10.0
+    assert np.abs(exposure_rate(f) - expect).max() < 0.6
+    # A dark with a constant rate, shorter than the exposure.
+    dark = 2.0 * np.arange(8)[:, None, None] * np.ones((1, 2048, 2048), np.float32)
+    dark[0] = -99.0  # its own read 1 is not used either
+    assert np.abs(exposure_rate(f, dark) - (expect - 2.0)).max() < 0.6
+
+
+def test_exposure_rate_needs_three_reads(tmp_path):
+    from apogee_drp.apred.cal.history import exposure_rate
+    f = str(tmp_path / "apR-b-00000002.apz")
+    _write_apz(f, np.full((2, 2048, 2560), 5000))
+    assert np.all(exposure_rate(f) == 0)
+
+
+def test_read_lit_matches_plain_loop():
+    """The blocked read_lit gives the same result as the model written out
+    read by read, across a block edge, with and without a fluence cap."""
+    from apogee_drp.apred.cal import persisttrap as pt
+    n = pt._BLOCK + 7
+    rng = np.random.default_rng(4)
+    m = TrapModel(taus=[30.0, 1000.0], pops=[(5895.0, 2.08, 1.0), (136.0, 2.13, 1e6)],
+                  N=np.ones((2, 2, n)), yy=np.zeros(n), xx=np.zeros(n))
+    st = TrapState(rng.uniform(0, 0.5, (2, 2, n)).astype(np.float32), 0.0)
+    rate = 10 ** rng.uniform(-1, 4.5, n)
+    rate[:50] = -5.0
+    rate[50:60] = np.nan
+    for cap in (None, np.full(n, 3e4)):
+        f, S = st.f.astype(np.float64), np.zeros(n)
+        for _ in range(20):
+            S = S + np.maximum(np.nan_to_num(rate), 0)
+            if cap is not None:
+                S = np.minimum(S, cap)
+            for p, (S0, pw, tau_c) in enumerate(m.pops):
+                g = 1 - np.exp(-(S / S0) ** pw)
+                f[p] = np.where(f[p] < g, f[p] + (g - f[p]) * (1 - np.exp(-10.6 / tau_c)), f[p])
+                f[p] *= np.exp(-10.6 / m.taus)[:, None]
+        out = read_lit(st, m, rate, 20, 10.6, fluence_max=cap)
+        np.testing.assert_allclose(out.f, f, atol=5e-6)
+        assert out.t == pytest.approx(212.0)
+
+
+# 8. The calibrations a night uses ----------------------------------------------
+def test_night_calibrations_reads_the_master_index(monkeypatch):
+    """makehist and the daily "hist" step both start with this lookup."""
+    import os
+    from types import SimpleNamespace
+    from apogee_drp.apred.cal.history import night_calibrations
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    monkeypatch.setenv("APOGEE_DRP_DIR", root)
+    pmodel, dark = night_calibrations(SimpleNamespace(instrument="apogee-n"), 60700)
+    assert pmodel == 60840 and dark > 0
+    pmodel, dark = night_calibrations(SimpleNamespace(instrument="apogee-s"), 60700)
+    assert pmodel is None and dark > 0
