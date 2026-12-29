@@ -543,6 +543,13 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
     if os.path.exists(outdir)==False:
         os.makedirs(outdir,exist_ok=True)
 
+    # The star and sky plans' names (before the check below, so that a sky
+    #  plan is not taken for the visit plan of the same plate)
+    if (stars is not None) & (onem==False):
+        planfile = os.path.dirname(planfile)+'/'+os.path.splitext(os.path.basename(planfile))[0]+'star.yaml'
+    elif sky==True:
+        planfile = os.path.dirname(planfile)+'/'+os.path.splitext(os.path.basename(planfile))[0]+'sky.yaml'
+
     # Check if it exists already
     if os.path.exists(planfile) and clobber==False:
         logger.info(planfile+' already exists and clobber not set')
@@ -556,13 +563,6 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
     caldata = makecal.getcal(calfile,mjd)
     if fix0 is not None:
         caldata['fixfiber'] = fix0
-
-    # outplan plan file name
-    if (stars is not None) & (onem==False):
-        planfile = os.path.dirname(planfile)+'/'+os.path.splitext(os.path.basename(planfile))[0]+'star.yaml'
-    else:
-        if sky==True:
-            planfile = os.path.dirname(planfile)+'/'+os.path.splitext(os.path.basename(planfile))[0]+'sky.yaml' 
 
     if sky==True:
         logger.info('apdailycals')

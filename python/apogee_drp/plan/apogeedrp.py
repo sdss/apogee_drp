@@ -63,11 +63,23 @@ def loadmjd(mjd):
         mjds = np.arange(59146,lastnightmjd5()+1)
     return mjds
 
+# The reduction steps, in order (the 2D stage: psf, 2d, cal, calib1d, visit;
+#  design docs/design/ap2d-stage.md)
+ALLSTEPS = ['setup','master','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
+# The old step names: 'plan' (the plan files, now written by visit) and
+#  'apred' (ap2d and ap1dvisit on the plans, now 2d, calib1d and visit)
+STEP_ALIASES = {'plan':['visit'], 'apred':['2d','calib1d','visit']}
+
+
 def loadsteps(steps):
-    """ Parse and expand input steps into a list."""
+    """ Parse and expand input steps into a list.
+
+    Ranges (3d-cal) follow ALLSTEPS; the old names in STEP_ALIASES expand
+    to their new steps (a range ending at an alias ends at its last step).
+    """
     # Reduction steps
     # The default is to do all
-    allsteps = ['setup','master','3d','cal','plan','apred','rv','summary','unified','qa']
+    allsteps = ALLSTEPS
     if steps is None:
         steps = allsteps
     else:
@@ -78,6 +90,10 @@ def loadsteps(steps):
         for s in steps:
             if s.find('-') > -1:
                 parts = s.split('-')
+                if parts[0] in STEP_ALIASES:
+                    parts[0] = STEP_ALIASES[parts[0]][0]
+                if parts[1] in STEP_ALIASES:
+                    parts[1] = STEP_ALIASES[parts[1]][-1]
                 step1 = parts[0]
                 ind1, = np.where(np.array(allsteps)==step1)
                 if len(ind1)==0:
@@ -88,7 +104,11 @@ def loadsteps(steps):
                     raise ValueError('Step '+step2+' not found in steps: '+','.join(allsteps))                
                 multisteps = list(np.array(allsteps)[ind1[0]:ind2[0]+1])
                 newsteps += multisteps
+            elif s in STEP_ALIASES:
+                newsteps += STEP_ALIASES[s]
             else:
+                if s not in allsteps:
+                    raise ValueError('Step '+s+' not found in steps: '+','.join(allsteps))
                 newsteps.append(s)
         newsteps = list(np.unique(newsteps))
         steps = newsteps
@@ -3994,7 +4014,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
     return chkcal
 
 
-def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
+def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None,visits=False):
     """
     Make plan files for a list of MJDs.
 
@@ -4010,6 +4030,9 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
        Overwrite existing files.  Default is False.
     logger : logger, optional
        Logging object.  If not is input, then a default one will be created.
+    visits : boolean, optional
+       Only the visit and sky plans, from the night's recipes (mkplan
+       --visits, the visit step).  Default False: all of mkplan's plans.
 
     Returns
     -------
@@ -4062,6 +4085,8 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
         cmd += ' --pbskey '+pbskey
         if clobber:
             cmd += ' --clobber'
+        if visits:
+            cmd += ' --visits'
         logger.info('mkplan %d : %s' % (i+1,m))
         logger.info('Command : '+cmd)
         logger.info('Logfile : '+logfile)
@@ -4084,7 +4109,7 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
         planfiles = []
     
     # -- Summary statistics --
-    if chkplan is not None:
+    if chkplan is not None and len(chkplan)>0:
         ind, = np.where(chkplan['success']==True)
         logger.info('%d/%d planfiles successfully made' % (len(ind),len(chkplan)))
     else:
@@ -4094,7 +4119,7 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
     return planfiles
 
 
-def runapred(load,mjds,slurmpars,clobber=False,logger=None):
+def runapred(load,mjds,slurmpars,clobber=False,logger=None,flag=None,prefixes=None):
     """
     Run APRED on all plan files for a list of MJDs.
 
@@ -4110,6 +4135,12 @@ def runapred(load,mjds,slurmpars,clobber=False,logger=None):
        Overwrite existing files.  Default is False.
     logger : logger, optional
        Logging object.  If not is input, then a default one will be created.
+    flag : str, optional
+       apred's --flag (binary: 1 ap3d, 2 ap2d, 4 ap1dvisit; '100' runs only
+       ap1dvisit, as the visit step does).  Default: apred's own ('11111').
+    prefixes : tuple of str, optional
+       Only plan files whose name starts with the prefix plus one of these
+       (e.g. ('Plan-',): the visit and sky plans).  Default: all.
 
     Returns
     -------
@@ -4137,6 +4168,9 @@ def runapred(load,mjds,slurmpars,clobber=False,logger=None):
     
     # Get plan files from the database
     planfiles = getplanfiles(load,mjds,exist=True,logger=logger)
+    if prefixes is not None:
+        planfiles = [pf for pf in planfiles
+                     if any(os.path.basename(pf).startswith(load.prefix+p) for p in prefixes)]
     # No plan files for these MJDs
     if len(planfiles)==0:
         return None,None
@@ -4243,6 +4277,8 @@ def runapred(load,mjds,slurmpars,clobber=False,logger=None):
             if os.path.exists(outdir)==False:   # make sure the output directory exists
                 os.makedirs(outdir,exist_ok=True)
             cmd1 = 'apred {0}'.format(pf)
+            if flag is not None:
+                cmd1 += ' --flag '+str(flag)
             if clobber:
                 cmd1 += ' --clobber'
             logger.info('planfile %d : %s' % (i+1,pf))
@@ -4787,11 +4823,11 @@ def summary_email(observatory,apred,mjd,steps,chkmaster=None,chk3d=None,chkcal=N
         message += 'Cal: %d/%d daily calibrations successfully processed<br> \n' % (len(ind),len(chkcal))
  
     # Plan files
-    if 'plan' in steps and planfiles is not None:
+    if ('plan' in steps or 'visit' in steps) and planfiles is not None:
         message += 'Plan: %d plan files successfully made<br> \n' % len(planfiles)
 
     # APRED step
-    if 'apred' in steps and chkexp is not None and chkvisit is not None:
+    if ('apred' in steps or 'visit' in steps) and chkexp is not None and chkvisit is not None:
         inde, = np.where(chkexp['success']==True)
         message += 'APRED: %d/%d exposures successfully processed<br> \n' % (len(inde),len(chkexp))
         indv, = np.where(chkvisit['success']==True)
@@ -4851,8 +4887,9 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
          By default, all SDSS-V MJDs are run.
     steps : list, optional
        Processing steps to perform.  The full list is:
-         ['setup','master','3d','cal','plan','apred','rv','summary','unified','qa']
-         By default, all steps are run.
+         ['setup','master','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
+         By default, all steps are run.  The old names still work: 'plan' is
+         'visit', 'apred' is '2d','calib1d','visit'.
     caltypes : list, optional
        Calibration types to run.  This is used to select a subset of the master cals or daily cals
          to run.  Default is to run all of them.
@@ -5014,6 +5051,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
 
     # Defaults for check tables
     chkmaster,chk3d,chkcal,planfiles,chkexp,chkvisit,chkrv = None,None,None,None,None,None,None
+    chkpsf,chk2d,chk1d = None,None,None
     
     # 1) Setup the directory structure
     #----------------------------------
@@ -5063,44 +5101,80 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
         rootLogger.info('')
         chk3d = runap3d(load,mjds,inputlist=inputlist,sparsegrid=sparsegrid,**kws)
 
-    # 4) Make all daily cals (domeflats, quartzflats, arclamps, FPI)
-    #----------------------------------------------------------------
+    # The 2D stage (design docs/design/ap2d-stage.md): psf -> 2d -> cal ->
+    #  calib1d -> visit.  psf and cal are rundailycals split by type; the
+    #  others are in plan/stage2d.py.
+    from . import stage2d
+    allcaltypes = ['psf','flux','arcs','dailywave','fpi','dailylsf','telluric']
+    if not dailylsf_enabled():
+        # Only on request until DailyLSF is switched on (etc/apogee_drp.yml)
+        allcaltypes.remove('dailylsf')
+    if caltypes is not None:
+        caltypes = [c for c in dln.loadinput(caltypes)]
+
+    # 4) PSFs (the 2d step extracts with them)
+    #------------------------------------------
+    if 'psf' in steps and (caltypes is None or 'psf' in caltypes):
+        rootLogger.info('')
+        rootLogger.info('---------------------------')
+        rootLogger.info('4) Generating the PSF files')
+        rootLogger.info('===========================')
+        rootLogger.info('')
+        chkpsf = rundailycals(load,mjds,caltypes=['psf'],inputlist=inputlist,
+                              sparsegrid=sparsegrid,**kws)
+
+    # 5) Extract every exposure into its ap1X (recipes resolved here)
+    #-----------------------------------------------------------------
+    if '2d' in steps:
+        rootLogger.info('')
+        rootLogger.info('-------------------------------------')
+        rootLogger.info('5) Extracting the exposures (2d step)')
+        rootLogger.info('=====================================')
+        rootLogger.info('')
+        chk2d = stage2d.run2d(load,mjds,slurmpars,clobber=clobber,logger=rootLogger,dryrun=dryrun)
+
+    # 6) The other daily cals (dome flats, arcs, DailyWave, FPI, DailyLSF,
+    #    telluric), from the exposures' ap1X
+    #-----------------------------------------------------------------------
     if 'cal' in steps:
         rootLogger.info('')
         rootLogger.info('----------------------------------------')
-        rootLogger.info('5) Generating daily calibration products')
+        rootLogger.info('6) Generating daily calibration products')
         rootLogger.info('========================================')
         rootLogger.info('')
-        chkcal = rundailycals(load,mjds,caltypes=caltypes,inputlist=inputlist,
-                              sparsegrid=sparsegrid,**kws)
+        cals = [c for c in (caltypes or allcaltypes) if c!='psf']
+        if len(cals)>0:
+            chkcal = rundailycals(load,mjds,caltypes=cals,inputlist=inputlist,
+                                  sparsegrid=sparsegrid,**kws)
 
-    # 5) Make plan files
-    #-------------------
+    # 7) Calibrate every exposure into its ap1D
+    #-------------------------------------------
+    if 'calib1d' in steps:
+        rootLogger.info('')
+        rootLogger.info('-------------------------------------------')
+        rootLogger.info('7) Calibrating the exposures (calib1d step)')
+        rootLogger.info('===========================================')
+        rootLogger.info('')
+        chk1d = stage2d.runcalib1d(load,mjds,slurmpars,clobber=clobber,logger=rootLogger,dryrun=dryrun)
+
+    # 8) Plan files and ap1dvisit on the visits
+    #-------------------------------------------
     planerror = None
-    if 'plan' in steps:
+    if 'visit' in steps:
         rootLogger.info('')
-        rootLogger.info('--------------------')
-        rootLogger.info('6) Making plan files')
-        rootLogger.info('====================')
+        rootLogger.info('-------------------------------------')
+        rootLogger.info('8) Plan files and visits (visit step)')
+        rootLogger.info('=====================================')
         rootLogger.info('')
-        planfiles = makeplanfiles(load,mjds,**kws)
-        
-    # 6) Run APRED on all of the plan files (ap3d-ap1dvisit), go through each MJD chronologically
-    #--------------------------------------------------------------------------------------------
-    if 'apred' in steps:
-        rootLogger.info('')
-        rootLogger.info('----------------')
-        rootLogger.info('7) Running APRED')
-        rootLogger.info('================')
-        rootLogger.info('')
-        chkexp,chkvisit = runapred(load,mjds,**kws)
-            
+        planfiles,chkexp,chkvisit = stage2d.runvisit(load,mjds,slurmpars,clobber=clobber,
+                                                      logger=rootLogger)
+
     # 7) Run "rv" on all unique stars
     #--------------------------------
     if 'rv' in steps:
         rootLogger.info('')
         rootLogger.info('--------------------------------')
-        rootLogger.info('8) Running RV+Visit Combination')
+        rootLogger.info('9) Running RV+Visit Combination')
         rootLogger.info('================================')
         rootLogger.info('')
         chkrv = runrv(load,mjds,limited=rvlimited,inputlist=inputlist,**kws)
@@ -5110,7 +5184,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
     if 'summary' in steps:
         rootLogger.info('')
         rootLogger.info('-----------------------')
-        rootLogger.info('9) Create summary files')
+        rootLogger.info('10) Create summary files')
         rootLogger.info('=======================')
         rootLogger.info('')
         runsumfiles(load,mjds,logger=rootLogger)
@@ -5120,7 +5194,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
     if 'unified' in steps:
         rootLogger.info('')
         rootLogger.info('---------------------------------------------')
-        rootLogger.info('10) Generating unified MWM directory structure')
+        rootLogger.info('11) Generating unified MWM directory structure')
         rootLogger.info('=============================================')
         rootLogger.info('')
         #rununified(load,mjds,**kws)
@@ -5130,7 +5204,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
     if 'qa' in steps:
         rootLogger.info('')
         rootLogger.info('--------------')
-        rootLogger.info('11) Running QA')
+        rootLogger.info('12) Running QA')
         rootLogger.info('==============')
         rootLogger.info('')
         runqa(load,mjds,**kws)

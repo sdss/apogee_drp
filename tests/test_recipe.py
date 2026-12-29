@@ -290,6 +290,24 @@ class TestResolveNight:
         assert byn[106].plan == 'sky' and byn[106].shift_method == 'sky' and byn[106].fpiid is None
         assert byn[106].skyfibers == 'all'
 
+    def test_all_fpis_take_the_fpi_builders_psf(self):
+        # build_fpi extracts every FPI of the night, bad ones too, with the
+        #   one PSF nearest the first FPI; a late FPI must not get its own
+        ex = table(list(fps_night()) + [(111, 3, 'FPI', '11', '6', '101', 'FPS'),
+                                        (112, 3, 'FPI', '11', '6', '101', 'FPS')])
+        okay = np.ones(len(ex), bool)
+        okay[-1] = False
+        products = SetProducts(psf={101, 110}, flux={100}, wavefpi={103},
+                               dailywave={61381}, nightpsf=[101, 110])
+        recs, _ = recipe.resolve_night(ex, okay, 61381, 'apo25m', 'daily', products,
+                                       {'modelpsf': 'apogee-n-59549', 'lsf': '30000'},
+                                       dailylsf_on=False)
+        byn = {r.num: r for r in recs}
+        assert byn[103].psfid == 101 and byn[111].psfid == 101
+        assert 'first FPI' in byn[111].rule['psfid']
+        # arcs keep their own nearest PSF
+        assert byn[102].psfid == 101
+
     def test_other_types(self):
         recs, _ = self.resolve()
         byn = {r.num: r for r in recs}

@@ -67,6 +67,9 @@ if __name__ == '__main__' :
                         help='Wavelength shift: fpi, sky, none or auto (FPI if lit, else sky)')
     parser.add_argument('--substeps', type=str, nargs=1,
                         help='Steps to run for --num: 2d, calib1d or 2d,calib1d')
+    parser.add_argument('--recipefile', type=str, nargs=1,
+                        help="The night's recipe record (apRecipe-MJD.yaml, written by the 2d/calib1d drivers): "
+                             "each exposure's recipe is taken from it instead of the options above")
     parser.add_argument('--clobber', help='Overwrite files?',action="store_true")
     parser.add_argument('--unlock', help='Remove lock files and start fresh',action="store_true")
     args = parser.parse_args()
@@ -107,11 +110,31 @@ if __name__ == '__main__' :
         load = apload.ApLoad(apred=args.apred[0],telescope=args.telescope[0])
         fpiid = args.fpiid[0] if args.fpiid is not None else None
         failed = 0
+        # The recipes from the night's record (the part the last driver
+        #  resolved: calib1d's when it is there, else 2d's), else from the options
+        records = None
+        if args.recipefile is not None:
+            import yaml
+            with open(args.recipefile[0]) as f:
+                record = yaml.safe_load(f) or {}
+            part = 'calib1d' if ('calib1d' in steps and 'calib1d' in record) else '2d'
+            records = {int(r['num']):r for r in record[part]['recipes']}
         for num in args.num:
             num = int(num)
-            recipe = {'num':num,'mjd':int(load.cmjd(num)),'psfid':psfid,'modelpsf':modelpsf,
-                      'exttype':5 if modelpsf is not None else 4,'fluxid':fluxid,
-                      'waveid':waveid,'fpiid':fpiid,'shift_method':args.shift[0]}
+            if records is not None:
+                if num not in records:
+                    print(num,'has no recipe in',args.recipefile[0])
+                    failed += 1
+                    continue
+                recipe = dict(records[num])
+                # A planned FPI shift is decided per exposure: FPI if lit, else sky
+                if recipe.get('shift_method')=='fpi':
+                    recipe['shift_method'] = 'auto'
+                psfid = recipe.get('psfid')
+            else:
+                recipe = {'num':num,'mjd':int(load.cmjd(num)),'psfid':psfid,'modelpsf':modelpsf,
+                          'exttype':5 if modelpsf is not None else 4,'fluxid':fluxid,
+                          'waveid':waveid,'fpiid':fpiid,'shift_method':args.shift[0]}
             if '2d' in steps:
                 if psfid is None:
                     raise ValueError('the 2d substep needs --psfid')
