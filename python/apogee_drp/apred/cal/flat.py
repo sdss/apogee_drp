@@ -55,6 +55,7 @@ from .. import ap3d
 from ...utils.numerics import nan_uniform_filter, safe_divide
 from .utils import product_build_lock
 from .diagnostics import flathtml, flatplot
+from .extraction import BuilderSpectra, LAMP_3D
 
 
 CHIPS = ("a", "b", "c")
@@ -328,9 +329,9 @@ def combine_flat_frames(load, images, nrep):
 
     Parameters
     ----------
-    load : ApLoad
-        :class:`~apogee_drp.utils.apload.ApLoad` used to read the ap2D
-        files (``load.frame(num)``).  The ap2D files must already exist.
+    load : ApLoad or BuilderSpectra
+        Anything with ``frame(num)`` that reads the ap2D files, e.g. the
+        builder's work directory.  The ap2D files must already exist.
     images : sequence of int
         Exposure numbers of the flat frames, in order.
     nrep : int
@@ -402,8 +403,9 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
     master calibration file and the dark valid at the flat's MJD.
 
     1. Runs ap3d on every frame to make ap2D images (dark-subtracted,
-       no cosmic-ray detection, Fowler sampling with 1 read at each end),
-       unless the ap2D files already exist.
+       no cosmic-ray detection, Fowler sampling with 1 read at each end)
+       in the work directory ``cal/<instrument>/flat/work/<flatid>/``,
+       always afresh; the directory is deleted after step 2.
     2. Median-combines each group of ``nrep`` frames and sums the groups
        (:func:`combine_flat_frames`).
     3. Normalizes the three chips to each other
@@ -431,11 +433,10 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
         Dark calibration ID subtracted by ap3d.  Default None or 0: no
         dark subtraction.
     clobber : bool, optional
-        Rebuild the flat even if it exists.  Does not remake the ap2D
-        files (see ``process_clobber``).  Default False.
+        Rebuild the flat even if it exists.  Default False.
     process_clobber : bool, optional
-        Remake the ap2D files of the frames even if they exist.  Default
-        False.
+        Ignored: the frames are always processed afresh into the work
+        directory ``cal/<instrument>/flat/work/<flatid>/``, deleted after.
     kludge : bool, optional
         Passed to :func:`make_flat_chip`; only used with ``dithered``.
         Default False.
@@ -504,21 +505,15 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
         summary_file = files[3]
         flatdir = load.filename("Flat", num=flatid, directory=True)
 
-        # 1. Reduce the exposures to 2D, with the dark
-        ap3d.process_exposures(
-            images,
-            load=load,
-            detectorid=detid,
-            darkid=darkid,
-            overwrite=process_clobber,
-            verbose=verbose,
-            detect_cosmic_rays=False,
-            up_the_ramp=False,
-            nfowler=1,
-        )
-        # 2. Sum them (median within each group of nrep), and
-        # 3. normalize the three chips together
-        flatsum, flatmasks, header = combine_flat_frames(load, images, nrep)
+        # 1. Reduce the exposures to 2D, with the dark: the flat's own 3D
+        #  settings (no cosmic rays, Fowler 1, dark only), in its work
+        #  directory, always afresh (the stage's ap2D in the exposures
+        #  directory is neither read nor replaced)
+        with BuilderSpectra(load, "flat", flatid, verbose=verbose) as work:
+            work.ap3d(images, detectorid=detid, darkid=darkid, settings=LAMP_3D)
+            # 2. Sum them (median within each group of nrep), and
+            # 3. normalize the three chips together
+            flatsum, flatmasks, header = combine_flat_frames(work, images, nrep)
         flatsum = normalize_flat_chips(flatsum)
 
         dtype = np.dtype([("NAME", "S256"), ("NUM", np.int64), ("NFRAMES", np.int32)])

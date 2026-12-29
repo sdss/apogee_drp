@@ -32,7 +32,7 @@ separate calibration subsystem.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 import getpass
 import os
@@ -1537,6 +1537,7 @@ def process_file(
     max_read: int | None = None,
     verbose: bool = False,
     debug: bool = False,
+    header_cards: Callable[[ProcessResult], Mapping[str, Any]] | None = None,
     **options: Any,
 ) -> ProcessResult:
     """Reduce a raw APOGEE ramp and write an ``ap2D`` FITS product.
@@ -1550,6 +1551,11 @@ def process_file(
     With ``verbose=True``, messages contain UTC timestamps and cumulative
     elapsed times. The final time includes calibration I/O, APZ decompression,
     numerical processing, and output writing.
+
+    ``header_cards``, if given, is called with the reduced result before it
+    is written; the cards it returns (keyword -> value or (value, comment))
+    are added to the primary header. The nightly ``ap3d`` uses it to write
+    the exposure QA check (``QAMASK``, ``QAFLUX``) into the chip-b header.
     """
 
     started = perf_counter()
@@ -1610,6 +1616,11 @@ def process_file(
                            nfowler=int(options.get("nfowler", 10)),
                            fix_cosmic_rays=bool(options.get("fix_cosmic_rays", True)),
                            fix_saturation=bool(options.get("fix_saturation", True)))
+    # The settings used (no comment: the card is near 80 characters)
+    result.header["AP3DSET"] = Settings3D.from_options(options).as_card()
+    if header_cards is not None:
+        for keyword, value in header_cards(result).items():
+            result.header[keyword] = value
     if verbose:
         _log(f"Writing ap2D product: {output}", started)
     write_ap2d(output, result, overwrite=overwrite)
@@ -1657,6 +1668,9 @@ def process_exposures(
     overwrite: bool = False,
     verbose: bool = False,
     continue_on_error: bool = False,
+    outdir: str | Path | None = None,
+    settings: Settings3D | None = None,
+    mjd: int | str | None = None,
     **process_options: Any,
 ) -> list[ExposureProcessRecord]:
     """Process one or more APOGEE exposures across detector chips.
@@ -1664,7 +1678,15 @@ def process_exposures(
     This is the reusable orchestration layer between process_file() and the
     plan-driven ap3d(). Calibration identifiers are resolved through the
     supplied ApLoad instance. Existing ap2D files are skipped unless
-    overwrite is true.
+    overwrite is true. With ``outdir`` the ap2D files are written there
+    (same names) instead of the exposures directory, e.g. a builder's
+    work directory.
+
+    ``settings`` (:class:`Settings3D`) says how the ramps are processed; it
+    defaults to ``Settings3D()`` (:func:`process_array`'s defaults). Loose
+    ``process_options`` (``detect_cosmic_rays=False``, ...) are applied on
+    top of it, as before. ``mjd`` is the night of the raw files when it is
+    not the one ApLoad computes from the exposure number.
     """
     numbers = [int(value) for value in np.atleast_1d(exposures)]
     if not numbers:
@@ -1680,6 +1702,7 @@ def process_exposures(
         raise ValueError("chips cannot contain duplicates")
 
     maxreads = _per_chip_values(maxread, chips, label="maxread")
+    process_options = dict((settings or Settings3D()).options(), **process_options)
     calibration_ids = {
         "detector": ("Detector", detectorid),
         "dark": ("Dark", darkid),
@@ -1709,8 +1732,11 @@ def process_exposures(
     for number in numbers:
         for chip in chips:
             started = perf_counter()
-            raw_file = str(load.filename("R", num=number, chip=chip))
-            output_file = str(load.filename("2D", num=number, chip=chip))
+            night = {} if mjd is None else {"mjd": str(mjd)}
+            raw_file = str(load.filename("R", num=number, chip=chip, **night))
+            output_file = str(load.filename("2D", num=number, chip=chip, **night))
+            if outdir is not None:
+                output_file = str(Path(outdir) / Path(output_file).name)
 
             if Path(output_file).exists() and not overwrite:
                 records.append(ExposureProcessRecord(
@@ -1815,6 +1841,84 @@ def _chip_filename(base: str | Path, root: str, chip: str) -> str:
     return str(path.with_name(path.name.replace(marker, f"{root}-{chip}-", 1)))
 
 
+@dataclass(frozen=True)
+class Settings3D:
+    """How a raw ramp is turned into an ap2D: the one place for the 3D settings.
+
+    The field defaults are :func:`process_array`'s. :func:`default_settings`
+    gives the settings of the nightly ``3d`` step for each exposure type;
+    builders start from those and state what they change with
+    :meth:`replace`. The calibration files (detector, dark, flat, ...) and
+    ``max_read`` are not settings: they are passed with the exposures.
+    ``as_card()`` is written to the ap2D header as ``AP3DSET``.
+    """
+
+    detect_cosmic_rays: bool = True
+    fix_cosmic_rays: bool = True
+    up_the_ramp: bool = False
+    nfowler: int = 10
+    use_reference: bool = False
+    linearity_mode: str = "idl"
+    fix_saturation: bool = True
+    fix_three_read_saturation: bool = False
+    iterative_cosmic_rays: bool = False
+    q3fix: bool = False
+
+    # Short names for the header card, in field order
+    _CARD = {"detect_cosmic_rays": "crd", "fix_cosmic_rays": "crf",
+             "up_the_ramp": "utr", "nfowler": "nfs", "use_reference": "ref",
+             "linearity_mode": "lin", "fix_saturation": "sat",
+             "fix_three_read_saturation": "sat3",
+             "iterative_cosmic_rays": "criter", "q3fix": "q3fix"}
+
+    def replace(self, **changes: Any) -> "Settings3D":
+        """A copy with ``changes`` applied (unknown names raise TypeError)."""
+        return replace(self, **changes)
+
+    def options(self) -> dict[str, Any]:
+        """The settings as keyword arguments of :func:`process_file`."""
+        return asdict(self)
+
+    @classmethod
+    def from_options(cls, options: Mapping[str, Any]) -> "Settings3D":
+        """The settings named in ``options``; the rest at their defaults."""
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in options.items() if k in names})
+
+    def as_card(self) -> str:
+        """Compact text for the ``AP3DSET`` header card."""
+        def text(value):
+            return str(int(value)) if isinstance(value, bool) else str(value)
+        return " ".join(f"{self._CARD[f.name]}={text(getattr(self, f.name))}"
+                        for f in fields(self))
+
+
+def default_settings(exptype: str, *, single_plate: bool = False,
+                     use_reference: bool = True) -> Settings3D:
+    """The nightly ``3d`` step's settings for an exposure type.
+
+    These are IDL ``ap3d.pro``'s per-flavor choices (:func:`_flavor_options`)
+    with its reference-output subtraction (``usereference``, plan default 1)
+    and the IDL linearity. ``exptype`` is the plan flavor: psf, lamp, wave,
+    object or flux. The nightly ``3d`` step uses only 'object' and 'psf'
+    (:func:`nightly_flavor`: dome flats are 'psf', everything else 'object');
+    the other flavors are those of full plan files (IDL ``ap3d.pro``).
+    """
+    settings = Settings3D(**_flavor_options(exptype, single_plate=single_plate))
+    return settings.replace(use_reference=bool(use_reference), linearity_mode="idl")
+
+
+def nightly_flavor(exptype: str) -> str:
+    """The plan flavor the nightly ``3d`` step gives an exposure type.
+
+    ``ap3d --num`` writes a one-exposure plan (``mkplan(ap3d=True)``,
+    ``mkplan.py:808``) whose flavor is 'object' for every exposure except
+    dome flats ('psf'). So nightly, arcs, quartz flats and FPIs are
+    up-the-ramp with cosmic rays, and only dome flats are CDS (Fowler 1).
+    """
+    return "psf" if str(exptype).strip().lower() == "domeflat" else "object"
+
+
 def _flavor_options(flavor: str, *, single_plate: bool = False) -> dict[str, Any]:
     """Return the legacy ``ap3d.pro`` processing choices for an exposure."""
 
@@ -1855,6 +1959,43 @@ def _flavor_options(flavor: str, *, single_plate: bool = False) -> dict[str, Any
     raise ValueError(f"Unsupported AP3D exposure flavor {flavor!r}")
 
 
+def _qa_header_hook(
+    number: int,
+    apred: str,
+    telescope: str,
+    verbose: bool = False,
+) -> Callable[[ProcessResult], dict[str, Any]]:
+    """Return a ``header_cards`` hook that runs the exposure QA check.
+
+    The check (:func:`apogee_drp.plan.check.check_exposure`) uses the chip-b
+    flux image as it is written (float32, non-finite values set to zero), so
+    the result equals the check run later on the file. A failure is logged
+    and writes no cards; the 3d driver's gather then runs the check on the
+    file.
+    """
+
+    def hook(result: ProcessResult) -> dict[str, Any]:
+        try:
+            from apogee_drp.plan import check
+
+            image = np.nan_to_num(result.flux, nan=0.0, posinf=0.0,
+                                  neginf=0.0).astype(np.float32)
+            out = check.check_exposure(number, apred, telescope, im=image,
+                                       head=result.header)
+            if out["mask"] is None:
+                if verbose:
+                    _log(f"QA check: exposure type {out['exptype']!r} not known")
+                return {}
+            if verbose:
+                _log(f"QA check: QAMASK={out['mask']} QAFLUX={out['flux']}")
+            return check.qa_header_cards(out["mask"], out["flux"])
+        except Exception as exc:  # the QA check must not fail ap3d
+            _log(f"QA check failed for {number:08d}: {exc}")
+            return {}
+
+    return hook
+
+
 def ap3d(
     planfiles: str | Path | Sequence[str | Path],
     *,
@@ -1868,6 +2009,7 @@ def ap3d(
     plan_loader: Callable[..., Mapping[str, Any]] | None = None,
     load_factory: Callable[..., Any] | None = None,
     calibration_builder: Callable[..., Any] | None = None,
+    qa: bool = True,
     **process_options: Any,
 ) -> list[PlanProcessRecord]:
     """Process all exposures and detector chips in APOGEE plan files.
@@ -1899,6 +2041,9 @@ def ap3d(
     continue_on_error
         Record failed chips and continue. By default, the first failure is
         raised immediately.
+    qa
+        Run the exposure QA check on chip b and write ``QAMASK``/``QAFLUX``
+        into its ap2D header (default True).
     process_options
         Explicit numerical options forwarded to :func:`process_file`; these
         override the flavor defaults and plan settings.
@@ -1997,9 +2142,8 @@ def ap3d(
             flavor = str(
                 _plan_scalar(_record_value(exposure, "flavor"), "")
             ).strip().lower()
-            settings = _flavor_options(flavor, single_plate=plan_plate_type == "single")
-            settings.update({"linearity_mode": "idl",
-                             "use_reference": plan_reference})
+            settings = default_settings(flavor, single_plate=plan_plate_type == "single",
+                                        use_reference=plan_reference).options()
             if plan_max_read is not None:
                 settings["max_read"] = int(plan_max_read)
             settings.update(process_options)
@@ -2058,10 +2202,13 @@ def ap3d(
                     and (plan_q3fix or 56_930 < mjd < 57_600)
                 )
                 max_read = chip_settings.pop("max_read", None)
+                hook = (_qa_header_hook(number, apred, telescope, verbose)
+                        if qa and chip == "b" else None)
                 try:
                     process_file(raw_file,output_file,overwrite=clobber,
                                  max_read=max_read,verbose=verbose,
-                                 debug=debug,**calibration_files,**chip_settings)
+                                 debug=debug,header_cards=hook,
+                                 **calibration_files,**chip_settings)
                     if verbose:
                         _log(" ")
                 except Exception as exc:

@@ -259,10 +259,37 @@ def dailywave(mjd,observatory='apo',apred='daily',npoly=4,init=False,clobber=Fal
         print(wfile+' wavelength calibration file already exists')
 
 
+# Header cards of the arc kept in its apLines file (wavecal reads them when
+#  the arc's extraction is not on disk, as for a builder's private extraction)
+LINES_HEADER_CARDS = ('LAMPUNE', 'LAMPTHAR', 'DITHPIX', 'EXPTYPE', 'MJD-OBS', 'DATE-OBS', 'NREAD')
+
+
+def write_lines(linesfile, linestr, header=None):
+    """Write an apLines file: the measured lines in HDU 1 and, in HDU 0,
+    the arc's LINES_HEADER_CARDS (from ``header``)."""
+    h0 = fits.Header()
+    if header is not None:
+        for k in LINES_HEADER_CARDS:
+            if k in header:
+                h0[k] = header[k]
+    fits.HDUList([fits.PrimaryHDU(header=h0),
+                  fits.BinTableHDU(Table(linestr).as_array())]).writeto(linesfile, overwrite=True)
+
+
+def lines_header_frame(linesfile):
+    """A stand-in frame (as ``ApLoad.ap1D`` gives, chip a only) holding the
+    apLines file's header cards, or 0 if the file does not have them."""
+    h0 = fits.getheader(linesfile, 0)
+    if 'DITHPIX' not in h0 or ('LAMPUNE' not in h0 and 'LAMPTHAR' not in h0):
+        return 0
+    return {'a': fits.HDUList([fits.PrimaryHDU(header=h0)])}
+
+
 @_single_thread_blas
 def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npoly=4,reject=3,
             plot=False,hard=True,verbose=False,clobber=False,init=False,nofit=False,test=False,
-            nosave=False,dependencies=False,nproc=1,rowplots=False):
+            nosave=False,dependencies=False,nproc=1,rowplots=False,spectra=None,
+            twod=None):
     """ 
     APOGEE wavelength calibration
 
@@ -311,6 +338,13 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
        Save a residual plot (wave_resid_<num>_fiber<row>.png, in the current
        directory) for each row with more than one group.  Default is False;
        they are also saved when plot and hard are both set.
+    spectra : dict, optional
+       Exposure number -> its a, b, c spectrum files (a builder's ap1X
+       files).  Exposures not in it are read from their ap1X, else their
+       ap1D (nights reduced before the ap1X existed).
+    twod : dict, optional
+       Exposure number -> its chip-b ap2D file for the arc check (a
+       builder's work directory).  Default: the exposures directory's.
 
     Returns
     -------
@@ -415,7 +449,13 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
             if verbose:
                 print('Skipping exposure with missing Lines file: '+linesfile)
             continue
-        frame = load.ap1D(num)
+        # The unfluxed extraction: the given files, else the ap1X, else the ap1D
+        from .cal.extraction import uncalibrated_frame
+        frame = uncalibrated_frame(load,num,None if spectra is None else spectra.get(int(num)))
+        if frame==0 and os.path.exists(linesfile) and not clobber:
+            # A builder's private extraction is gone, but its apLines file
+            #  keeps the header cards needed here (lamp type, dither)
+            frame = lines_header_frame(linesfile)
         if frame==0:
             print(load.filename('1D',num=num)+' NOT FOUND')
             continue
@@ -438,14 +478,20 @@ def wavecal(nums=[2420038],name=None,vers='daily',inst='apogee-n',rows=[150],npo
                 flinestr = fits.open(linesfile)[1].data
             else:
                 # Check that the data is okay
-                mask = check.check_arclamp(num,vers,telescope)
+                if twod is not None and int(num) in twod:
+                    # The builder's own ap2D (work directory)
+                    with fits.open(twod[int(num)]) as hdus:
+                        mask = check.check_exposure(num,vers,telescope,exptype='arclamp',
+                                                    im=hdus[1].data,head=hdus[0].header)['mask']
+                else:
+                    mask = check.check_arclamp(num,vers,telescope)
                 if mask != 0:
                     print(num,' has problems')
                     continue
                 print('Finding lines: {:08d}'.format(num))
                 try:
                     flinestr = findlines(frame,rows,waves,arclines,verbose=verbose,estsig=1,plot=plot)
-                    Table(flinestr).write(linesfile,overwrite=True)
+                    write_lines(linesfile,flinestr,frame['a'][0].header)
                 except KeyboardInterrupt: 
                     raise
                 except:
@@ -2447,9 +2493,17 @@ class SkyShiftPlots:
             html.htmltab(self.grid,file=self.dirname+'/html/skywavecal.html',ytitle=self.ytit)
 
 
-def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='airglow',vers=None,nosky=False,plot=None):
+def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='airglow',vers=None,nosky=False,plot=None,
+           indir=None):
     """ Determine positions of skylines for all frames in input planfile
+
+    indir : str, optional
+       Read and rewrite the ap1D files in this directory instead of the
+       exposures directory (a builder's work directory).
     """
+    def _onedfile(name):
+        f = load.filename('1D',num=int(name),mjd=load.cmjd(int(name)))
+        return f if indir is None else os.path.join(indir,os.path.basename(f))
     # read planfile
     if type(planfile) is dict :
         p = planfile
@@ -2489,11 +2543,10 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
     for iframe,name in enumerate(p['APEXP']['name']) :
         name = str(name)  # make sure it's a string
         print('frame: ', name)
-        onedfile = p.get('onedfile')   # ap1D outside the exposures directory
-        if onedfile is not None :
-            frame = load._readchip(onedfile,load.prefix+'1D')
-        else :
+        if indir is None:
             frame = load.ap1D(int(name))
+        else:
+            frame = load._readchip(_onedfile(name),'1D')
         if waveid > 0 :
             if not nosky : plot = dirname+'/plots/skypixshift-'+name+'-'+skyfile
             if group >= 0 :
@@ -2526,7 +2579,7 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
             allhdu = save_apWave(shift_wave_pars(allpars,w,npoly=npoly),npoly=npoly)
 
             # Rewrite out 1D file with adjusted wavelength information
-            outname = onedfile if onedfile is not None else load.filename('1D',num=int(name),mjd=load.cmjd(int(name)))
+            outname = _onedfile(name)
             for ichip,chip in enumerate(chips) :
                 if int(waveid) < 100000:
                     chipwavefile = reduxdir+'cal/'+load.instrument+'/wave/'+load.prefix+'Wave-%s-%5d.fits' % (chip,waveid)
@@ -2560,14 +2613,13 @@ def skycal(planfile,out=None,inst=None,waveid=None,fpiid=None,group=-1,skyfile='
 
     return linestr
 
-def getskywave(frame,waveid,group=-1,fpiid=None,vers='test',telescope='apo25m',plugmap=None,onedfile=None) :
+def getskywave(frame,waveid,group=-1,fpiid=None,vers='test',telescope='apo25m',plugmap=None,indir=None) :
     """ Given input frame and waveid/group for frame taken without dither move to waveid,
-        return skyline wavelengths.  onedfile (e.g. .../ap1D-12345678.fits, chip
-        files ap1D-[abc]-...) is read and rewritten instead of the frame's
-        exposures-directory ap1D.
+        return skyline wavelengths
+
+    indir : the directory of the ap1D (default: the exposures directory)
     """
     p={}
-    if onedfile is not None : p['onedfile'] = str(onedfile)
     p['APEXP']={}
     p['APEXP']['name']=[str(frame)]
     p['mjd'] = frame // 10000  + 55562
@@ -2582,7 +2634,7 @@ def getskywave(frame,waveid,group=-1,fpiid=None,vers='test',telescope='apo25m',p
     else : inst = 'apogee-n'
     p['apred_vers'] = vers
     p['instrument'] = inst
-    return skycal(p,group=group,fpiid=fpiid)
+    return skycal(p,group=group,fpiid=fpiid,indir=indir)
     
 def skywaves() :
     """ get skyline wavelengths from some particular frames, 16390029 and 22430033

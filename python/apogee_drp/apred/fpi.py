@@ -35,12 +35,22 @@ from dlnpyutils import utils as dln, robust, coords
 
 chips = ['a','b','c']
 
-def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,verbose=True):
+def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,verbose=True,
+                 spectra=None):
     """
     Function to run daily that generates a wavelength solution using a week's worth of
     arclamp data simultaneously fit with "apmultiwavecal" then we use the FPI full-frame exposure
     to get the FPI wavelengths and redo the wavelength solution.
+
+    The FPI exposures are read from ``spectra`` (exposure number -> its a, b, c
+    files, as the FPI builder gives them), else from their ap1X, else from
+    their ap1D (nights reduced before the ap1X existed).
     """
+    from .cal.extraction import uncalibrated_files, read_frame
+    def _fpi_files(n):
+        if spectra is not None and int(n) in spectra:
+            return spectra[int(n)]
+        return uncalibrated_files(load,int(n))
 
     t0 = time.time()
 
@@ -87,7 +97,13 @@ def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,ver
             raise ValueError(str(num)+' is not a FPI exposure')
         fpinum = int(num)
     print('FPI full-frame exposure ',fpinum)
-    fpiframe = load.ap1D(fpinum)
+    fpifiles = _fpi_files(fpinum)
+    if fpifiles is None:
+        # As before: only needed if its FPILines file is not there yet
+        print(load.filename('1D',num=fpinum)+' NOT FOUND')
+        fpiframe = None
+    else:
+        fpiframe = read_frame(fpifiles)
     
     # Load the daily wavelength solution for this night
     daynum = mjd2day(mjd5)
@@ -227,10 +243,11 @@ def dailyfpiwave(mjd5,observatory='apo',apred='daily',num=None,clobber=False,ver
     for i in range(len(ind)):
         fpinum1 = expinfo['num'][ind[i]]     
         print('%d/%d  %d' % (i+1,len(ind),fpinum1))
-        if not load.exists('1D', num=fpinum1, chip=chips):
+        fpifiles = _fpi_files(fpinum1)
+        if fpifiles is None:
             print(load.filename('1D',num=fpinum1)+' NOT FOUND')
             continue
-        fpiframe = load.ap1D(fpinum1)
+        fpiframe = read_frame(fpifiles)
         # Check if the file exists already
         fpiwavefile = reduxdir+'cal/'+instrument+'/wave/'+load.prefix+'WaveFPI-%5d-%8d.fits' % (mjd5,fpinum1)
         if load.product_exists('fpi', fpinum1) and clobber==False:

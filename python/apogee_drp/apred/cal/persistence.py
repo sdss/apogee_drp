@@ -33,6 +33,7 @@ from ...datamodel.calibration import Persist
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import numerics
+from .extraction import BuilderSpectra, PERSIST_3D
 from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
@@ -122,14 +123,11 @@ def make_persistence_mask(dark_flux, flat_flux, dark_mask=None, flat_mask=None,
     return severity, rate.astype(np.float32)
 
 
-def _process(load, frames, *, cmjd, darkid, flatid, clobber, unlock,
-             verbose):
-    """Run ap3dproc on the persistence frames with the given dark and flat."""
-    from ..process import process
-
-    return process(frames, load=load, cmjd=cmjd, darkid=darkid,
-                   flatid=flatid, nfs=1, doap3dproc=True, clobber=clobber,
-                   unlock=unlock, verbose=verbose, )
+def _process(work, frames, *, cmjd, darkid, flatid):
+    """Run ap3dproc on the persistence frames with the given dark and flat,
+    into the builder's work directory (:class:`~.extraction.BuilderSpectra`)."""
+    return work.process3d(frames, cmjd=cmjd, darkid=darkid, flatid=flatid,
+                          settings=PERSIST_3D)
 
 
 def _write_persist(filename, mask, rate, header, *, apred, threshold):
@@ -177,7 +175,9 @@ def build_persist(persistid, dark, flat, *, apred="daily",
     flat calibrations valid at that MJD (``darkid``, ``flatid``).
 
     1. Processes the two exposures to ap2D (``process`` with ap3dproc),
-       using the calibration dark and flat, unless the ap2D files exist.
+       using the calibration dark and flat, always afresh, in the work
+       directory ``cal/<instrument>/persist/work/<persistid>/`` (deleted
+       after step 2).
     2. For each chip, makes the persistence severity mask and rate with
        :func:`make_persistence_mask` and writes them.
 
@@ -213,8 +213,7 @@ def build_persist(persistid, dark, flat, *, apred="daily",
         Same as ``threshold`` (the name in the master calibration file).
         Overrides ``threshold`` if given.
     clobber : bool, optional, keyword-only
-        Rebuild the product and reprocess the exposures even if they
-        exist.  Default False.
+        Rebuild the product even if it exists.  Default False.
     unlock : bool, optional, keyword-only
         Remove a stale lock file before building.  Default False.
     verbose : bool, optional, keyword-only
@@ -257,19 +256,20 @@ def build_persist(persistid, dark, flat, *, apred="daily",
         if not build:
             return
 
-        # 1. Reduce the dark and flat exposures to 2D
-        _process(load, [dark, flat], cmjd=cmjd, darkid=darkid,
-                 flatid=flatid, clobber=clobber, unlock=unlock,
-                 verbose=verbose, )
         if len(outputs) != len(CHIPS):
             raise RuntimeError(
                 f"Persist product {persistid} resolved to {len(outputs)} "
                 f"files; expected {len(CHIPS)}"
             )
-
-        # 2-3. The mask of each chip, and write it
-        dark_frames = load.frame(dark)
-        flat_frames = load.frame(flat)
+        # 1. Reduce the dark and flat exposures to 2D: its own 3D settings
+        #  (Fowler 1), in persist/work/<persistid>/, always afresh (deleted
+        #  after); 2-3. the mask of each chip, and write it
+        with BuilderSpectra(load, "persist", persistid, unlock=unlock,
+                            verbose=verbose) as work:
+            _process(work, [dark, flat], cmjd=cmjd, darkid=darkid,
+                     flatid=flatid)
+            dark_frames = work.frame(dark)
+            flat_frames = work.frame(flat)
         for chip, output in zip(CHIPS, outputs):
             dark_frame = dark_frames[chip]
             flat_frame = flat_frames[chip]

@@ -8,7 +8,6 @@ import pytest
 from apogee_drp.apred.cal import fpi as fv
 from apogee_drp.apred import makecal
 from apogee_drp.apred.cal import utils as cal_utils
-from apogee_drp.apred.process import process
 
 
 class FakeLoad:
@@ -180,30 +179,6 @@ def test_build_fpi_verifies_outputs(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="did not create"):
         fv.build_fpi(123, psfid=5, night_exposures=[123])
     assert lock_calls[-1][1] == {"clear": True}
-
-
-def test_process_model_psf_uses_dense_id_and_type_five(tmp_path):
-    load = FakeLoad(tmp_path)
-    for chip in "abc":
-        filename = Path(load.filename("2D", num=123, chip=chip))
-        filename.parent.mkdir(parents=True, exist_ok=True)
-        filename.touch()
-    calls = []
-    process(
-        123, load=load, modelpsf="40-50", doap2dproc=True,
-        process_2d=lambda *args, **kwargs: calls.append((args, kwargs)))
-    assert calls[0][0][1].endswith("cal/00000050")
-    assert calls[0][1]["extract_type"] == 5
-    assert calls[0][1]["modelpsffile"].endswith("cal/40-50")
-
-
-def test_process_rejects_modelpsf_without_dense_psf_id(tmp_path):
-    with pytest.raises(ValueError, match="dense PSF ID"):
-        process(
-            123, load=FakeLoad(tmp_path), modelpsf="invalid",
-            doap2dproc=True,
-            process_2d=lambda *args, **kwargs: None,
-        )
 
 
 def test_makecal_fpi_dispatches_numbered_builder(monkeypatch, tmp_path):

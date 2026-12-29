@@ -603,3 +603,22 @@ def test_fit_row_single_group_in_multigroup_run_uses_single_group_start():
     rowfit2 = wave._fit_row(lines, 7, frameinfo, npoly, 3, False, False,
                             rowfit['pars'], initpars1)
     np.testing.assert_allclose(rowfit2['pars'], rowfit['pars'], rtol=1e-10, atol=1e-10)
+
+
+def test_apLines_keeps_the_arc_header_for_a_missing_extraction(tmp_path):
+    """A builder's private extraction is deleted after its lines are measured;
+    a later multi-night fit reads the lamp type and dither from apLines."""
+    import numpy as np
+    from astropy.io import fits
+    from apogee_drp.apred import wave
+    lines = np.zeros(3, dtype=[('chip', 'U1'), ('row', int), ('pixel', float)])
+    f = str(tmp_path / 'apLines-00000001.fits')
+    wave.write_lines(f, lines, fits.Header({'LAMPUNE': True, 'LAMPTHAR': False,
+                                            'DITHPIX': 12.98, 'OBJECT': 'x'}))
+    assert len(fits.open(f)[1].data) == 3
+    frame = wave.lines_header_frame(f)
+    assert frame['a'][0].header['DITHPIX'] == 12.98
+    assert frame['a'][0].header['LAMPUNE'] and 'OBJECT' not in frame['a'][0].header
+    # An apLines file without the cards (older files) gives no stand-in
+    wave.write_lines(f, lines)
+    assert wave.lines_header_frame(f) == 0
