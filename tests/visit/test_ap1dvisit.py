@@ -1,6 +1,7 @@
 """Unit tests for the ap1dvisit driver helpers."""
 
 import numpy as np
+import pytest
 
 from apogee_drp.apred.ap1dvisit import _fiber_types, _frame_score, _science_indices
 from apogee_drp.datamodel.frame import ChipFrame, Frame
@@ -115,3 +116,34 @@ def test_failed_exposure_is_dropped_not_fatal(monkeypatch, tmp_path):
     assert result.processed_frames == 3
     assert read == ["57980023", "57980024", "57980026"]
     assert "outliers" in result.errors[0]
+
+
+@pytest.mark.parametrize("telescope", ["apo25m", "lco25m"])
+@pytest.mark.parametrize("skysub", ["nearest", "rows", "hybrid"])
+def test_sky_subtraction_gets_the_telescope(monkeypatch, tmp_path, telescope, skysub):
+    """Every method needs it: the FPI fiber rows differ between the sites."""
+    from types import SimpleNamespace
+    import apogee_drp.apred.ap1dvisit as A
+
+    class SkyReached(Exception):
+        pass
+
+    seen = {}
+
+    def sky_subtract(frame, plugmap, **kwargs):
+        seen.update(kwargs)
+        raise SkyReached
+
+    visit = SimpleNamespace(
+        cframe_files=lambda n: [str(tmp_path / "missing.fits")], oned_files=lambda n: [],
+        mjd=61360, full_reduction=True, skysub=skysub, telescope=telescope, force=False)
+    frame = Frame(*[_chip([[1.0]], [[1.0]]) for _ in range(3)])
+    monkeypatch.setattr(A, "check_files", lambda *a, **k: None)
+    monkeypatch.setattr(A, "read_1d", lambda *a, **k: frame)
+    monkeypatch.setattr(A, "attach_calibration", lambda *a, **k: None)
+    monkeypatch.setattr(A, "sky_subtract", sky_subtract)
+    state = SimpleNamespace(nodither=False, reference_frame=None, reference_command=None)
+    with pytest.raises(SkyReached):
+        A.reduce_exposure(visit, "57980023", {}, state, index=0)
+    assert seen["telescope"] == telescope
+    assert seen["method"] == skysub
