@@ -17,8 +17,9 @@ sparse     57822 59809 22600009 22600009-22600028 0                 21    30,30,
 sparse     59810 99999 44820015 44820015-44820024 0                 21    30,30,30
 # modelpsf start end   name              sparse   psf
 # Chosen 2026-12 from the quartz-flat width monitor and a chi^2 validation
-# (see apogee-n.par).  Every MJD has one row.
-modelpsf   57799 59809 22600009-22600030 22600009 22600030
+# (see apogee-n.par).  Not valid by MJD yet (99999 99999): its asPSFModel
+# files are not in production.  Once installed, its range is 57799-59809.
+modelpsf   99999 99999 22600009-22600030 22600009 22600030
 modelpsf   59810 99999 44820015-44820050 44820015 44820050
 # fiber    start end   name     yshift
 fiber      57802 57802 22400203  0.0
