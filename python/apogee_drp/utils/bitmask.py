@@ -5,6 +5,24 @@ Routines for handling ASPCAP bitmasks
 import numpy as np
 import pdb
 
+# getval/badval/warnval return type.  NumPy >= 2 refuses np.uint64 & signed-integer
+# arrays (no common integer type), so there they return a Python int.  NumPy 1.x
+# (Utah production runs 1.19) promotes np.uint64 combined with a Python int to
+# float64 and the bitwise ops fail (np.uint64(0) | 4, uint64_array & ~4), so
+# there they return np.uint64 as before.
+_BITS_AS_INT = np.lib.NumpyVersion(np.__version__) >= '2.0.0'
+
+def _bits(val):
+    return int(val) if _BITS_AS_INT else np.uint64(val)
+
+def notbits(bits, like):
+    """
+    ~bits in the integer type of `like` (an array, column or scalar flag), for
+    clearing bits with flag &= notbits(bits, flag) under any NumPy version.
+    (~ of a Python int is negative, which a uint64 flag cannot take.)
+    """
+    return ~np.asarray(like).dtype.type(bits)
+
 def is_bit_set(bitmasks,qbit):
     """
     Determines which given hexadecimal bitmasks have the Xth bit(s) set
@@ -83,9 +101,7 @@ class BitMask():
                 bitval|=np.uint64(2**j)
             except :
                 print('WARNING: undefined name: ',n)
-        # A Python int combines with any integer mask array; NumPy 2 refuses
-        # np.uint64 & signed-integer arrays (no common integer type).
-        return int(bitval)
+        return _bits(bitval)   # Python int on NumPy >= 2, np.uint64 before
 
 
     def badval(self) :
@@ -97,7 +113,7 @@ class BitMask():
             if level == 1 :
                 try: val=val | np.uint64(2**i)
                 except: pdb.set_trace()
-        return int(val)   # Python int: see getval
+        return _bits(val)   # see getval
 
     def warnval(self) :
         """
@@ -107,7 +123,7 @@ class BitMask():
         for i,level in enumerate(self.level) :
             if level == 2 :
                 val=val | np.uint64(2**i)
-        return int(val)   # Python int: see getval
+        return _bits(val)   # see getval
 
 class StarBitMask(BitMask):
     '''

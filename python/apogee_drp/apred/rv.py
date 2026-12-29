@@ -112,7 +112,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     rvflags = ['SUSPECT_RV_COMBINATION','SUSPECT_BROAD_LINES','BAD_RV_COMBINATION','RV_REJECT','RV_SUSPECT',
                'MULTIPLE_SUSPECT','RV_FAIL','SUSPECT_ROTATION']
     for c in rvflags:
-        allvisits['visitflag'] &= ~starmask.getval(c)
+        allvisits['visitflag'] &= bitmask.notbits(starmask.getval(c),allvisits['visitflag'])
     
     # Get the star version number
     #  this is the largest MJD5 in the FULL list of visits
@@ -325,7 +325,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
             continue
         visits.append(vind)
         # Remove RV_FAIL that we added above
-        starvisits['visitflag'][vind] &= ~starmask.getval('RV_FAIL')
+        starvisits['visitflag'][vind] &= bitmask.notbits(starmask.getval('RV_FAIL'),starvisits['visitflag'])
         # Add Doppler outputs
         starvisits['vrel'][vind] = v['vrel']
         starvisits['vrelerr'][vind] = v['vrelerr']
@@ -979,7 +979,7 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
             pdb.set_trace()
 
         # Accumulate for header of combined frame. Turn off visit specific RV flags first
-        visitflag = visit['visitflag'] & ~starmask.getval('RV_REJECT') & ~starmask.getval('RV_SUSPECT')
+        visitflag = visit['visitflag'] & bitmask.notbits(starmask.getval(['RV_REJECT','RV_SUSPECT']),visit['visitflag'])
         starflag |= visitflag
         andflag &= visitflag
         if visit['survey'] == 'apogee' :
