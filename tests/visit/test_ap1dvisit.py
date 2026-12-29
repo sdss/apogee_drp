@@ -75,3 +75,43 @@ def test_fiber_types_map_fibers_to_rows():
     types = _fiber_types(plugmap, 300)
     assert types[0] == "STAR" and types[2] == "SKY" and types[105] == "STAR"
     assert types[10] == ""
+
+
+def test_failed_exposure_is_dropped_not_fatal(monkeypatch, tmp_path):
+    """A failed exposure is skipped (IDL goto,BOMB1); the visit carries on."""
+    from types import SimpleNamespace
+    import apogee_drp.apred.ap1dvisit as A
+
+    exposures = ["57980023", "57980024", "57980025", "57980026"]
+    visit = SimpleNamespace(
+        platetype="normal", exposures=exposures, frame_number=lambda e: e,
+        full_reduction=True, wave_files=[], lsf_files=[], plots_dir=str(tmp_path),
+        plate_files=[str(tmp_path / "apPlate.fits")], single=False, mjd=61360,
+    )
+    monkeypatch.setattr(A.Visit, "from_planfile", staticmethod(lambda *a, **k: visit))
+    monkeypatch.setattr(A, "load_plugmap", lambda *a, **k: None)
+    monkeypatch.setattr(A, "read_relflux", lambda *a, **k: None)
+    monkeypatch.setattr(A, "check_files", lambda *a, **k: None)
+
+    def reduce_exposure(visit, framenum, *a, **k):
+        if framenum == "57980025":
+            raise ValueError("More than half the fits are outliers!")
+
+    read = []
+
+    def read_cframe(visit, framenum):
+        if framenum == "57980025":
+            raise FileNotFoundError("missing Cframe file(s)")
+        read.append(framenum)
+        return SimpleNamespace(header_value=lambda key, default=None: 0.0)
+
+    monkeypatch.setattr(A, "reduce_exposure", reduce_exposure)
+    monkeypatch.setattr(A, "read_cframe", read_cframe)
+    monkeypatch.setattr(A, "_frame_score", lambda *a, **k: 1.0)
+    monkeypatch.setattr(A, "_shift_record", lambda frame, j, framenum, score: (j, framenum))
+
+    result = A.ap1dvisit("asPlan-10024202-61360.yaml", dithonly=True)
+    assert result.failed_frames == 1
+    assert result.processed_frames == 3
+    assert read == ["57980023", "57980024", "57980026"]
+    assert "outliers" in result.errors[0]

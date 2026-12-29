@@ -541,6 +541,9 @@ def ap1dvisit(
                     telluric_errors += 1
                 if halt:
                     raise
+                # ap1dvisit.pro: goto,BOMB1.  The failed exposure has no
+                # apCframe, so drop it and carry on with the others.
+                continue
             if not visit.full_reduction:
                 continue        # IDL BOMB1: nothing more for cal/sky plans
 
