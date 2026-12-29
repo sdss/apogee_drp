@@ -73,16 +73,21 @@ sparse     99999 99999 09380002 9380002-9380021  9380001,9380022     21  30,30,2
 sparse     99999 99999 27440003 27440003-27440022 27440002,27440023  21  30,30,20
 sparse     99999 99999 46330010 46330010-46330029 0                  21  30,30,20
 # modelpsf start end   name              sparse   psf
+# Production FPS-era model PSFs (files in production cal/apogee-n/psf).
+modelpsf   59549 60915 39870035-39880014 39870035 39880014
+modelpsf   60916 99999 53550048-53570003 53550048 53570003
 # Chosen 2026-12 from the quartz-flat width monitor and a chi^2 validation of
 # each candidate against own-EPSF extractions of 30 test flats (one row covers
-# all three chips; see the cal-code-review notes).  Every MJD has one row.
-modelpsf   55539 56497 05590002-05570036 05590002 05570036
-modelpsf   56498 56860 09380002-09350021 09380002 09350021
-modelpsf   56861 59626 27440003-27390003 27440003 27390003
-modelpsf   59627 99999 46330010-46330003 46330010 46330003
-# Former FPS-era model PSFs, kept (never valid by MJD) so they can still be named
-modelpsf   99999 99999 39870035-39880014 39870035 39880014
-modelpsf   99999 99999 53550048-53570003 53550048 53570003
+# all three chips; see the cal-code-review notes).  Not valid by MJD yet
+# (99999 99999): their apPSFModel files are not in production.  Once the files
+# are installed, give these rows their ranges back and set the two rows above
+# to 99999 99999:
+#   05590002-05570036 55539-56497   09380002-09350021 56498-56860
+#   27440003-27390003 56861-59626   46330010-46330003 59627-99999
+modelpsf   99999 99999 05590002-05570036 05590002 05570036
+modelpsf   99999 99999 09380002-09350021 09380002 09350021
+modelpsf   99999 99999 27440003-27390003 27440003 27390003
+modelpsf   99999 99999 46330010-46330003 46330010 46330003
 # fiber    start end   name     yshift
 fiber      55600 55761 01970078 0.0
 fiber      55797 56860 02410024 0.0
