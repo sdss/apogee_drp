@@ -25,6 +25,7 @@ from .. import datamodel as dm
 from ..datamodel.frame import ChipFrame
 from ..utils import plan,apload,platedata,utils,lock,bitmask
 from . import psf,wave,traceextract
+from . import psffile as psflayout
 from dlnpyutils import utils as dln
 from astropy.io import fits
 import subprocess
@@ -272,7 +273,8 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
      
     psfframeid = '%08d' % int(psf_base)
     psffiles = list(load.filename('PSF', num=psfframeid, chip=chiptag).values())
-    epsffiles = list(load.filename('EPSF',num=psfframeid, chip=chiptag).values())
+    # The profiles: the apEPSF, or the apPSF itself if it is a merged file
+    epsffiles = [psflayout.epsf_filename(load,int(psfframeid),ch) for ch in chiptag]
     if not load.product_exists('psf', int(psfframeid)):
         if not silent: 
             print('halt: there is a problem with psf files: '+' '.join(psffiles))
@@ -647,7 +649,8 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             modelpsfid = os.path.basename(modelpsffile)
             modelpsffile1 = load.filename('PSFModel',num=modelpsfid,chip=chiptag[ichip])
             head['HISTORY'] = 'Model PSF file: '+modelpsffile1
-            tracefile = load.filename('ETrace',num=int(psfframeid),chip=chiptag[ichip])
+            # The traces: the apETrace, or the apPSF itself if it is a merged file
+            tracefile = psflayout.trace_filename(load,int(psfframeid),chiptag[ichip])
             chstr['header'] = head
             epsffile1 = epsffiles[ichip]
             trace2dfile = load.filename('2D',num=int(psfframeid),chip=chiptag[ichip])

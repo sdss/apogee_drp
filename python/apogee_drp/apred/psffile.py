@@ -40,6 +40,19 @@ IDL-built ones included, stay readable as they are.
 3. :func:`read_psf_file` -- read one chip into a :class:`PSFFile`.
 4. :func:`merge_psf_files` -- make a merged file from a Python-built
    apPSF + apEPSF pair (for validation and conversion).
+5. The switch and the readers' lookups:
+
+   - :func:`merged_enabled` -- whether ``makecal psf`` writes the merged
+     file (environment variable ``APOGEE_PSF_MERGED``; default off, so
+     the builder writes apPSF + apEPSF + apETrace as before);
+   - :func:`epsf_filename`, :func:`trace_filename` -- the file to read the
+     profiles / traces of a PSF exposure from: the apPSF if it is a merged
+     file, else the apEPSF / apETrace;
+   - :func:`load_trace`, :func:`open_epsf` -- read the traces (as apETrace
+     HDU 0) and the profiles (as the apEPSF HDUList) from either layout.
+
+   The readers decide per file, whatever the switch says, so old products
+   and merged ones can be mixed.
 
 Examples
 --------
@@ -58,9 +71,12 @@ import numpy as np
 from astropy.io import fits
 
 __all__ = ["PSFFile", "is_merged", "write_psf_file", "read_psf_file",
-           "merge_psf_files", "LAYOUT"]
+           "merge_psf_files", "merged_enabled", "epsf_filename",
+           "trace_filename", "load_trace", "open_epsf", "LAYOUT", "SWITCH"]
 
 LAYOUT = "MERGED1"
+# Environment variable that makes makecal psf write the merged file
+SWITCH = "APOGEE_PSF_MERGED"
 
 
 # ---------------------------------------------------------------------------
@@ -78,14 +94,19 @@ def is_merged(filename):
     -------
     bool
     """
-    # Only the first headers are read: an old apEPSF has one HDU per fiber
-    with fits.open(str(filename), memmap=False, lazy_load_hdus=True) as hdul:
-        if str(hdul[0].header.get("PSFLAYOU", "")).strip() == LAYOUT:
-            return True
-        try:
-            return hdul[2].header.get("EXTNAME", "").strip().upper() == "PROFILE"
-        except IndexError:
-            return False
+    # Only the first headers are read: an old apEPSF has one HDU per fiber.
+    # An empty or unreadable file is not a merged file (the caller's usual
+    # reader then reports it).
+    try:
+        with fits.open(str(filename), memmap=False, lazy_load_hdus=True) as hdul:
+            if str(hdul[0].header.get("PSFLAYOU", "")).strip() == LAYOUT:
+                return True
+            try:
+                return hdul[2].header.get("EXTNAME", "").strip().upper() == "PROFILE"
+            except IndexError:
+                return False
+    except (OSError, ValueError):
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +263,8 @@ class PSFFile:
     def epsf(self, cent=True):
         """The profiles as :func:`~apogee_drp.apred.psf.loadepsf` returns
         them: a list of dicts ``fiber``, ``lo``, ``hi``, ``img`` (and
-        ``cent`` from ``coef`` when ``cent``)."""
+        ``cent`` from ``coef`` when ``cent``, rounded to float32 as the
+        builder writes it to apEPSF)."""
         centers = self.centers() if cent else None
         out = []
         for i, row in enumerate(self.trace):
@@ -250,7 +272,7 @@ class PSFFile:
             p = {"fiber": int(row["fiber"]), "lo": lo, "hi": hi,
                  "img": np.array(self.profiles[i, :hi - lo + 1], dtype=np.float64)}
             if cent:
-                p["cent"] = centers[i]
+                p["cent"] = centers[i].astype(np.float32).astype(np.float64)
             out.append(p)
         return out
 
@@ -361,3 +383,85 @@ def merge_psf_files(psffile, epsffile, outfile, *, compress=True, dtype=np.float
                    fluxcoef=table["fluxcoef"] if "fluxcoef" in names else None,
                    traceset=trace_traceset(table["coef"], nx=nx), widthset=widthset,
                    header=header, compress=compress, dtype=dtype, nx=nx)
+
+
+# ---------------------------------------------------------------------------
+# 5. The switch, and reading either layout
+# ---------------------------------------------------------------------------
+
+def merged_enabled():
+    """True if PSF builds write the merged file (``APOGEE_PSF_MERGED`` set
+    to 1, true, yes or on).  Default False: apPSF + apEPSF + apETrace."""
+    return os.environ.get(SWITCH, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _merged_psf(load, num, chip):
+    """The apPSF filename of exposure ``num``, chip ``chip``, if it exists and
+    is a merged file; else None."""
+    filename = str(load.filename("PSF", num=int(num), chip=chip))
+    if os.path.exists(filename) and is_merged(filename):
+        return filename
+    return None
+
+
+def epsf_filename(load, num, chip):
+    """File holding the empirical profiles of PSF exposure ``num``, one chip.
+
+    The apPSF if it is a merged file, else the apEPSF (whether or not it
+    exists, so a missing file is reported under its usual name).
+
+    Parameters
+    ----------
+    load : ApLoad
+    num : int
+    chip : {'a', 'b', 'c'}
+
+    Returns
+    -------
+    str
+    """
+    return _merged_psf(load, num, chip) or str(load.filename("EPSF", num=int(num), chip=chip))
+
+
+def trace_filename(load, num, chip):
+    """File holding the traces of PSF exposure ``num``, one chip: the apPSF
+    if it is a merged file, else the apETrace.  See :func:`epsf_filename`."""
+    return _merged_psf(load, num, chip) or str(load.filename("ETrace", num=int(num), chip=chip))
+
+
+def load_trace(filename):
+    """Trace rows (ntrace, nx), float32, as apETrace HDU 0 holds them.
+
+    From a merged file, ``coef`` evaluated at every column: the Python
+    builder writes apETrace as exactly that, so the values are the same.
+    """
+    if is_merged(filename):
+        return read_psf_file(filename).centers().astype(np.float32)
+    return fits.getdata(str(filename), 0)
+
+
+def open_epsf(filename):
+    """The profiles as an apEPSF HDUList (primary + one one-row table per
+    trace, columns FIBER, CENT, LO, HI, IMG), for code that reads the HDUs.
+
+    An apEPSF file is opened as it is (the caller closes it); a merged file
+    is converted in memory.
+    """
+    if not is_merged(filename):
+        return fits.open(str(filename))
+    p = read_psf_file(filename)
+    head = p.header.copy()
+    head["NTRACE"] = p.ntrace
+    hdus = [fits.PrimaryHDU(header=head)]
+    for prof in p.epsf():
+        img = prof["img"]
+        cols = [fits.Column(name="FIBER", format="J", array=[prof["fiber"]]),
+                fits.Column(name="CENT", format="%dD" % prof["cent"].size,
+                            array=prof["cent"][None, :]),
+                fits.Column(name="LO", format="J", array=[prof["lo"]]),
+                fits.Column(name="HI", format="J", array=[prof["hi"]]),
+                fits.Column(name="IMG", format="%dD" % img.size,
+                            dim="(%d,%d)" % (img.shape[1], img.shape[0]),
+                            array=img[None, :, :])]
+        hdus.append(fits.BinTableHDU.from_columns(cols, name="EPSF%d" % prof["fiber"]))
+    return fits.HDUList(hdus)

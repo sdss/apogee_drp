@@ -66,6 +66,7 @@ from ... import datamodel as dm
 from ...datamodel.calibration import PSFCal, PSFModel, Sparse, Trace
 from .. import ap3d
 from ..psf import loadepsf, makeprofilegrid, saveepsf
+from .. import psffile
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import numerics
@@ -872,8 +873,8 @@ def _fix_bad_row(frame, chip_index):
 
 
 def _write_psf(filename, frame, solution, profiles, *, frameid=None,
-               chip_index=None):
-    """Write an apPSF file through the datamodel.
+               chip_index=None, merged=False):
+    """Write an apPSF file through the datamodel, or the merged PSF file.
 
     The file has, as IDL ``apmkpsf`` writes it:
 
@@ -905,6 +906,10 @@ def _write_psf(filename, frame, solution, profiles, *, frameid=None,
         Exposure number, for :func:`.psfwidth.idl_width_patches`.
     chip_index : int, optional, keyword-only
         0, 1 or 2, for :func:`.psfwidth.idl_width_patches`.
+    merged : bool, optional, keyword-only
+        Write the merged file (:func:`.psffile.write_psf_file`: the same
+        TRACE table, TRACESET and WIDTHSET, plus the profiles and AVGDIST,
+        without the summed image) instead of the apPSF.  Default False.
 
     Returns
     -------
@@ -948,6 +953,17 @@ def _write_psf(filename, frame, solution, profiles, *, frameid=None,
         psfwidth.idl_width_patches(widthset, frameid, mjd, chip_index)
     header = frame["header"].copy()
     header["NTRACES"] = len(solution.fibers)
+    # 3. Write: the merged file, or the apPSF
+    if merged:
+        from .. import psffile
+        header["AVGDIST"] = solution.mean_distance
+        wset = dict(widthset)
+        wset["medwidth"] = np.asarray(medwidth, dtype=float)
+        psffile.write_psf_file(filename, epsf=profiles, coef=solution.coefficients,
+                               fwhm=table["fwhm"], gaussy=table["gaussy"],
+                               fluxcoef=table["fluxcoef"], traceset=traceset,
+                               widthset=wset, header=header, nx=nx)
+        return
     psf = PSFCal(traces=table, image=psf_image,
                  traceset=traceset["coeff"], widthset=widthset["coeff"], header=header)
     # The trace table is written from the record array, as it always was.
@@ -1318,6 +1334,12 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
     ``<p>ETrace-<chip>-<id>.fits``
         Trace rows, shape (ntrace, 2048), as for :func:`build_fiber`.
 
+    With the environment variable ``APOGEE_PSF_MERGED`` set (see
+    :mod:`apogee_drp.apred.psffile`), only ``<p>PSF-<chip>-<id>.fits`` is
+    written per chip, as the merged file: the same TRACE table, TRACESET
+    and WIDTHSET plus the profiles (lossless compressed), in place of the
+    three files.  Every reader takes either layout.
+
     Examples
     --------
     >>> from apogee_drp.apred.cal.psfcal import build_psf
@@ -1334,10 +1356,13 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
         if not build:
             return
 
-        # The product files: apPSF, apEPSF and apETrace, for chips a, b, c
+        # The product files, for chips a, b, c: one merged apPSF if the
+        # APOGEE_PSF_MERGED switch is set (psffile), else apPSF, apEPSF and
+        # apETrace
+        merged = psffile.merged_enabled()
         psf_files = outputs[0:3]
-        epsf_files = outputs[3:6]
-        trace_files = outputs[6:9]
+        epsf_files = [load.filename("EPSF", num=frameid, chip=c) for c in CHIPS]
+        trace_files = [load.filename("ETrace", num=frameid, chip=c) for c in CHIPS]
         # Reduce the flat to 2D (in the work directory, if given)
         settings = dict(darkid=darkid, flatid=flatid, bpmid=bpmid,
                         littrowid=littrowid, settings=LAMP_3D)
@@ -1361,12 +1386,13 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
             profiles = build_empirical_psf_idl(
                 frame, solution, sparse_profiles=sparse_profiles, dmax=7,
                 average=average, scat=1)
-            # 3. Write the three files of this chip
+            # 3. Write the file(s) of this chip
             _write_psf(psf_files[index], frame, solution, profiles,
-                       frameid=frameid, chip_index=index)
-            saveepsf(epsf_files[index], profiles, header=frame["header"],
-                     compress=False)
-            _write_trace(trace_files[index], solution, frame["header"])
+                       frameid=frameid, chip_index=index, merged=merged)
+            if not merged:
+                saveepsf(epsf_files[index], profiles, header=frame["header"],
+                         compress=False)
+                _write_trace(trace_files[index], solution, frame["header"])
 
 
 def _validate_model_grid(profiles, labels, offsets):
@@ -1529,7 +1555,8 @@ def build_modelpsf(name, *, sparseid, psfid, apred="daily",
 
         # The inputs: the sparse images and the PSF's apEPSF files
         sparse_file = load.filename("Sparse", num=sparseid)
-        epsf_files = [load.filename("EPSF", num=psfid, chip=chip)
+        # The profiles: the apEPSF, or the apPSF if it is a merged file
+        epsf_files = [psffile.epsf_filename(load, psfid, chip)
                       for chip in CHIPS]
         missing = [
             filename for filename in [sparse_file, *epsf_files]

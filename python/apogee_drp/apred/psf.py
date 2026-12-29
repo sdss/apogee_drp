@@ -1046,7 +1046,9 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False):
 
     
     # Get fiber numbers for each PSF hdu
-    psfhdu = fits.open(psffile)    
+    # (an apEPSF, or a merged apPSF read into the same HDU layout)
+    from .psffile import open_epsf
+    psfhdu = open_epsf(psffile)
     fiber2hdu = mkfiber2hdu(psfhdu)
     
     fibers = np.arange(0,300,nfbin)
@@ -1282,9 +1284,10 @@ def mkmodelpsf(name,psfid,sparseid,apred,telescope,nfbin=5,ncbin=200,verbose=Fal
 
     load = apload.ApLoad(apred=apred,telescope=telescope)
     sparsefile = load.filename('Sparse',num=sparseid)
-    psffile = load.filename('EPSF',num=psfid)
+    from .psffile import epsf_filename
     for ch in chips:
-        psffile1 = psffile.replace('EPSF-','EPSF-'+ch+'-')
+        # The apEPSF, or the apPSF if it is a merged file
+        psffile1 = epsf_filename(load,int(psfid),ch)
         data,mnx,mny,profiles,y,fsparse = makeprofilegrid(psffile1,sparsefile,verbose=verbose)
         labels = [mnx,mny]
         p = PSF((profiles,labels,y),kind='grid',log=False)
@@ -2857,7 +2860,9 @@ def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile):
         framefile = frame
         frame = loadframe(framefile)
     # Load the trace information
-    traceim = fits.getdata(tracefile,0)  # [Nfibers,2048]
+    # (apETrace HDU 0, or the traces of a merged apPSF)
+    from .psffile import load_trace, open_epsf
+    traceim = load_trace(tracefile)  # [Nfibers,2048]
     nfibers,npix = traceim.shape
     # Load the 2D image for the trace quartzflat
     traceid = os.path.basename(tracefile)
@@ -2866,7 +2871,7 @@ def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile):
     
     # Load the EPSF fiber information
     # Need this to get the missing fiber numbers
-    hdu = fits.open(epsffile)
+    hdu = open_epsf(epsffile)
     trace_fiber_indices = []   # 0-299
     for i in np.arange(1,len(hdu)):
         trace_fiber_indices.append(hdu[i].data['FIBER'][0])

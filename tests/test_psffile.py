@@ -1,5 +1,7 @@
 """Tests for the merged PSF calibration file (apred/psffile.py)."""
 
+import os
+
 import numpy as np
 import pytest
 from astropy.io import fits
@@ -47,7 +49,7 @@ def test_round_trip_is_exact(tmp_path, compress):
         np.testing.assert_array_equal(a["img"], b["img"])     # NaNs too (lossless)
     x = np.arange(NX)
     for c, b in zip(coef, back):
-        np.testing.assert_allclose(b["cent"], np.polynomial.polynomial.polyval(x, c), atol=1e-9)
+        np.testing.assert_array_equal(b["cent"], np.polynomial.polynomial.polyval(x, c).astype(np.float32))
     np.testing.assert_array_equal(p.traceset["coeff"], tset["coeff"])
     assert p.widthset["proftype"] == 3
     np.testing.assert_allclose(p.widthset["medwidth"], [1.1, 1.2, 1.3, 1.4])
@@ -123,4 +125,102 @@ def test_merge_python_built_pair(tmp_path):
                                [p_["cent"] for p_ in epsf], atol=1e-3)
     for a, b in zip(epsf, p.epsf()):
         np.testing.assert_array_equal(a["img"].astype(np.float32), b["img"])
-        np.testing.assert_allclose(a["cent"], b["cent"], atol=1e-9)
+        np.testing.assert_array_equal(a["cent"].astype(np.float32), b["cent"])
+
+
+# ---------------------------------------------------------------------------
+# Part 2: the switch, the product definition and the readers' lookups
+# ---------------------------------------------------------------------------
+
+class _Load:
+    """Minimal ApLoad: apPSF/apEPSF/apETrace names in one directory."""
+    prefix = "ap"
+
+    def __init__(self, directory):
+        self.dir = directory
+
+    def filename(self, root, num=None, mjd=None, chip=None):
+        def one(c):
+            return str(self.dir / ("ap%s-%s-%08d.fits" % (root, c, int(num))))
+        if isinstance(chip, (list, tuple)):
+            return {c: one(c) for c in chip}
+        return one(chip)
+
+
+def _write_merged(load, num, chips="abc"):
+    epsf, coef = _profiles()
+    for c in chips:
+        psffile.write_psf_file(load.filename("PSF", num=num, chip=c), epsf=epsf, coef=coef)
+    return epsf, coef
+
+
+@pytest.mark.parametrize("value,expect", [("", False), ("0", False), ("no", False),
+                                          ("1", True), ("true", True), ("ON", True)])
+def test_switch(monkeypatch, value, expect):
+    monkeypatch.setenv(psffile.SWITCH, value)
+    assert psffile.merged_enabled() is expect
+
+
+def test_psf_product_files(tmp_path, monkeypatch):
+    from apogee_drp.datamodel import products
+    load = _Load(tmp_path)
+    monkeypatch.delenv(psffile.SWITCH, raising=False)
+    # Switch off, nothing built: the three-file set, in the old order
+    files = products.product_files(load, "psf", 1234, mjd=0)
+    assert [os.path.basename(f)[:8] for f in files] == ["apPSF-a-", "apPSF-b-", "apPSF-c-",
+        "apEPSF-a", "apEPSF-b", "apEPSF-c", "apETrace"[:8], "apETrace"[:8], "apETrace"[:8]]
+    # Switch on: only the apPSF files
+    monkeypatch.setenv(psffile.SWITCH, "1")
+    assert len(products.product_files(load, "psf", 1234, mjd=0)) == 3
+    assert not products.product_exists(load, "psf", 1234, mjd=0)
+    # Switch off, merged files on disk: the product is the three apPSF files, complete
+    monkeypatch.delenv(psffile.SWITCH)
+    _write_merged(load, 1234)
+    assert len(products.product_files(load, "psf", 1234, mjd=0)) == 3
+    assert products.product_exists(load, "psf", 1234, mjd=0)
+
+
+def test_lookups_prefer_a_merged_apPSF(tmp_path):
+    load = _Load(tmp_path)
+    # Old layout (and nothing at all): the apEPSF / apETrace names
+    assert psffile.epsf_filename(load, 5, "a").endswith("apEPSF-a-00000005.fits")
+    assert psffile.trace_filename(load, 5, "a").endswith("apETrace-a-00000005.fits")
+    fits.PrimaryHDU(np.zeros((2, 2))).writeto(load.filename("PSF", num=5, chip="a"))
+    assert psffile.epsf_filename(load, 5, "a").endswith("apEPSF-a-00000005.fits")
+    # Merged apPSF: it, even with a left-over apEPSF next to it
+    _write_merged(load, 6, chips="b")
+    open(load.filename("EPSF", num=6, chip="b"), "w").close()
+    assert psffile.epsf_filename(load, 6, "b").endswith("apPSF-b-00000006.fits")
+    assert psffile.trace_filename(load, 6, "b").endswith("apPSF-b-00000006.fits")
+    # An empty apPSF is not merged
+    open(load.filename("PSF", num=7, chip="c"), "w").close()
+    assert not psffile.is_merged(load.filename("PSF", num=7, chip="c"))
+
+
+def test_load_trace_and_open_epsf_match_the_old_files(tmp_path):
+    """The traces and the apEPSF HDUs read from a merged file equal the
+    apETrace (polyval of coef, float32) and apEPSF the builder writes."""
+    epsf, coef = _profiles()
+    x = np.arange(NX)
+    for p_, c in zip(epsf, coef):
+        p_["cent"] = np.polynomial.polynomial.polyval(x, c).astype(np.float32)
+    merged = tmp_path / "apPSF-a-00000008.fits"
+    psffile.write_psf_file(merged, epsf=epsf, coef=coef)
+    old_epsf = tmp_path / "apEPSF-a-00000008.fits"
+    psf.saveepsf(old_epsf, epsf, compress=False)
+    old_trace = tmp_path / "apETrace-a-00000008.fits"
+    fits.PrimaryHDU(np.array([p_["cent"] for p_ in epsf], np.float32)).writeto(old_trace)
+    np.testing.assert_array_equal(psffile.load_trace(merged), psffile.load_trace(old_trace))
+    with psffile.open_epsf(old_epsf) as a, psffile.open_epsf(merged) as b:
+        assert len(a) == len(b)
+        fa, fb = psf.mkfiber2hdu(a), psf.mkfiber2hdu(b)
+        assert fa == fb
+        for i in range(1, len(a)):
+            for col in ("FIBER", "LO", "HI", "CENT"):
+                np.testing.assert_array_equal(a[i].data[col], b[i].data[col])
+            np.testing.assert_array_equal(np.nan_to_num(a[i].data["IMG"][0]),
+                                          np.nan_to_num(b[i].data["IMG"][0]))
+        # The profile samples the model-PSF grid is made from
+        fibs = sorted(fa)
+        np.testing.assert_array_equal(psf.getprofdata(fibs, [100, 300], a, fa),
+                                      psf.getprofdata(fibs, [100, 300], b, fb))

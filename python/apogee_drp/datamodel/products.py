@@ -2,7 +2,8 @@
 
 A calibration "product" (e.g. the dark 15640003) is often several files:
 the three chips, plus a summary table, plus related files (the PSF is
-apPSF, apEPSF and apETrace for each chip).  ``PRODUCTS`` lists them for
+apPSF, apEPSF and apETrace for each chip, or only the apPSF when it is a
+merged file, see :mod:`apogee_drp.apred.psffile`).  ``PRODUCTS`` lists them for
 each product type; :func:`product_files` gives the paths (built by
 ``ApLoad``/sdss-tree), and :func:`product_exists` says whether all of
 them are complete.  The calibration builders use this to decide whether
@@ -163,6 +164,23 @@ def _telluric_files(load, name, mjd):
     ]
 
 
+def _psf_files(load, name, mjd):
+    """Resolve the PSF product: apPSF, apEPSF, apETrace for chips a, b, c, or
+    only the three apPSF files when they are merged files (see
+    :mod:`apogee_drp.apred.psffile`).
+
+    The merged layout is used if the PSF builder writes it
+    (``APOGEE_PSF_MERGED`` set) or the existing chip-a apPSF already is a
+    merged file; otherwise the old three-file set, as before.
+    """
+    from ..apred import psffile
+    psf = _as_list(load.filename("PSF", num=name, mjd=mjd, chip=APOGEE_CHIPS))
+    if psffile.merged_enabled() or (os.path.exists(psf[0]) and psffile.is_merged(psf[0])):
+        return psf
+    return psf + [f for root in ("EPSF", "ETrace") for f in _as_list(
+        load.filename(root, num=name, mjd=mjd, chip=APOGEE_CHIPS))]
+
+
 PRODUCTS: Dict[str, ProductSpec] = {
     "detector": ProductSpec((FileComponent("Detector"),)),
     "dark": ProductSpec(resolver=_summary_files("Dark")),
@@ -174,11 +192,7 @@ PRODUCTS: Dict[str, ProductSpec] = {
         FileComponent("EPSF"),
     )),
     "littrow": ProductSpec((FileComponent("Littrow", chips=("b",)),)),
-    "psf": ProductSpec((
-        FileComponent("PSF"),
-        FileComponent("EPSF"),
-        FileComponent("ETrace"),
-    )),
+    "psf": ProductSpec(resolver=_psf_files),
     "modelpsf": ProductSpec((FileComponent("PSFModel"),)),
     "fpi": ProductSpec((FileComponent("WaveFPI"),)),
     "persist": ProductSpec((FileComponent("Persist"),)),

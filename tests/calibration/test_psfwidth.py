@@ -143,3 +143,36 @@ def test_write_psf_has_real_widths(tmp_path):
         assert all("MEDWID%d" % i in head for i in range(1, 5))
         assert head["MEDWIDTH"] == head["MEDWID4"]
         assert h["TRACESET"].header["FUNC"] == "poly"
+
+
+def test_write_psf_merged_matches_apPSF(tmp_path):
+    """_write_psf(merged=True): the TRACE table, TRACESET, WIDTHSET and summed
+    image read back from the merged file equal those of the apPSF."""
+    frame, coef, trace = _frame()
+    sol = TraceSolution(fibers=np.arange(len(coef)), trace=trace, coefficients=coef,
+                        peak_positions=trace[:, NX // 2], mean_distance=12.0)
+    rng = np.random.default_rng(5)
+    profiles = []
+    for i, t in enumerate(trace):
+        lo = int(np.floor(t.min())) - 4
+        hi = int(np.ceil(t.max())) + 4
+        profiles.append({"fiber": i, "lo": lo, "hi": hi, "cent": t,
+                         "img": rng.random((hi - lo + 1, NX)).astype(np.float32)})
+    old = tmp_path / "apPSF-b-12345678.fits"
+    new = tmp_path / "merged" / "apPSF-b-12345678.fits"
+    new.parent.mkdir()
+    psfcal._write_psf(old, frame, sol, profiles, frameid=12345678, chip_index=1)
+    psfcal._write_psf(new, frame, sol, profiles, frameid=12345678, chip_index=1, merged=True)
+    a = traceextract.read_psf_calibration(str(old))
+    b = traceextract.read_psf_calibration(str(new))
+    for col in ("fiber", "coef", "fwhm", "gaussy", "fluxcoef"):
+        np.testing.assert_array_equal(np.asarray(a["trace"][col]), np.asarray(b["trace"][col]))
+    for key in ("traceset", "widthset"):
+        np.testing.assert_array_equal(a[key]["coeff"], b[key]["coeff"])
+        assert a[key]["func"] == b[key]["func"]
+    assert a["widthset"]["proftype"] == b["widthset"]["proftype"] == 3
+    ny = a["image"].shape[0]
+    np.testing.assert_array_equal(a["image"], b["image"][:ny])
+    with fits.open(new) as h:
+        assert h[0].header["AVGDIST"] == 12.0
+        assert h["WIDTHSET"].header["MEDWIDTH"] == h["WIDTHSET"].header["MEDWID4"]
