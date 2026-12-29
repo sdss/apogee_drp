@@ -801,6 +801,7 @@ def process_array(
     littrow: np.ndarray | None = None,
     persistence_mask: np.ndarray | None = None,
     persistence_model: np.ndarray | None = None,
+    persistence_trap: tuple | None = None,
     saturation_level: float = 65_000.0,
     fix_cosmic_rays: bool = True,
     detect_cosmic_rays: bool = True,
@@ -832,6 +833,13 @@ def process_array(
     persistence subtraction, and flat-fielding. With ``verbose=True``, major
     stages are timestamped. The returned FITS header records the UTC processing
     start in ``AP3DTIME`` and elapsed seconds in ``AP3DSEC``.
+
+    Persistence can be removed two ways.  ``persistence_trap`` = (TrapModel,
+    amplitudes), from the exposure's apPersistModel and apTrapState (see
+    :func:`read_persistence_trap`), subtracts the trap model's charge from
+    every read after the dark, before the ramp fit.  ``persistence_model``
+    is a 2-D image subtracted after the fit (the older interface).  The
+    total removed is written to the ap2D's persistence HDU either way.
     """
 
     processing_started = perf_counter()
@@ -928,6 +936,22 @@ def process_array(
         cube[:, :, :science_nx] -= dark_cube[:nread]
     else:
         dark_cube = None
+    # Persistence from the trap model (apTrapState + apPersistModel): the
+    # charge the traps release by each read, subtracted read by read before
+    # the ramp fit (it decays during the exposure, so it is not a constant
+    # rate).  Its total over the exposure is kept for the output HDU and
+    # the Poisson variance.
+    persist_total = None
+    if persistence_trap is not None:
+        from .cal import persisttrap
+        trap_model, amplitudes = persistence_trap
+        if verbose:
+            _log(f"Subtracting trap-model persistence ({trap_model.npix} pixels)")
+        charge = persisttrap.read_model(amplitudes, trap_model, nread,
+                                        persisttrap.READTIME)
+        cube[:, trap_model.yy, trap_model.xx] -= charge
+        persist_total = np.zeros((2048, 2048), np.float32)
+        persist_total[trap_model.yy, trap_model.xx] = charge[-1]
 
     ny, nx = cube.shape[1:]
     sat_info = np.zeros((ny, nx, 3), dtype=np.int32)
@@ -1056,6 +1080,10 @@ def process_array(
         if pmodel.shape != image.shape:
             raise ValueError("persistence_model must match the 2-D science image")
         image -= pmodel
+    if persist_total is not None:
+        # Already subtracted read by read: only recorded and used in the
+        # variance below.
+        pmodel = persist_total if pmodel is None else pmodel + persist_total
 
     # ap3dproc.pro: "x > 0" floors and "varim*(1-m) + m*99999999." masking.
     # Both keep IDL's NaN behaviour: NaN > 0 is 0 (np.fmax), and a NaN
@@ -1303,6 +1331,28 @@ def load_raw_ramp(
             temporary_file.unlink()
 
             
+def read_persistence_trap(trap_state, persist_model):
+    """(TrapModel, amplitudes) for ``process_array(persistence_trap=...)``.
+
+    ``trap_state`` is the exposure's apTrapState file and
+    ``persist_model`` the apPersistModel it was made with (checked against
+    the state's PMODEL card when the model file has its ID in its name).
+    """
+    from .. import datamodel as dm
+    from .cal import persisttrap
+    state = dm.read_files("TrapState", str(trap_state))
+    model = persisttrap.model_from_file(dm.read_files("PersistModel", str(persist_model)))
+    amplitudes = np.asarray(state.amplitudes, np.float32)
+    if amplitudes.shape != (len(model.taus), model.npix):
+        raise ValueError(f"{trap_state}: amplitudes {amplitudes.shape} do not match "
+                         f"{persist_model} ({len(model.taus)} families, {model.npix} pixels)")
+    pmid = state.header.get("PMODEL")
+    if pmid is not None and f"-{int(pmid)}." not in Path(str(persist_model)).name:
+        raise ValueError(f"{trap_state} was made with apPersistModel {pmid}, "
+                         f"not {persist_model}")
+    return model, amplitudes
+
+
 def process_cube(
     filename: str | Path,
     *,
@@ -1533,6 +1583,8 @@ def process_file(
     flat: str | Path | None = None,
     littrow: str | Path | None = None,
     persistence_mask: str | Path | None = None,
+    trap_state: str | Path | None = None,
+    persist_model: str | Path | None = None,
     overwrite: bool = False,
     max_read: int | None = None,
     verbose: bool = False,
@@ -1541,6 +1593,10 @@ def process_file(
     **options: Any,
 ) -> ProcessResult:
     """Reduce a raw APOGEE ramp and write an ``ap2D`` FITS product.
+
+    ``trap_state`` (the exposure's apTrapState) and ``persist_model`` (its
+    apPersistModel), given together, turn on the trap-model persistence
+    correction (see :func:`process_array`).
 
     This orchestration entry point loads calibrations, decompresses APZ input
     with :mod:`apogee_drp.utils.apzip`, reduces the resulting 3-D FITS ramp,
@@ -1569,12 +1625,18 @@ def process_file(
             ("flat", flat),
             ("Littrow", littrow),
             ("persistence mask", persistence_mask),
+            ("trap state", trap_state),
+            ("persistence trap model", persist_model),
         ):
             if value is not None:
                 _log(f"Using {label}: {value}", started)
     calibrations = read_calibrations(detector=detector,bpm=bpm,
                                      dark=dark,flat=flat,littrow=littrow,
                                      persistence_mask=persistence_mask)
+    if (trap_state is None) != (persist_model is None):
+        raise ValueError("trap_state and persist_model must be given together")
+    if trap_state is not None:
+        calibrations["persistence_trap"] = read_persistence_trap(trap_state, persist_model)
     if verbose:
         shapes = ", ".join(
             f"{name}={np.shape(value)}" for name, value in calibrations.items()
@@ -1616,6 +1678,11 @@ def process_file(
                            nfowler=int(options.get("nfowler", 10)),
                            fix_cosmic_rays=bool(options.get("fix_cosmic_rays", True)),
                            fix_saturation=bool(options.get("fix_saturation", True)))
+    if trap_state is not None:
+        result.header["TRAPFILE"] = (os.path.basename(str(trap_state)), "apTrapState file")
+        result.header["PMODFILE"] = (os.path.basename(str(persist_model)),
+                                     "apPersistModel file")
+        result.header.add_history("AP3D: persistence removed read by read (trap model)")
     # The settings used (no comment: the card is near 80 characters)
     result.header["AP3DSET"] = Settings3D.from_options(options).as_card()
     if header_cards is not None:
@@ -1653,6 +1720,27 @@ def _per_chip_values(
     return dict(zip(chips, values))
 
 
+def _trap_files(load, persistmodelid, number, chip, mjd=None):
+    """apTrapState and apPersistModel files for one exposure and chip.
+
+    Returns ({}, None) when there is no trap model for this chip (no ID,
+    no apPersistModel file for the chip -- only chips with persistence have
+    one -- or an old IDL-format file without PMODEL = 'TRAP').  Otherwise ({"trap_state": ..., "persist_model": ...}, missing),
+    where ``missing`` is the apTrapState file if the nightly history step
+    (makehist) has not made it, else None.
+    """
+    if persistmodelid is None or int(persistmodelid) <= 0:
+        return {}, None
+    model = load.filename("PersistModel", mjd=int(persistmodelid), chip=chip)
+    if not Path(model).exists():
+        return {}, None
+    if str(fits.getheader(model).get("PMODEL", "")).strip().upper() != "TRAP":
+        return {}, None  # an old IDL-format apPersistModel: not used
+    state = load.filename("TrapState", num=int(number), mjd=mjd, chip=chip)
+    files = {"trap_state": state, "persist_model": model}
+    return files, (None if Path(state).exists() else state)
+
+
 def process_exposures(
     exposures: int | Sequence[int] | np.ndarray,
     *,
@@ -1663,6 +1751,7 @@ def process_exposures(
     bpmid: int | None = None,
     littrowid: int | None = None,
     persistid: int | None = None,
+    persistmodelid: int | None = None,
     chips: Sequence[str] = ("a", "b", "c"),
     maxread: int | Sequence[int] | Mapping[str, int] | None = None,
     overwrite: bool = False,
@@ -1687,6 +1776,9 @@ def process_exposures(
     ``process_options`` (``detect_cosmic_rays=False``, ...) are applied on
     top of it, as before. ``mjd`` is the night of the raw files when it is
     not the one ApLoad computes from the exposure number.
+    With ``persistmodelid``, chips that have that apPersistModel get the
+    trap-model persistence correction, which needs each exposure's
+    apTrapState (from makehist).
     """
     numbers = [int(value) for value in np.atleast_1d(exposures)]
     if not numbers:
@@ -1747,6 +1839,12 @@ def process_exposures(
 
             Path(output_file).parent.mkdir(parents=True, exist_ok=True)
             try:
+                trap_files, missing = _trap_files(
+                    load, persistmodelid, number, chip,
+                    mjd=None if mjd is None else int(mjd))
+                if missing is not None:
+                    raise FileNotFoundError(
+                        f"{missing} is missing: run makehist for this night first")
                 process_file(
                     raw_file,
                     output_file,
@@ -1754,6 +1852,7 @@ def process_exposures(
                     max_read=maxreads[chip],
                     verbose=verbose,
                     **calibration_files[chip],
+                    **trap_files,
                     **process_options,
                 )
             except Exception as exc:
@@ -2155,6 +2254,12 @@ def ap3d(
                     for path in calibration_files.values()
                     if path is not None and not Path(path).exists()
                 ]
+                # Trap-model persistence: only chips with an apPersistModel;
+                # their apTrapState comes from makehist, run before ap3d.
+                trap_files, trap_missing = _trap_files(
+                    load, _calibration_id(plan_data, "persistmodelid"), number, chip, mjd=mjd)
+                if trap_missing is not None:
+                    missing.append(trap_missing)
                 if not Path(raw_file).exists():
                     missing.insert(0, raw_file)
                 if missing:
@@ -2182,7 +2287,7 @@ def ap3d(
                     process_file(raw_file,output_file,overwrite=clobber,
                                  max_read=max_read,verbose=verbose,
                                  debug=debug,header_cards=hook,
-                                 **calibration_files,**chip_settings)
+                                 **calibration_files,**trap_files,**chip_settings)
                     if verbose:
                         _log(" ")
                 except Exception as exc:

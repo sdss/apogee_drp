@@ -151,6 +151,22 @@ class ApDataArr(object):
 # looked up: the .fits.fz file if it exists, else a legacy .fits one.
 FZ_ROOTS = ("1D", "1X")
 
+# Products not (yet) in the sdss tree, in the tree's template syntax.  allfile
+# uses these only when sdss_access has no template of the same name, so a tree
+# entry, once added, takes over.
+_LOCAL_TEMPLATES = {
+    # Persistence trap state at the start of each exposure (apred/cal/history.py),
+    # beside the exposure's ap2D.
+    "apTrapState": "$APOGEE_REDUX/{apred}/exposures/{instrument}/{mjd}/"
+                   "@apgprefix|TrapState-{chip}-{num:0>8}.fits",
+}
+
+
+def _local_path(sdssroot, path_kwargs):
+    """Fill in a _LOCAL_TEMPLATES entry (``@apgprefix|`` is ap or as)."""
+    template = _LOCAL_TEMPLATES[sdssroot].replace("@apgprefix|", path_kwargs["prefix"])
+    kwargs = {k: v for k, v in path_kwargs.items() if v is not None}
+    return os.path.expandvars(template.format(**kwargs))
 
 class ApLoad:
 
@@ -1176,6 +1192,10 @@ class ApLoad:
         if fz and not lookup : suffix = '.fz'
         else : suffix = ''
 
+        # apTrapState is per exposure, in the exposure's MJD directory.
+        if root == 'TrapState' and mjd is None:
+            mjd = self.cmjd(num)
+
         # get the sdss_access root file name appropriate for telescope and file 
         # usually just 'ap'+root, but not for "all" files, raw files, and 1m files, since
         # those require different directory paths
@@ -1237,7 +1257,11 @@ class ApLoad:
         path_chip = "a" if chip is None else chip
         path_kwargs["chip"] = path_chip
 
-        file_path = self.sdss_path.full(sdssroot, **path_kwargs) + suffix
+        if sdssroot in _LOCAL_TEMPLATES and sdssroot not in self.sdss_path.templates:
+            # A product not yet in the sdss tree: build its name here.
+            file_path = _local_path(sdssroot, path_kwargs) + suffix
+        else:
+            file_path = self.sdss_path.full(sdssroot, **path_kwargs) + suffix
         if root == '1X':
             directory_name, basename = os.path.split(file_path)
             file_path = os.path.join(directory_name, basename.replace('1D-', '1X-', 1))

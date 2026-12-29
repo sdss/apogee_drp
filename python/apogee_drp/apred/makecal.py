@@ -705,12 +705,28 @@ def detector(name: str, context: CalibrationContext) -> None:
 
 @calibration_builder("dark")
 def dark(name: str, context: CalibrationContext) -> None:
-    """Build dark calibration ``name`` (apDark) from its listed frames."""
+    """Build dark calibration ``name`` (apDark) from its listed frames.
+
+    With ``darkpersist=True`` (off by default), chips with a trap-model
+    apPersistModel at the dark's MJD (the ``persistmodel`` of the
+    calibration index) get each frame's persistence removed before the
+    frames are combined; that needs makehist on the dark's nights first.
+    It is off because the trap models predicted charge in the slowest
+    family that the darks do not show (apDark-b-39860002 test,
+    docs/design/persistence.md item 15): with them it made the dark worse.
+    """
     from .cal.dark import build_dark
+    frames = context.frames("dark", name)
+    persistmodelid = None
+    if context.option("darkpersist", False):
+        persistmodelid = context.calid(
+            context.calibrations(context.mjd(frames[0])),
+            "persistmodelid", "persistmodel")
     build_dark(
-        context.frames("dark", name), apred=context.apred,
+        frames, apred=context.apred,
         telescope=context.telescope, clobber=context.clobber,
         unlock=context.unlock, verbose=context.verbose,
+        persistmodelid=persistmodelid,
     )
 
 
