@@ -163,7 +163,7 @@ class _Frame(list):
     pass
 
 
-def method_production(data, sky_rows, target_rows, ctx):
+def method_production(data, sky_rows, target_rows, ctx, *, method=None):
     """The production method, :func:`.sky.sky_subtract` (suboption 1).
 
     Sky fibers get objtype SKY; positions are the focal-plane positions
@@ -178,6 +178,7 @@ def method_production(data, sky_rows, target_rows, ctx):
             flux=data.flux[c].astype(np.float32).copy(), err=data.err[c].astype(np.float32).copy(),
             mask=data.mask[c].astype(np.int16).copy(), wavelength=data.wave[c],
             header=fits.Header({"EXPTIME": float(data.header.get("EXPTIME", 373))}),
+            lsfcoef=data.lsf[c].lsfpars.T,
         ))
     nrow = data.flux.shape[1]
     scale = PLATE_SCALE[data.telescope]
@@ -192,7 +193,7 @@ def method_production(data, sky_rows, target_rows, ctx):
         "mag": np.full((nrow, 5), 99.0),
     }
     plugmap = {"mjd": data.mjd, "fiberdata": fiberdata}
-    out = sky_subtract(frame, plugmap, telescope=data.telescope, copy_frame=True)
+    out = sky_subtract(frame, plugmap, telescope=data.telescope, copy_frame=True, method=method)
     return np.array([np.asarray(ch.sky, dtype=np.float64)[target_rows] for ch in out])
 
 
@@ -647,6 +648,9 @@ def make_split_continuum(cont_mode="sky10", nearest_rows=10, block=False, same_l
 
 METHODS = {
     "production": method_production,
+    # The pipeline's own sky_subtract(method=...) (apred/visit/skyhybrid.py).
+    "pipe_rows": lambda d, s, t, c: method_production(d, s, t, c, method="rows"),
+    "pipe_hybrid": lambda d, s, t, c: method_production(d, s, t, c, method="hybrid"),
     "empirical_mean": method_empirical,
     "empirical_self": _empirical_self,
     "empirical_row5_self": lambda d, s, t, c: _empirical_self(d, s, t, c, nearest_rows=5),

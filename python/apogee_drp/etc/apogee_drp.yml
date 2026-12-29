@@ -15,3 +15,13 @@ option2: 2.0
 # Turn it on in ~/.apogee_drp/apogee_drp.yml, or for one run with the
 # environment variable APOGEE_DRP_DAILYLSF=1.
 dailylsf: false
+
+# Sky subtraction method of ap1dvisit (apred/visit/sky.py):
+#   nearest  production (IDL apskysub): 5 nearest sky fibers on the sky
+#   airglow  plate-wide airglow-line model (apskysub SUBOPTION=2)
+#   rows     10 sky fibers nearest in detector row + least-squares scale
+#   hybrid   rows + LSF-corrected line model (doc/skysub/REPORT.md)
+# Change it in ~/.apogee_drp/apogee_drp.yml, for one run with the
+# environment variable APOGEE_DRP_SKYSUB, or per visit with an apPlan
+# "skysub" keyword.
+skysub: nearest

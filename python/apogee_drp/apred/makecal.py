@@ -733,17 +733,23 @@ def dark(name: str, context: CalibrationContext) -> None:
 @calibration_builder("flat")
 def flat(name: str, context: CalibrationContext) -> None:
     """Build flat calibration ``name`` (apFlat) with the dark valid at its MJD.
+
+    A row with ``nrep`` 0 is a stacked master flat: the normalized median
+    of its frames (e.g. months of nightly internal flats), see
+    :func:`~.flat.stack_flat_frames`.
     """
     from .cal.flat import build_flat
     row = context.row("flat", name)
     frames = context.frames("flat", name)
     # The calibrations valid on the night of the first flat frame
     calibrations = context.calibrations(context.mjd(frames[0]))
+    stacked = int(row["nrep"]) == 0
     build_flat(
         frames, apred=context.apred, telescope=context.telescope,
-        darkid=calibrations.get("darkid"), nrep=row["nrep"],
+        darkid=calibrations.get("darkid"), nrep=1 if stacked else row["nrep"],
         dithered=bool(row["dithered"]), clobber=context.clobber,
         unlock=context.unlock, verbose=context.verbose,
+        combine="median" if stacked else "sum",
     )
 
 

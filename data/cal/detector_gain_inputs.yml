@@ -1,0 +1,55 @@
+description: >-
+  Inputs of data/cal/detector_gain.yml: per observatory, the internal flats used for the
+  ramp linearity, and per gain epoch (MJD ranges bounded by hardware changes) the nights with
+  their 30-read internal flats and same-night 60-read darks.  Most nights use the whole
+  3-flat sequence, first flat included (reads >= 10 avoid most of its lamp warm-up).
+  Rebuild with:  mkgaintable --inputs data/cal/detector_gain_inputs.yml --all -o data/cal/detector_gain.yml
+  (or per night with --night, in parallel, then --combine).  See MASTERCAL_REPORT sections 11-11b.
+kmin: 10
+qmax: 16000
+sites:
+  apo:
+    telescope: apo25m
+    bpmid: 53540002
+    linearity: {mjd: 61386, flats: [58240106, 58240107, 58240108]}
+    epochs:
+    - mjd: [55600, 56860]
+      note: original chip c detector
+      systematic: 0.01
+      nights:
+      - {mjd: 56853, flats: [12910040, 12910041, 12910042], darks: [12910005, 12910006, 12910007]}
+    - mjd: [56861, 57222]
+      note: chip c replaced summer 2014; readout board SN 178
+      systematic: 0.01
+      nights:
+      - {mjd: 56898, flats: [13360055, 13360056, 13360057], darks: [13360034, 13360035, 13360036]}
+      - {mjd: 57000, flats: [14380101, 14380102, 14380103], darks: [14380090, 14380091, 14380092]}
+      - {mjd: 57205, flats: [16430088, 16430089, 16430090], darks: [16430077, 16430078, 16430079]}
+    - mjd: [57223, 57569]
+      note: readout board SN 281
+      systematic: 0.01
+      nights:
+      - {mjd: 57255, flats: [16930044, 16930045, 16930046], darks: [16930033, 16930034, 16930035]}
+      - {mjd: 57565, flats: [20030050, 20030051, 20030052], darks: [20030039, 20030040, 20030041]}
+    - mjd: [57570, 99999]
+      note: readout board SN 447
+      systematic: 0.01
+      nights:
+      - {mjd: 57575, flats: [20130056, 20130057, 20130058], darks: [20130045, 20130046, 20130047]}
+      - {mjd: 59700, flats: [41380030, 41380031, 41380032], darks: [41380019, 41380020, 41380021]}
+      - {mjd: 60860, flats: [52980022, 52980023, 52980024], darks: [52980011, 52980012, 52980013]}
+      - {mjd: 60930, flats: [53680021, 53680022, 53680023], darks: [53680010, 53680011, 53680012]}
+  lco:
+    telescope: lco25m
+    bpmid: 51580001
+    linearity: {mjd: 61374, flats: [58120074, 58120075, 58120076]}
+    epochs:
+    - mjd: [57000, 99999]
+      note: single epoch; absolute level uncertain by 3%
+      systematic: 0.03
+      nights:
+      - {mjd: 58500, flats: [29380069, 29380070, 29380071], darks: [29380058, 29380059, 29380060]}
+      - {mjd: 59200, flats: [36380070, 36380071, 36380072], darks: [36380059, 36380060, 36380061]}
+      - {mjd: 60900, flats: [53380083, 53380084, 53380085], darks: [53380072, 53380073, 53380074]}
+      - {mjd: 61200, flats: [56380024, 56380025, 56380026], darks: [56380013, 56380014, 56380015]}
+      - {mjd: 61374, flats: [58120074, 58120075, 58120076], darks: [58120001, 58120064, 58120065]}

@@ -733,3 +733,31 @@ class WidthOutlierTests(unittest.TestCase):
             mild = models[15].coefficients.copy() / 1.5 * 1.05
             cal2.models[15] = replace(models[15], coefficients=mild)
             self.assertEqual(cal2.reject_width_outliers(0.25, neighbors=3), [])
+
+
+def test_width_scale_passes_fixed_wing_to_the_field_check(monkeypatch, tmp_path):
+    # A measured (fixed) wing may be narrower than the core (APO chip c:
+    # Lorentzian HWHM 0.88 px); DailyLSF's width update must not reject it.
+    from apogee_drp.utils import joint_lsf
+    from apogee_drp.utils.calibration_lsf import load_calibration_windows
+    from apogee_drp.utils.pixel_lsf import pixel_line_windows
+
+    true, sky, fpi, sc, fc, peaks = synthetic_files(tmp_path)
+    reference = scaled_width_lsf(true, [0.94])
+    lines = load_calibration_windows(
+        sky, None, fiber=22, line_catalog=sc, halfwidth=16, min_lines_per_chip=0
+    )
+    lines, _, _ = pixel_line_windows(lines, sky, 22, chip_offsets=true.chip_offsets)
+    lines.train = np.ones_like(lines.train)
+    seen = []
+    original = joint_lsf._check_instrument_fields
+
+    def spy(physical, tolerance=0.005, *args, **kwargs):
+        seen.append(kwargs.get("fixed_wing", False))
+        return original(physical, tolerance, *args, **kwargs)
+
+    monkeypatch.setattr(joint_lsf, "_check_instrument_fields", spy)
+    joint_lsf.fit_width_scale(reference, lines, scale_degree=0)
+    reference.fixed_wing = np.array([[0.08, 1.5], [0.10, 1.6], [0.07, 0.88]])
+    joint_lsf.fit_width_scale(reference, lines, scale_degree=0)
+    assert seen == [False, True]

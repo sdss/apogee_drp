@@ -45,7 +45,7 @@ from typing import Any, List, Sequence, Union
 
 from . import calibration
 from .calibration import (BPM, EPSF, DarkCal, DarkRate, Detector, FlatCal,
-                          FluxCal, LineList, Littrow, LSFCal, Persist, PersistHist,
+                          FluxCal, LineList, Littrow, LSFCal, LSFMonitor, Persist, PersistHist,
                           PersistModel, PSFCal, TrapState,
                           PSFModel, Sparse, TelluricGrid, Trace, WaveCal,
                           WaveFPI)
@@ -341,5 +341,5 @@ __all__ = [
     "BPM", "DarkCal", "DarkRate", "Detector", "FlatCal", "Littrow", "Persist",
     "PersistHist", "PersistModel", "TrapState",
     "PSFCal", "EPSF", "Trace", "PSFModel", "Sparse", "FluxCal", "LSFCal",
-    "WaveCal", "WaveFPI", "TelluricGrid", "LineList",
+    "WaveCal", "WaveFPI", "TelluricGrid", "LineList", "LSFMonitor",
 ]

@@ -283,3 +283,34 @@ is not recommended. The work left is the airglow remainder.
 - The test-bed targets are pure sky, so self-scaling is easier than in science fibers; the star
   injection test covers the main risk.
 - Not addressed: time variation of the sky within an exposure.
+
+## 8. In the pipeline (2026-12-28)
+
+`sky_subtract(method=...)` (`apred/visit/sky.py`) now has `rows` and `hybrid`
+(`apred/visit/skyhybrid.py`) besides `nearest` (production) and `airglow`. `ap1dvisit` uses
+`apogee_drp.skysub_method()`: config `skysub` (shipped `nearest`), env `APOGEE_DRP_SKYSUB`, or an
+apPlan `skysub` keyword. The pipeline code reproduces the test bed exactly on the same layouts
+(`pipe_rows` = `empirical_row10_all`, `pipe_hybrid` = `emp10_lsfcorr` / `emp10_resampcorr`),
+apart from one change: resampled sky pixels next to a bad pixel are now dropped instead of
+splined across.
+
+`correction="auto"` picks per chip, from the tables above (chip c at APO and chip a at LCO
+are better without the full LSF correction):
+
+| site | a | b | c |
+|---|---|---|---|
+| APO | LSF | LSF | resampling |
+| LCO | none | resampling | resampling |
+
+Held-out sky fibers with the final `auto` (real layouts, median `line_frac` %, a / b / c):
+
+| frame | production | hybrid | change |
+|---|---|---|---|
+| APO 61381 exp 30 | 2.41 / 2.33 / 2.17 | 1.53 / 1.84 / 1.42 | −37 / −21 / −35% |
+| APO 61381 exp 33 | 2.35 / 2.22 / 2.20 | 1.52 / 1.82 / 1.46 | −35 / −18 / −34% |
+| LCO 61376 | 4.12 / 3.33 / 2.80 | 3.25 / 2.67 / 2.34 | −21 / −20 / −16% |
+| APO 60342 midplane | 2.01 / 1.79 / 1.89 | 1.46 / 1.50 / 1.24 | −27 / −16 / −34% |
+
+Off-line continuum χ also falls (e.g. APO exp 30 chip b 1.74 → 1.55; midplane chip c
+1.74 → 1.39). Cost in `ap1dvisit` on night 61381 (Tempest, 2 CPUs): 76 s per exposure with
+`nearest`, 86 s with `hybrid`.

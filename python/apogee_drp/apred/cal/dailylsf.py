@@ -47,6 +47,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
+from ... import datamodel as dm
 from ...utils import numerics
 
 __all__ = [
@@ -246,6 +247,31 @@ def measure_lsf_night(mjd, *, load, refid, source, reference=None, nproc=1,
     else:
         results = [_fit_fiber(f) for f in fibers]
     _WORK.clear()
+    ok = write_monitor(path, results, mjd=mjd, refid=refid, source=source, frames=nums)
+    if verbose:
+        print(f"{mjd}: {source} measured {ok} fibers -> {path}")
+    return read_monitor(path)
+
+
+def write_monitor(path, results, *, mjd, refid, source, frames):
+    """Write a per-night measurement table (apLSFMon) through the datamodel.
+
+    Parameters
+    ----------
+    path : Path
+    results : list of (fiber, status, result)
+        result is None for an unmeasured fiber, else a dict with a (3,),
+        scale (3,), nlines, chi2 and nexp.
+    mjd, refid : int
+    source : {"FPI", "ARC"}
+    frames : list of int
+        The exposures measured.
+
+    Returns
+    -------
+    nfibok : int
+        Fibers with status OK.
+    """
     rows = []
     for fiber, status, r in results:
         if r is None:
@@ -255,20 +281,18 @@ def measure_lsf_night(mjd, *, load, refid, source, reference=None, nproc=1,
     table = Table(rows=rows, names=["FIBER", "STATUS", "SIGMA_OFFSET", "SCALE",
                                     "NLINES", "CHI2", "NEXP"])
     table["SIGMA_OFFSET"].unit = "pixel"
-    hdu = fits.BinTableHDU(table, name="LSF_MONITOR")
     ok = table["STATUS"] == "OK"
     header = fits.Header()
     header["MJD"] = int(mjd)
     header["REFLSF"] = int(refid)
     header["SOURCE"] = source
-    header["FRAMES"] = ",".join(str(n) for n in nums)
+    header["FRAMES"] = ",".join(str(n) for n in frames)
     header["NFIBOK"] = int(ok.sum())
     header["MEDLINES"] = float(np.median(table["NLINES"][ok])) if ok.any() else 0.0
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fits.HDUList([fits.PrimaryHDU(header=header), hdu]).writeto(path, overwrite=True, checksum=True)
-    if verbose:
-        print(f"{mjd}: {source} measured {int(ok.sum())} fibers -> {path}")
-    return read_monitor(path)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    dm.write_files(dm.LSFMonitor(monitor=table, header=header), "LSFMon", str(path),
+                   overwrite=True, checksum=True)
+    return int(ok.sum())
 
 
 def read_monitor(path):
@@ -281,19 +305,18 @@ def read_monitor(path):
         (fiber ID 1-300 at index fiber - 1): offset (300, 3) in native
         pixels (NaN where not measured), status (300,).
     """
-    with fits.open(path) as h:
-        head = h[0].header
-        t = h["LSF_MONITOR"].data
-        offset = np.full((300, 3), np.nan)
-        status = np.full(300, "NOT_MEASURED", dtype=object)
-        for r in t:
-            offset[int(r["FIBER"]) - 1] = r["SIGMA_OFFSET"]
-            status[int(r["FIBER"]) - 1] = str(r["STATUS"])
-        return dict(
-            mjd=int(head["MJD"]), refid=int(head["REFLSF"]), source=str(head["SOURCE"]),
-            frames=str(head["FRAMES"]), nfibok=int(head["NFIBOK"]),
-            medlines=float(head["MEDLINES"]), offset=offset, status=status,
-        )
+    mon = dm.read_files("LSFMon", str(path))
+    head, t = mon.header, mon.monitor
+    offset = np.full((300, 3), np.nan)
+    status = np.full(300, "NOT_MEASURED", dtype=object)
+    for r in t:
+        offset[int(r["fiber"]) - 1] = r["sigma_offset"]
+        status[int(r["fiber"]) - 1] = str(r["status"]).strip()
+    return dict(
+        mjd=int(head["MJD"]), refid=int(head["REFLSF"]), source=str(head["SOURCE"]),
+        frames=str(head["FRAMES"]), nfibok=int(head["NFIBOK"]),
+        medlines=float(head["MEDLINES"]), offset=offset, status=status,
+    )
 
 
 # ---------------------------------------------------------------------------

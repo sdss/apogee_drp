@@ -143,21 +143,36 @@ def test_make_flat_chip_requires_two_dimensions():
             np.ones((2, 3, 4)), np.zeros((2, 3, 4)), bad_pixel_bits=0)
 
 
-def test_dithered_spectral_smoothing_runs_along_x(monkeypatch):
+def test_dithered_spectral_flat_is_running_median_along_x(monkeypatch):
+    """IDL mkflat: sflat = zap(flat,[50,1]) (running median along rows)."""
     calls = []
-    original = flat_module.nan_uniform_filter
+    original = flat_module.numerics.zap
 
-    def record(array, size):
-        calls.append(size)
-        return original(array, size)
+    def record(image, width, dtype=np.float64):
+        calls.append(tuple(width))
+        return original(image, width, dtype=dtype)
 
-    monkeypatch.setattr(flat_module, "nan_uniform_filter", record)
-    flat_module.make_flat_chip(
-        np.ones((40, 60)), np.zeros((40, 60), np.uint32),
-        dithered=True, bad_pixel_bits=0)
-    # The (100, 10) local-flat smoothing is numerics.zap; the spectral flat is
-    # smoothed 100 pixels, then 50 along x.
-    assert calls == [100, (1, 50)]
+    monkeypatch.setattr(flat_module.numerics, "zap", record)
+    rng = np.random.default_rng(3)
+    image = 1 + 0.01 * rng.standard_normal((40, 120))
+    image[:, 60] = 5.0                    # one hot column: a median ignores it, a mean would not
+    _, spectral, _ = flat_module.make_flat_chip(
+        image, np.zeros((40, 120), np.uint32), dithered=True, bad_pixel_bits=0)
+    # (100, 10) local flat, then (50, 1) spectral flat
+    assert calls == [(100, 10), (50, 1)]
+    assert np.all(np.abs(spectral[:, 50:70] - 1) < 0.05)
+
+
+def test_dithered_levels_divide_by_full_length_like_idl():
+    """IDL: total(sm,/nan)/2048, NaN pixels count as zero (not nanmean)."""
+    image = np.ones((40, 300))
+    reduction_mask = np.zeros_like(image, np.uint32)
+    reduction_mask[:, :150] = 1            # left half bad: the 100-pixel smoothing stays NaN there
+    out, _, _ = flat_module.make_flat_chip(
+        image, reduction_mask, dithered=True, bad_pixel_bits=1)
+    good = out[:, 250:]
+    # row level = sum/60 < nanmean, so the flat comes out above 1 where good
+    assert np.all(good[good > 0] > 1.0)
 
 
 def test_dithered_kludge_repairs_top_and_bottom_rows_not_columns():
