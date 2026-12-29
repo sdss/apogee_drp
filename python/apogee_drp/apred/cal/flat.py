@@ -24,7 +24,7 @@ What :func:`build_flat` does
       (bit 2, grown to the neighbours as mkflat.pro does) and zero pixels
       (bit 8);
    c. for a dithered flat, divides out the spectral shape (a 50-pixel
-      running mean along each row, kept as SPECFLAT) and keeps the large
+      running median along each row, kept as SPECFLAT) and keeps the large
       scale variation; for an undithered one, records a quadratic fit of
       the spectral shape as SPECFLAT but leaves the flat as it is.
 
@@ -39,6 +39,8 @@ Example
 """
 
 import os
+import re
+import warnings
 
 import numpy as np
 from astropy.io import fits
@@ -68,7 +70,7 @@ B_RIGHT_SLICE = (slice(500, 1501), slice(1950, 2045))
 
 __all__ = [
     "CHIPS", "build_flat", "combine_flat_frames", "make_flat_chip",
-    "normalize_flat_chips",
+    "median_stack_flat", "normalize_flat_chips", "stack_flat_frames",
 ]
 
 def _idl_grow_mask(mask, localflat, low=0.95, high=1.05, niter=11):
@@ -194,10 +196,12 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
     5. The spectral flat (the large-scale shape along the dispersion
        direction, i.e. the lamp spectrum) is found:
 
-       - ``dithered=True``: the flat is boxcar smoothed 50 pixels along
-         each row; this is divided out of the flat, which is then
-         multiplied by the 100x100 smoothed flat normalized by its row and
-         column means.  This keeps the large-scale pixel response.
+       - ``dithered=True``: a running median 50 pixels along each row
+         (IDL ``zap(flat,[50,1])``) is divided out of the flat, which is
+         then multiplied by the 100x100 smoothed flat normalized by its row
+         and column levels (sums divided by the full length, as IDL
+         ``total(sm,/nan)/2048``).  This keeps the large-scale pixel
+         response.
        - ``dithered=False``: the median of each column is fit with a
          robust quadratic in x.  This is stored as the spectral flat but,
          as in IDL, is not divided out of the flat.
@@ -272,10 +276,13 @@ def make_flat_chip(flat,flatmask,dithered=False,kludge=False,bad_pixel_bits=None
         # Divide out the spectral shape along each row (SPECFLAT), and
         #  keep the large-scale (100-pixel) variation of the flat
         smooth = nan_uniform_filter(flat, size=100)
-        row_level = np.nanmean(smooth, axis=1)[:, None]
-        column_level = np.nanmean(smooth, axis=0)[None, :]
+        # IDL: total(sm,1,/nan)/2048 and total(sm,2,/nan)/2048 -- NaN
+        # pixels count as zero, the divisor is the full row/column length.
+        row_level = (np.nansum(smooth, axis=1) / flat.shape[1])[:, None]
+        column_level = (np.nansum(smooth, axis=0) / flat.shape[0])[None, :]
 
-        spectral_flat = nan_uniform_filter(flat, size=(1, 50))
+        # IDL: sflat = zap(flat,[50,1]) -- a running median along rows.
+        spectral_flat = numerics.zap(flat, (50, 1), dtype=np.float32)
         flat = safe_divide(flat, spectral_flat)
         flat *= safe_divide(
             smooth,
@@ -383,6 +390,160 @@ def combine_flat_frames(load, images, nrep):
     return flatsum, flatmasks, first_header
 
 
+def median_stack_flat(images, masks=None, bad_pixel_bits=None,
+                      norm_slice=NORM_SLICE):
+    """Median of many flat images of one chip, each normalized first.
+
+    Each image is divided by its own median in ``norm_slice``, so frames
+    taken on different nights with different lamp levels can be combined.
+    Pixels flagged in ``masks``, NaN, or exactly 0 (how ap2D stores
+    pixels masked by the BPM) are ignored in that frame.  The median is
+    taken pixel by pixel over the frames that remain.
+
+    Parameters
+    ----------
+    images : sequence of array-like, shape (ny, nx)
+        Flat images (counts) of one chip.  At least one.
+    masks : sequence of array-like of int, optional
+        ap2D pixel masks, one per image.  Default None: no mask.
+    bad_pixel_bits : int, optional
+        Bits of ``masks`` that mark a pixel bad.  Default
+        ``PixelBitMask().getval("BADPIX")``: only the static bad pixels
+        (ap2D sets these to 0 as well).
+    norm_slice : tuple of slice, optional
+        Region used to normalize each frame.  Default the middle of the
+        chip (rows 800-1000, columns 800-1200).
+
+    Returns
+    -------
+    flat : ndarray of float32, shape (ny, nx)
+        Normalized median flat; NaN where no frame had a good value.
+    error : ndarray of float32, shape (ny, nx)
+        Robust error of the median, 1.2533*1.4826*MAD/sqrt(n).
+    nused : ndarray of int16, shape (ny, nx)
+        Number of frames used at each pixel.
+
+    Raises
+    ------
+    ValueError
+        If ``images`` is empty, shapes differ, or a frame has no good
+        pixels in ``norm_slice``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> a = np.full((4, 4), 2.0); b = np.full((4, 4), 6.0); b[0, 0] = 0
+    >>> flat, err, n = median_stack_flat([a, b], norm_slice=np.s_[:, :])
+    >>> float(flat[1, 1]), int(n[0, 0]), int(n[1, 1])
+    (1.0, 1, 2)
+    """
+    images = list(images)
+    if len(images) == 0:
+        raise ValueError("images must contain at least one image")
+    if bad_pixel_bits is None:
+        bad_pixel_bits = PixelBitMask().getval("BADPIX")
+    shape = np.shape(images[0])
+    stack = np.empty((len(images),) + tuple(shape), dtype=np.float32)
+    for i, image in enumerate(images):
+        image = np.array(image, dtype=np.float32)
+        if image.shape != shape:
+            raise ValueError("all images must have the same shape")
+        bad = ~np.isfinite(image) | (image == 0)
+        if masks is not None:
+            bad |= (np.asarray(masks[i]).astype(np.uint64) & bad_pixel_bits) != 0
+        image[bad] = np.nan
+        norm = image[norm_slice]
+        if not np.any(np.isfinite(norm)):
+            raise ValueError(f"image {i} has no good pixels in the normalization region")
+        stack[i] = image / np.nanmedian(norm)
+    nused = np.sum(np.isfinite(stack), axis=0).astype(np.int16)
+    with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        flat = np.nanmedian(stack, axis=0)
+        mad = np.nanmedian(np.abs(stack - flat[None]), axis=0)
+        error = 1.2533 * 1.4826 * mad / np.sqrt(np.maximum(nused, 1))
+    error[nused < 2] = np.nan
+    return flat.astype(np.float32), error.astype(np.float32), nused
+
+
+def _undo_flat_field(load, frame, chip, cache):
+    """Return an ap2D frame's flux with its flat-field correction undone.
+
+    Nightly ap2D frames written by the daily reduction are already divided
+    by the master flat named in the FLATFILE header card; flat frames made
+    for a flat calibration are not (no FLATFILE).
+    """
+    flux = np.asarray(frame["flux"], dtype=np.float32)
+    flatfile = str(frame["header"].get("FLATFILE", "") or "").strip()
+    if flatfile in ("", "0", "NONE"):
+        return flux
+    if flatfile not in cache:
+        number = int(re.findall(r"(\d{8})", flatfile)[-1])
+        path = load.filename("Flat", num=number, chip=chip)
+        cache[flatfile] = np.asarray(
+            dm.read_files("Flat", path, fields=["flat"]).flat, dtype=np.float32)
+    used = cache[flatfile]
+    return np.where(used > 0, flux * used, 0.0).astype(np.float32)
+
+
+def stack_flat_frames(load, images, verbose=False):
+    """Normalized median of many flat frames, e.g. nightly internal flats.
+
+    Used by :func:`build_flat` when ``nrep=0``.  For each chip the ap2D
+    images are read, the flat field of already flat-fielded nightly frames
+    is undone (FLATFILE header), and :func:`median_stack_flat` combines
+    them.  Unlike :func:`combine_flat_frames` the frames can come from
+    many nights with different lamp levels, so a master flat can be built
+    from months of nightly flats with ~0.03% pixel noise.
+
+    Parameters
+    ----------
+    load : ApLoad
+        Used to read the ap2D files and the flats named in FLATFILE.
+    images : sequence of int
+        Exposure numbers of the flat frames.
+    verbose : bool, optional
+        Print progress.
+
+    Returns
+    -------
+    flatsum : ndarray of float32, shape (2048, 2048, 3)
+        Median flat of chips a, b, c (each about 1 in the middle).
+    flatmasks : ndarray of uint32, shape (2048, 2048, 3)
+        BADPIX where no frame had a good value, else 0.
+    header : astropy.io.fits.Header
+        Header of the first frame (chip a).
+    error : ndarray of float32, shape (2048, 2048, 3)
+        Error of the median (see :func:`median_stack_flat`).
+    """
+    images = [int(n) for n in images]
+    if len(images) == 0:
+        raise RuntimeError("No ap2D flat frames were given")
+    badpix = PixelBitMask().getval("BADPIX")
+    flatsum = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.float32)
+    error = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.float32)
+    flatmasks = np.zeros(DETECTOR_SHAPE + (3,), dtype=np.uint32)
+    header = None
+    for ichip, chip in enumerate(CHIPS):
+        cache = {}
+        fluxes, masks = [], []
+        for number in images:
+            frame = load.frame(number)[chip]
+            if header is None:
+                header = frame["header"].copy()
+            fluxes.append(_undo_flat_field(load, frame, chip, cache))
+            masks.append(np.asarray(frame["mask"]))
+        flat, err, nused = median_stack_flat(fluxes, masks, bad_pixel_bits=badpix)
+        del fluxes, masks
+        flatmasks[:, :, ichip][nused == 0] = badpix
+        flatsum[:, :, ichip] = np.nan_to_num(flat)
+        error[:, :, ichip] = err
+        if verbose:
+            print(f"chip {chip}: {len(images)} frames, median pixel error "
+                  f"{np.nanmedian(err):.5f}")
+    return flatsum, flatmasks, header, error
+
+
 def _add_provenance(header, darkfile, flatid):
     """Add calibration and software provenance to a FITS header."""
     provenance.add_provenance(header, __name__.split(".")[-1], {
@@ -393,7 +554,8 @@ def _add_provenance(header, darkfile, flatid):
 
 def build_flat(images, apred="daily", telescope="apo25m", detid=None,
                darkid=None, clobber=False, process_clobber=False, kludge=False,
-               nrep=1, dithered=False, unlock=False, verbose=False):
+               nrep=1, dithered=False, unlock=False, verbose=False,
+               combine="sum"):
     """Build an APOGEE superflat (apFlat) from a set of internal flat frames.
 
     Python version of IDL ``mkflat.pro``.  ``makecal("flat", flatid)``
@@ -441,7 +603,8 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
         Default False.
     nrep : int, optional
         Number of consecutive frames that repeat the same flat and are
-        median-combined before summing.  Default 1.
+        median-combined before summing.  Default 1.  Ignored with
+        ``combine="median"``.
     dithered : bool, optional
         True if the frames were taken at several dither positions; see
         :func:`make_flat_chip`.  Default False.
@@ -449,6 +612,13 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
         Remove a stale lock file before building.  Default False.
     verbose : bool, optional
         Print progress.  Default False.
+    combine : {"sum", "median"}, optional
+        ``"sum"`` (default): the production method, sum of the frames
+        (:func:`combine_flat_frames`).  ``"median"``: normalized median of
+        all frames (:func:`stack_flat_frames`), for a master flat built
+        from many nights of nightly internal flats; frames that are
+        already flat-fielded ap2D files have their flat field undone.
+        ``makecal`` uses it for a flat row whose ``nrep`` is 0.
 
     Returns
     -------
@@ -458,8 +628,8 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
     Raises
     ------
     ValueError
-        If ``images`` is empty, ``nrep`` < 1, or the chip normalization
-        fails.
+        If ``images`` is empty, ``nrep`` < 1, ``combine`` is unknown, or
+        the chip normalization fails.
 
     Notes
     -----
@@ -490,6 +660,8 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
     nrep = int(nrep)
     if nrep < 1:
         raise ValueError("nrep must be at least 1")
+    if combine not in ("sum", "median"):
+        raise ValueError("combine must be 'sum' or 'median'")
 
     flatid = int(images[0])
     load = apload.ApLoad(apred=apred, telescope=telescope)
@@ -516,9 +688,14 @@ def build_flat(images, apred="daily", telescope="apo25m", detid=None,
             up_the_ramp=False,
             nfowler=1,
         )
-        # 2. Sum them (median within each group of nrep), and
+        # 2. Sum them (median within each group of nrep; or a normalized
+        #    median stack of many nightly flats with combine="median"), and
         # 3. normalize the three chips together
-        flatsum, flatmasks, header = combine_flat_frames(load, images, nrep)
+        if combine == "median":
+            flatsum, flatmasks, header, _ = stack_flat_frames(
+                load, images, verbose=verbose)
+        else:
+            flatsum, flatmasks, header = combine_flat_frames(load, images, nrep)
         flatsum = normalize_flat_chips(flatsum)
 
         dtype = np.dtype([("NAME", "S256"), ("NUM", np.int64), ("NFRAMES", np.int32)])

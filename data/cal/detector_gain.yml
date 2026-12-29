@@ -1,0 +1,89 @@
+description: >-
+  Measured per-amplifier conversion gain (electrons/ADU, IPC-free: variance plus the 8
+  neighbour covariances) from second differences of internal-flat ramps, reads >= 10,
+  linearity-corrected; per observatory, epoch (MJD range, inclusive) and chip, amps 1-4.
+  ipc = variance gain / conversion gain - 1.  spread = night-to-night rms / mean.
+  See MASTERCAL_REPORT sections 11, 11a, 11b.  Used by build_detector(gain="measured").
+sites:
+  apo:
+  - mjd: [55600, 56860]
+    note: original chip c detector
+    nights: [56853]
+    systematic: 0.01
+    a:
+      gain: [1.794, 1.772, 1.768, 1.736]
+      ipc: [0.106, 0.102, 0.109, 0.112]
+      spread: [0.000, 0.000, 0.000, 0.000]
+    b:
+      gain: [1.690, 1.719, 1.739, 1.701]
+      ipc: [0.125, 0.102, 0.109, 0.115]
+      spread: [0.000, 0.000, 0.000, 0.000]
+    c:
+      gain: [1.531, 1.512, 1.532, 1.560]
+      ipc: [0.139, 0.144, 0.141, 0.138]
+      spread: [0.000, 0.000, 0.000, 0.000]
+  - mjd: [56861, 57222]
+    note: chip c replaced summer 2014; readout board SN 178
+    nights: [56898, 57000, 57205]
+    systematic: 0.01
+    a:
+      gain: [1.779, 1.758, 1.763, 1.727]
+      ipc: [0.108, 0.102, 0.105, 0.113]
+      spread: [0.004, 0.004, 0.003, 0.003]
+    b:
+      gain: [1.678, 1.712, 1.738, 1.690]
+      ipc: [0.131, 0.106, 0.109, 0.121]
+      spread: [0.010, 0.003, 0.001, 0.004]
+    c:
+      gain: [1.529, 1.567, 1.584, 1.607]
+      ipc: [0.138, 0.126, 0.127, 0.134]
+      spread: [0.003, 0.001, 0.003, 0.001]
+  - mjd: [57223, 57569]
+    note: readout board SN 281
+    nights: [57255, 57565]
+    systematic: 0.01
+    a:
+      gain: [1.770, 1.757, 1.759, 1.732]
+      ipc: [0.112, 0.104, 0.108, 0.113]
+      spread: [0.000, 0.002, 0.000, 0.001]
+    b:
+      gain: [1.664, 1.706, 1.741, 1.686]
+      ipc: [0.140, 0.111, 0.112, 0.126]
+      spread: [0.001, 0.001, 0.000, 0.002]
+    c:
+      gain: [1.418, 1.472, 1.494, 1.487]
+      ipc: [0.138, 0.127, 0.127, 0.133]
+      spread: [0.003, 0.000, 0.001, 0.001]
+  - mjd: [57570, 99999]
+    note: readout board SN 447
+    nights: [57575, 59700, 60860, 60930]
+    systematic: 0.01
+    a:
+      gain: [1.800, 1.781, 1.782, 1.749]
+      ipc: [0.106, 0.101, 0.106, 0.110]
+      spread: [0.006, 0.007, 0.007, 0.006]
+    b:
+      gain: [1.640, 1.705, 1.744, 1.690]
+      ipc: [0.152, 0.111, 0.109, 0.124]
+      spread: [0.012, 0.001, 0.003, 0.003]
+    c:
+      gain: [1.392, 1.462, 1.475, 1.482]
+      ipc: [0.145, 0.126, 0.127, 0.131]
+      spread: [0.008, 0.001, 0.002, 0.002]
+  lco:
+  - mjd: [57000, 99999]
+    note: single epoch; absolute level uncertain by 3%
+    nights: [58500, 59200, 60900, 61200, 61374]
+    systematic: 0.03
+    a:
+      gain: [2.556, 2.657, 2.812, 2.752]
+      ipc: [0.117, 0.113, 0.110, 0.113]
+      spread: [0.003, 0.003, 0.001, 0.004]
+    b:
+      gain: [2.966, 2.972, 3.065, 3.117]
+      ipc: [0.113, 0.103, 0.101, 0.100]
+      spread: [0.003, 0.001, 0.001, 0.002]
+    c:
+      gain: [3.006, 2.954, 2.869, 2.858]
+      ipc: [0.150, 0.126, 0.117, 0.117]
+      spread: [0.006, 0.003, 0.003, 0.003]

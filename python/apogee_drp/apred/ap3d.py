@@ -49,7 +49,7 @@ from astropy.time import Time, TimeDelta
 #from apogee_drp.utils import apzip
 #from apogee_drp.utils.bitmask import PixelBitMask
 from dlnpyutils import utils as dln
-from scipy.ndimage import median_filter
+from scipy.ndimage import median_filter, uniform_filter1d
 from .. import datamodel as dm
 from ..datamodel.fitsio import new_header
 from ..datamodel.frame import ChipFrame
@@ -69,6 +69,8 @@ __all__ = [
     "ExposureProcessRecord",
     "PlanProcessRecord",
     "reference_correct",
+    "fit_reference_coupling",
+    "load_reference_coupling",
     "detect_and_fix_cosmic_rays",
     "fowler_sampling",
     "up_the_ramp_sampling",
@@ -219,6 +221,335 @@ def _reference_subtract_image_long(
     image[:, 1536:2048] = (f(image[:, 1536:2048]) - f(ref[:, ::-1])).astype(np.int32)
 
 
+REFCORR_METHODS = ("idl", "fitted")
+
+
+def _ro_amp_components(ro: np.ndarray, amp: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Reference output in amplifier ``amp``'s readout order, split into a
+    smooth part (boxcar of ``width`` pixels along the readout sequence,
+    continuing across row ends) and the high-pass remainder."""
+
+    roa = ro if amp % 2 == 0 else ro[..., ::-1]
+    shape = roa.shape
+    flat = roa.reshape(shape[:-2] + (-1,))
+    low = uniform_filter1d(flat, width, axis=-1, mode="nearest").reshape(shape)
+    return roa - low, low
+
+
+def fit_reference_coupling(
+    cube: np.ndarray,
+    read_mask: np.ndarray | None = None,
+    *,
+    width: int = 32,
+    saturation: float = 55_000.0,
+    max_triples: int = 30,
+) -> np.ndarray | None:
+    """Fit how strongly the reference-output signal appears in each amplifier.
+
+    The model for a science pixel of amplifier ``a`` is
+    ``alpha_hp[a] * hp(ro) + alpha_lp[a] * lp(ro)``, where ``lp`` is the
+    reference output boxcar-smoothed over ``width`` pixels along the readout
+    sequence and ``hp`` the remainder.  Production (``indiv=3``) amounts to
+    ``alpha = 1`` for both terms after a 3x3 median filter; measured values
+    are 0.3-0.7 for the smooth part.
+
+    The fit uses second read differences (``r[i+1] - 2 r[i] + r[i-1]``),
+    which cancel any constant photon or dark signal, so it works on darks,
+    flats and science frames alike.  Each triple's per-amplifier mean is
+    removed (offsets are the reference rows' job).  Pixels within 5 sigma
+    only, reference rows and columns excluded.
+
+    Returns a ``(4, 2)`` array ``[[alpha_hp, alpha_lp], ...]``, or ``None``
+    when fewer than three consecutive good reads exist.
+    """
+
+    data = np.asarray(cube)
+    nread = data.shape[0]
+    bad = np.zeros(nread, bool) if read_mask is None else np.asarray(read_mask, bool)
+    centres = [i for i in range(1, nread - 1) if not (bad[i - 1] or bad[i] or bad[i + 1])]
+    if not centres:
+        return None
+    if len(centres) > max_triples:
+        centres = [centres[k] for k in np.linspace(0, len(centres) - 1, max_triples).round().astype(int)]
+    normal = np.zeros((4, 3, 3))
+    rhs = np.zeros((4, 3))
+    sigma = [None] * 4
+    for i in centres:
+        tri = data[i - 1 : i + 2].astype(np.float32)
+        sat = np.any(tri[:, :, :2048] >= saturation, axis=0)
+        d2 = tri[2] - 2 * tri[1] + tri[0]
+        sci, ro = d2[:, :2048], d2[:, 2048:2560]
+        for a in range(4):
+            hp, lp = _ro_amp_components(ro, a, width)
+            y = sci[4:-4, a * 512 : (a + 1) * 512]
+            hp, lp = hp[4:-4], lp[4:-4]
+            good = ~sat[4:-4, a * 512 : (a + 1) * 512]
+            if a == 0:
+                good[:, :4] = False
+            if a == 3:
+                good[:, -4:] = False
+            y0 = y - np.median(y[good])
+            if sigma[a] is None:
+                sigma[a] = 1.4826 * np.median(np.abs(y0[good])) + 1e-6
+            good &= np.abs(y0) < 5 * sigma[a]
+            X = np.vstack([hp[good], lp[good], np.ones(int(good.sum()), np.float32)]).astype(np.float64)
+            yy = y0[good].astype(np.float64)
+            normal[a] += X @ X.T
+            rhs[a] += X @ yy
+    coeff = np.empty((4, 2))
+    for a in range(4):
+        coeff[a] = np.linalg.solve(normal[a], rhs[a])[:2]
+    return coeff
+
+
+REFCORR_COUPLING_FILE = Path(__file__).resolve().parents[3] / "data" / "cal" / "refcorr_coupling.yml"
+_OBSERVATORY_ALIASES = {"apo": "apo", "apogee-n": "apo", "apr": "apo", "ap": "apo",
+                        "lco": "lco", "apogee-s": "lco", "asr": "lco", "as": "lco"}
+
+
+def load_reference_coupling(observatory: str, chip: str, path: str | Path | None = None) -> dict:
+    """Fixed reference-correction weights for one detector, from the coupling table.
+
+    The table (``data/cal/refcorr_coupling.yml``, built from dark ramps) holds, per
+    observatory, chip and amplifier:
+
+    ``hp``
+        weight of the reference output's within-row high-pass part (the
+        remainder after a ``width``-pixel boxcar; above about 3 kHz);
+    ``mid``
+        weight of its within-row smooth part (row mean removed);
+    ``lo_ro``, ``lo_left`` and ``lo_right``
+        weights, per row-frequency band (edges ``band_edges_hz``), of the
+        row-mean series of the reference output and of the left (1-3, read by
+        amp 1) and right (2044-2046, amp 4) side reference columns, fitted
+        jointly.  An older table with a single ``lo_side`` (weight of the
+        mean of both sides) is accepted and split equally.
+
+    ``observatory`` may be ``apo``/``lco``, ``apogee-n``/``apogee-s`` or a raw
+    file prefix (``apR``/``asR``).  Returns a dict of numpy arrays plus
+    ``band_edges_hz``, ``row_time_s``, ``width`` and ``source``.
+    """
+
+    import yaml
+
+    key = _OBSERVATORY_ALIASES.get(str(observatory).lower())
+    if key is None:
+        raise ValueError(f"unknown observatory {observatory!r}")
+    with open(path or REFCORR_COUPLING_FILE) as fh:
+        table = yaml.safe_load(fh)
+    try:
+        entry = table["sites"][key][chip]
+    except KeyError as exc:
+        raise KeyError(f"no reference coupling for {key} chip {chip!r}") from exc
+    out = {name: np.asarray(entry[name], dtype=np.float64) for name in ("hp", "mid", "lo_ro")}
+    if "lo_left" in entry:
+        out["lo_left"] = np.asarray(entry["lo_left"], dtype=np.float64)
+        out["lo_right"] = np.asarray(entry["lo_right"], dtype=np.float64)
+    else:
+        out["lo_left"] = out["lo_right"] = 0.5 * np.asarray(entry["lo_side"], dtype=np.float64)
+    nband = len(table["band_edges_hz"]) + 1
+    if out["hp"].shape != (4,) or out["mid"].shape != (4,) or any(
+            out[k].shape != (4, nband) for k in ("lo_ro", "lo_left", "lo_right")):
+        raise ValueError(f"malformed coupling table entry for {key} chip {chip}")
+    out.update(band_edges_hz=np.asarray(table["band_edges_hz"], dtype=np.float64),
+               row_time_s=float(table["row_time_s"]), width=int(table["width"]),
+               source=f"{Path(path or REFCORR_COUPLING_FILE).name}:{key}-{chip}")
+    return out
+
+
+def _coupling_from_filename(filename: str | Path) -> dict:
+    """Coupling-table entry for a raw file named like ``apR-a-12345678.apz``."""
+
+    name = Path(filename).name
+    parts = name.split("-")
+    if len(parts) < 3 or parts[1] not in ("a", "b", "c"):
+        raise ValueError(f"cannot tell observatory/chip from {name!r}; pass refcorr_coupling explicitly")
+    return load_reference_coupling(parts[0], parts[1])
+
+
+def _is_coupling_table(coupling: Any) -> bool:
+    return isinstance(coupling, Mapping) and ("lo_left" in coupling or "lo_side" in coupling)
+
+
+def _row_band_filter(series: np.ndarray, weights: np.ndarray, band: np.ndarray) -> np.ndarray:
+    """Apply piecewise-constant weights per row-frequency band to a row series."""
+
+    spec = np.fft.rfft(series)
+    gain = weights[band]
+    gain[0] = 0.0                      # constant level: the reference rows' job
+    return np.fft.irfft(spec * gain, n=series.size)
+
+
+def _reference_correct_fitted(
+    data: np.ndarray,
+    read_mask: np.ndarray,
+    hdr: Any,
+    *,
+    cds: bool,
+    vertical: bool,
+    horizontal: bool,
+    keep_reference: bool,
+    saturation: float,
+    coupling: Any,
+    width: int,
+    side_smooth: int,
+    verbose: bool,
+    coupling_qa: bool = False,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Reference correction with a fitted reference-output coupling.
+
+    Steps per read (all in float32, no integer truncation):
+      1. CDS: subtract read index 1 (science and reference output).
+      2. Subtract ``alpha_hp * hp(ro) + alpha_lp * lp(ro)`` per amplifier
+         (see :func:`fit_reference_coupling`).
+      3. Vertical: per amplifier and column parity, an offset linear in y
+         between the means of reference rows 0-3 and 2044-2047.
+      4. Horizontal: per row, the mean of side reference columns 1-3 and
+         2044-2046 (not production's min of the two sides), smoothed with a
+         ``side_smooth``-row running median, subtracted from the whole row.
+
+    With a coupling table (:func:`load_reference_coupling`), steps 2 and 4
+    are replaced by fixed weights: within each row, ``hp`` and ``mid`` on the
+    high-pass and smooth parts of the row-demeaned reference output; between
+    rows, band-wise weights on the row-mean series of the reference output and
+    of the left and right side reference columns, fitted jointly from darks
+    (stored in the apDetector file).  With ``coupling_qa`` the frame's own
+    two-band fit is also written to the header (``REFQHPn``/``REFQLPn``).
+    """
+
+    nread = data.shape[0]
+    table = coupling if _is_coupling_table(coupling) else None
+    qa = None
+    if table is not None:
+        width = int(table.get("width", width))
+        if coupling_qa:
+            # this frame's own two-band fit, written to the header only
+            qa = fit_reference_coupling(data, read_mask, width=width, saturation=saturation)
+        coupling = np.column_stack([table["hp"], table["mid"]])
+    elif coupling is None:
+        coupling = fit_reference_coupling(data, read_mask, width=width, saturation=saturation)
+    if coupling is None:
+        if verbose:
+            _log("Fitted reference correction: too few reads to fit the coupling; "
+                 "reference output not subtracted")
+        coupling = np.zeros((4, 2))
+    coupling = np.asarray(coupling, dtype=np.float64).reshape(4, 2)
+    if verbose:
+        _log("Reference-output coupling (alpha_hp, alpha_lp) per amp: "
+             + "; ".join(f"{h:.3f},{l:.3f}" for h, l in coupling))
+    if hdr is not None and hasattr(hdr, "__setitem__"):
+        try:
+            if table is None:
+                hdr["REFCMETH"] = ("fitted", "reference-correction method")
+            else:
+                hdr["REFCMETH"] = ("fitted-table", "reference-correction method")
+                hdr["REFCTAB"] = (str(table.get("source", "user")), "reference coupling table entry")
+            lab = "lp" if table is None else "mid"
+            for a in range(4):
+                hdr[f"REFAHP{a + 1}"] = (float(round(coupling[a, 0], 4)), f"ref-output hp coupling, amp {a + 1}")
+                hdr[f"REFALP{a + 1}"] = (float(round(coupling[a, 1], 4)), f"ref-output {lab} coupling, amp {a + 1}")
+                if qa is not None:
+                    hdr[f"REFQHP{a + 1}"] = (float(round(qa[a, 0], 4)), f"QA: this frame's fitted hp coupling, amp {a + 1}")
+                    hdr[f"REFQLP{a + 1}"] = (float(round(qa[a, 1], 4)), f"QA: this frame's fitted lp coupling, amp {a + 1}")
+        except Exception:  # read-only or plain mapping: provenance is optional
+            pass
+    if table is not None:
+        freqs = np.fft.rfftfreq(2048, float(table["row_time_s"]))
+        band = np.searchsorted(np.asarray(table["band_edges_hz"]), freqs, side="right")
+        lo_ro = np.asarray(table["lo_ro"], dtype=np.float64)
+        if "lo_left" in table:
+            lo_left = np.asarray(table["lo_left"], dtype=np.float64)
+            lo_right = np.asarray(table["lo_right"], dtype=np.float64)
+        else:
+            lo_left = lo_right = 0.5 * np.asarray(table["lo_side"], dtype=np.float64)
+
+    mask = np.zeros((2048, 2048), dtype=np.uint16)
+    out = np.empty((nread, 2048, 2048), dtype=np.float32)
+    refout = np.empty((nread, 2048, 512), dtype=np.float32) if keep_reference else None
+    use_cds = cds and nread > 1
+    cds_ref = data[1].astype(np.float32) if use_cds else None
+    yfrac = (np.arange(2048, dtype=np.float32) / np.float32(2047.0))[:, None]
+    last_good = nread - 1
+    nsat0 = 0
+    for i in range(nread):
+        frame = data[i].astype(np.float32)
+        red = frame[:, :2048]
+        saturated = red > saturation
+        nsat = int(saturated.sum())
+        if i == 0:
+            nsat0 = nsat
+        if nsat > nsat0 + 2000 and last_good == nread - 1:
+            last_good = i - 1
+        mask[red == 0] |= PIXMASK.getval("BADPIX")
+        mask[saturated] |= PIXMASK.getval("SATPIX")
+        if read_mask[i]:
+            out[i] = 0
+            if refout is not None:
+                refout[i] = 0
+            continue
+        if use_cds:
+            frame = frame - cds_ref
+        red = frame[:, :2048].copy()
+        ro = frame[:, 2048:2560]
+        ro = ro - np.median(ro)
+        if table is not None:
+            # within rows: hp and smooth parts of the row-demeaned reference
+            # output; between rows: joint band-wise weights on the row means
+            # of the reference output and of the side reference columns
+            rom = ro.mean(axis=1, dtype=np.float64)
+            left = red[:, 1:4].mean(axis=1, dtype=np.float64)
+            right = red[:, 2044:2047].mean(axis=1, dtype=np.float64)
+            row_ro = rom - rom.mean()
+            row_left = left - left.mean()
+            row_right = right - right.mean()
+            ro_w = ro - rom[:, None].astype(np.float32)
+            for a in range(4):
+                roa = ro_w if a % 2 == 0 else ro_w[:, ::-1]
+                low = uniform_filter1d(roa, width, axis=1, mode="nearest")
+                low -= low.mean(axis=1, keepdims=True)
+                hp = roa - low
+                between = (_row_band_filter(row_ro, lo_ro[a], band)
+                           + _row_band_filter(row_left, lo_left[a], band)
+                           + _row_band_filter(row_right, lo_right[a], band)).astype(np.float32)
+                red[:, a * 512 : (a + 1) * 512] -= (np.float32(coupling[a, 0]) * hp
+                                                    + np.float32(coupling[a, 1]) * low
+                                                    + between[:, None])
+        else:
+            for a in range(4):
+                if not np.any(coupling[a]):
+                    continue
+                hp, lp = _ro_amp_components(ro, a, width)
+                red[:, a * 512 : (a + 1) * 512] -= (np.float32(coupling[a, 0]) * hp
+                                                    + np.float32(coupling[a, 1]) * lp)
+        if vertical:
+            for a in range(4):
+                for par in (0, 1):
+                    sl = slice(a * 512 + par, (a + 1) * 512, 2)
+                    lo = np.float32(np.median(red[0:4, sl]))
+                    hi = np.float32(np.median(red[2044:2048, sl]))
+                    red[:, sl] -= lo * (np.float32(1.0) - yfrac) + hi * yfrac
+        if horizontal and table is None:
+            side = np.concatenate([red[:, 1:4], red[:, 2044:2047]], axis=1).mean(axis=1)
+            if side_smooth > 1:
+                # running median, as aprefcorr: a window of about one fiber
+                # spacing (~6.8 rows) suppresses the small trace-shaped signal
+                # that bright frames leak into the side reference columns
+                side = numerics.idl_medfilt1d(side.astype(np.float32), side_smooth,
+                                              edge_copy=1, dtype=np.float32)
+            red -= side[:, None]
+        red[saturated] = 65_535
+        out[i] = red
+        if refout is not None:
+            refout[i] = ro
+    mask[:4, :] |= PIXMASK.getval("BADPIX")
+    mask[-4:, :] |= PIXMASK.getval("BADPIX")
+    mask[:, :4] |= PIXMASK.getval("BADPIX")
+    mask[:, -4:] |= PIXMASK.getval("BADPIX")
+    if refout is not None:
+        out = np.concatenate((out, refout), axis=2)
+    return out, mask, last_good
+
+
 def reference_correct(
     cube: np.ndarray,
     header: Mapping[str, Any] | None = None,
@@ -233,10 +564,28 @@ def reference_correct(
     interpolate_rejected=False,
     saturation: float = 55_000.0,
     float_cube: bool = False,
+    method: str = "idl",
+    coupling: Any = None,
+    coupling_width: int = 32,
+    side_smooth: int = 7,
+    coupling_qa: bool = False,
     verbose: bool = False,
     debug: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Apply the APOGEE reference-output and reference-pixel correction.
+
+    ``method="idl"`` (default) reproduces IDL ``aprefcorr`` exactly.
+    ``method="fitted"`` subtracts the reference output scaled by a coupling
+    fitted per amplifier from the frame itself (or given as ``coupling``,
+    shape ``(4, 2)``: high-pass and smooth terms), uses all four reference
+    rows per column parity, adds a smoothed side-column row correction and
+    returns float32 without integer truncation.  ``coupling`` may instead be
+    a coupling-table entry from :func:`load_reference_coupling`: fixed
+    weights for the reference output within rows and, jointly with the side
+    reference columns, between rows (recommended; see the mastercal report).
+    ``indiv``, ``noflip``,
+    ``q3fix`` and ``float_cube`` apply to the IDL method only; the
+    bad-read test is the same for both.
 
     ``float_cube`` selects IDL's behaviour for a FLOAT raw cube
     (``aploadraw,/real``, as IDL ``process()`` / mkdark read it): with CDS,
@@ -265,6 +614,8 @@ def reference_correct(
     data = np.asarray(cube)
     if data.ndim != 3 or data.shape[1:] != (2048, 2560):
         raise ValueError("reference_correct expects (nread, 2048, 2560)")
+    if method not in REFCORR_METHODS:
+        raise ValueError(f"method must be one of {REFCORR_METHODS}")
     nread = data.shape[0]
     hdr = header or {}
     mask = np.zeros((2048, 2048), dtype=np.uint16)
@@ -303,6 +654,16 @@ def reference_correct(
             + (", ".join(map(str, rejected)) if rejected.size else "none")
         )
     np.divide(mean_ref, nref, out=mean_ref, where=nref > 0)
+
+    if method == "fitted":
+        out, mask, last_good = _reference_correct_fitted(
+            data, read_mask, header, cds=cds, vertical=vertical,
+            horizontal=horizontal, keep_reference=keep_reference,
+            saturation=saturation, coupling=coupling, width=coupling_width,
+            side_smooth=side_smooth, verbose=verbose, coupling_qa=coupling_qa)
+        if interpolate_rejected and np.any(read_mask):
+            out = _interpolate_bad_reads(out, read_mask)
+        return out, mask, read_mask, last_good
 
     # APREFCORR explicitly uses LONARR output.  Its science working image is
     # also LONG, so every in-place floating correction is converted back to
@@ -815,6 +1176,8 @@ def process_array(
     # calibration paths (approcess, mkflat, apmkfluxcal) leave it off.
     use_reference: bool = False,
     q3fix: bool = False,
+    refcorr_method: str = "idl",
+    refcorr_coupling: Any = None,
     return_cube: bool = False,
     verbose: bool = False,
     debug: bool = False,
@@ -826,6 +1189,13 @@ def process_array(
     with a FITS or APZ file. ``linearity_mode="idl"`` reproduces the legacy
     IDL first-read-only behavior; use ``"all"`` for the intended correction
     of every read or ``"none"`` to disable it.
+    ``refcorr_method`` selects the reference correction: ``"idl"`` (default,
+    identical to IDL ``aprefcorr``) or ``"fitted"`` (reference output scaled
+    by a per-amplifier coupling fitted from the frame; see
+    :func:`reference_correct`).  ``refcorr_coupling`` passes a fixed coupling
+    to the fitted method: a ``(4, 2)`` array or a
+    :func:`load_reference_coupling` table entry (:func:`process_file` also
+    accepts ``"table"`` and looks the entry up from the raw file name).
 
     The reduction includes bad-read handling, reference correction, detector
     calibrations, cosmic-ray and saturation treatment, ramp sampling,
@@ -860,7 +1230,9 @@ def process_array(
         if verbose:
             _log("Applying reference-output and reference-pixel correction")
         cube, mask, ref_bad, _ = reference_correct(raw,hdr,keep_reference=use_reference,
-                                                   q3fix=q3fix,verbose=verbose,debug=debug)
+                                                   q3fix=q3fix,method=refcorr_method,
+                                                   coupling=refcorr_coupling,
+                                                   verbose=verbose,debug=debug)
         bad_reads = pre_bad | ref_bad
     else:
         cube = raw.astype(np.float32)
@@ -1365,6 +1737,11 @@ def read_calibrations(
             ):
                 linearity = linearity.T
             result["linearity"] = linearity
+            names = [h.name.upper() for h in hdul]
+            if "REFCOUPLING" in names:
+                from .cal.refcoupling import table_to_coupling
+                result["refcorr_coupling"] = table_to_coupling(
+                    hdul[names.index("REFCOUPLING")].data, source=Path(detector).name)
     for name, filename in (
         ("bpm", bpm),
         ("flat", flat),
@@ -1554,6 +1931,10 @@ def process_file(
 
     started = perf_counter()
     input_file = Path(filename)
+    if isinstance(options.get("refcorr_coupling"), str):
+        if options["refcorr_coupling"] != "table":
+            raise ValueError("refcorr_coupling must be 'table', an array or a table entry")
+        options["refcorr_coupling"] = _coupling_from_filename(input_file)
     if verbose:
         _log(f"Input raw ramp: {input_file}", started)
         for label, value in (
@@ -1569,6 +1950,9 @@ def process_file(
     calibrations = read_calibrations(detector=detector,bpm=bpm,
                                      dark=dark,flat=flat,littrow=littrow,
                                      persistence_mask=persistence_mask)
+    if "refcorr_coupling" in options:
+        # an explicit coupling overrides the detector file's
+        calibrations.pop("refcorr_coupling", None)
     if verbose:
         shapes = ", ".join(
             f"{name}={np.shape(value)}" for name, value in calibrations.items()

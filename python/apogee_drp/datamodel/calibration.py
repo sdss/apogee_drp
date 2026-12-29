@@ -74,12 +74,15 @@ class Detector(FileData):
 
     ``readnoise`` and ``gain``: (4,), one per output; ``linearity``:
     linearity coefficients as stored, numpy (3, 4) = IDL (output,
-    coefficient).
+    coefficient); ``refcoupling``: optional table of reference-correction
+    weights, one row per output (see
+    :mod:`apogee_drp.apred.cal.refcoupling`).
     """
 
     readnoise: np.ndarray | None = None
     gain: np.ndarray | None = None
     linearity: np.ndarray | None = None
+    refcoupling: Any = None
     header: fits.Header = _header()
     filename: str = ""
     extra: dict[str, Any] = _extra()
