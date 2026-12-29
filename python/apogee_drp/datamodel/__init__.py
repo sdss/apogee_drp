@@ -41,7 +41,7 @@ from typing import Any, List, Sequence, Union
 
 from . import calibration
 from .calibration import (BPM, EPSF, DarkCal, DarkRate, Detector, FlatCal,
-                          FluxCal, LineList, Littrow, LSFCal, Persist, PSFCal,
+                          FluxCal, LineList, Littrow, LSFCal, LSFMonitor, Persist, PSFCal,
                           PSFModel, Sparse, TelluricGrid, Trace, WaveCal,
                           WaveFPI)
 from .fitsio import HDU, IOInfo, Layout, read_layout, write_layout
@@ -318,5 +318,5 @@ __all__ = [
     "ChipFrame", "Frame", "ChipSet", "StarSpectrum", "CHIPS", "calibration",
     "BPM", "DarkCal", "DarkRate", "Detector", "FlatCal", "Littrow", "Persist",
     "PSFCal", "EPSF", "Trace", "PSFModel", "Sparse", "FluxCal", "LSFCal",
-    "WaveCal", "WaveFPI", "TelluricGrid", "LineList",
+    "WaveCal", "WaveFPI", "TelluricGrid", "LineList", "LSFMonitor",
 ]

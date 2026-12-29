@@ -23,7 +23,7 @@ from __future__ import annotations
 from typing import Dict
 
 from .calibration import (BPM, EPSF, DarkCal, DarkRate, Detector, FlatCal,
-                          FluxCal, LineList, Littrow, LSFCal, Persist, PSFCal,
+                          FluxCal, LineList, Littrow, LSFCal, LSFMonitor, Persist, PSFCal,
                           PSFModel, Sparse, TelluricGrid, Trace, WaveCal,
                           WaveFPI)
 from .fitsio import HDU, Layout
@@ -247,6 +247,8 @@ _add(Layout("Lines", LineList, (EMPTY, HDU("lines", "LINES", kind="table", case=
 _add(Layout("FPILines", LineList, (EMPTY, HDU("lines", "FPILINES", kind="table",
                                                case="lower")),
             chips=None, description="measured FPI lines"))
+_add(Layout("LSFMon", LSFMonitor, (EMPTY, HDU("monitor", "LSF_MONITOR", kind="table")),
+            chips=None, description="DailyLSF per-night width measurement"))
 
 
 def layout(kind: str) -> Layout:

@@ -1117,7 +1117,13 @@ def fit_width_scale(
         coefficients_out = c.tolist()
     if np.any(s <= 0):
         raise RuntimeError("Fitted width scale is not positive across the detector")
-    field_check = _check_instrument_fields(updated.fields(coverage), wing_fraction_tolerance)
+    # A measured (fixed) or Lorentzian wing may be narrower than the core, as
+    # in the reference fit (see _check_instrument_fields).
+    field_check = _check_instrument_fields(
+        updated.fields(coverage), wing_fraction_tolerance,
+        fixed_wing=getattr(reference, "fixed_wing", None) is not None
+        or int(getattr(reference, "wing_type", GAUSSIAN_WING)) != GAUSSIAN_WING,
+    )
     dof = max(int(np.sum(train.valid)) - ntot - 4 * nline, 1)
     info = dict(
         scale_coefficients=coefficients_out,

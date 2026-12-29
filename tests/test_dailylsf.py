@@ -129,3 +129,27 @@ class Products(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_monitor_table_round_trip_through_the_datamodel(tmp_path):
+    # apLSFMon is written and read with dm (layout "LSFMon"); EXTNAME and the
+    # on-disk upper-case columns match the tables written before.
+    from astropy.io import fits
+    from apogee_drp.apred.cal.dailylsf import read_monitor, write_monitor
+
+    path = tmp_path / "lsf" / "apLSFMon-FPI-53780015-61381.fits"
+    res = dict(a=np.array([0.01, -0.02, 0.03]), scale=np.array([1.01, 0.99, 1.02]),
+               nlines=120, chi2=1.3, nexp=4)
+    results = [(1, "OK", res), (2, "FAILED: RuntimeError('x')", None), (3, "OK", res)]
+    nok = write_monitor(path, results, mjd=61381, refid=53780015, source="FPI",
+                        frames=[58190009, 58190010])
+    assert nok == 2
+    with fits.open(path, checksum=True) as h:
+        assert h[1].header["EXTNAME"] == "LSF_MONITOR"
+        assert "SIGMA_OFFSET" in h[1].columns.names
+    m = read_monitor(path)
+    assert (m["mjd"], m["refid"], m["source"], m["nfibok"]) == (61381, 53780015, "FPI", 2)
+    assert m["frames"] == "58190009,58190010" and m["medlines"] == 120
+    np.testing.assert_allclose(m["offset"][0], res["a"])
+    assert np.isnan(m["offset"][1]).all() and np.isnan(m["offset"][3]).all()
+    assert m["status"][1].startswith("FAILED") and m["status"][3] == "NOT_MEASURED"
