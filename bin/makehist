@@ -1,14 +1,82 @@
 #!/usr/bin/env python
+"""Make nights' persistence histories: apHist and the apTrapState files.
 
-from apogee.apred.mjdcube import *
-import sys, argparse
+Run by the daily pipeline (apogeedrp "hist" step) after the master
+calibrations and before ap3d, and by hand to remake nights.  Only chips
+with a trap-model apPersistModel get a history; for the others, and for
+nights whose calibration index has no trap model, nothing is done.
 
-parser = argparse.ArgumentParser()
-parser.add_argument("mjd", help="MJD to create history file for", type=int)
-parser.add_argument("--write", help="write out individual FITS files ",default=False,type=bool)
-parser.add_argument("--apred", help="apred version to put output in",default='current')
-parser.add_argument("--darkid", help="optional darkid",default='None')
-parser.add_argument("--clobber", help="clobber existing frames?",default=False)
-args=parser.parse_args()
-  
-mjdcube(args.mjd,apred=args.apred,write=args.write,darkid=args.darkid,clobber=args.clobber)
+Steps, for each MJD in time order (each night is seeded by the one
+before; see apogee_drp.apred.cal.history for the details):
+
+  1. Find the night's trap model and dark: --persistmodel / --darkid, or
+     else the master calibration index (data/cal/<instrument>.par, as
+     mkplan uses), and the chips that have that trap model.
+  2. List the night's raw exposures of each chip.
+  3. Measure the count rate of every lit exposure (flats, arcs, dome
+     flats, science) with a quick read-difference reduction.
+  4. Write apHist-<chip>-<mjd> in exposures/<instrument>/<mjd>/.
+  5. Run the trap model through the night (seeded by the last
+     night's apHist within 14 nights, if any) and write apTrapState-<chip>-<num> for every
+     exposure, beside its ap2D; store the end-of-night state in apHist.
+
+Nights whose apHist exists are skipped unless --clobber is given.
+
+Exit status: 0 on success, 1 if any night failed (the others still run).
+
+Examples:
+
+  makehist 60300 --apred daily --telescope apo25m
+  makehist 60290 60291 60292 --apred daily --telescope apo25m --clobber
+  makehist 56030 --apred dr17 --telescope apo25m --chips c --persistmodel 56000
+
+(This replaces the old makehist, which made the IDL-era history cube with
+apogee.apred.mjdcube.)
+"""
+
+import argparse
+import sys
+import traceback
+
+parser = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+night = parser.add_argument_group("nights")
+night.add_argument("mjd", type=int, nargs="+", help="MJD(s) of the night(s)")
+night.add_argument("--apred", default="daily", help="reduction version (default daily)")
+night.add_argument("--telescope", default="apo25m", help="apo25m or lco25m (default apo25m)")
+cals = parser.add_argument_group("calibrations (default: from the master calibration index)")
+cals.add_argument("--persistmodel", type=int, default=None, help="apPersistModel ID of the trap model")
+cals.add_argument("--darkid", type=int, default=None,
+                  help="apDark ID whose ramp is subtracted from the lit exposures")
+cals.add_argument("--chips", default=None,
+                  help="chips to make histories for, e.g. 'b' (default: those with the trap model)")
+run = parser.add_argument_group("running")
+run.add_argument("--clobber", action="store_true", help="remake nights whose apHist exists")
+run.add_argument("-v", "--verbose", action="store_true", help="print progress")
+args = parser.parse_args()
+
+from apogee_drp.apred.cal.history import build_history, night_calibrations, trap_chips
+from apogee_drp.utils.apload import ApLoad
+
+load = ApLoad(apred=args.apred, telescope=args.telescope)
+nfail = 0
+for mjd in sorted(set(args.mjd)):  # time order: each night seeds the next
+    try:
+        # 1. Trap model, dark and chips for this night.
+        pmodel, dark = night_calibrations(load, mjd)
+        pmodel = args.persistmodel if args.persistmodel is not None else pmodel
+        dark = args.darkid if args.darkid is not None else dark
+        chips = args.chips if args.chips is not None else trap_chips(load, pmodel)
+        if pmodel is None or not chips:
+            print(f"{mjd}: no trap-model apPersistModel; nothing to do")
+            continue
+        # 2-5. One history per chip.
+        for chip in chips:
+            written = build_history(mjd, chip, load, persistmodel=pmodel, dark=dark,
+                                    clobber=args.clobber, verbose=args.verbose)
+            print(f"{mjd} chip {chip}: {len(written)} files written")
+    except Exception:
+        nfail += 1
+        print(f"makehist {mjd} FAILED:", file=sys.stderr)
+        traceback.print_exc()
+sys.exit(1 if nfail else 0)

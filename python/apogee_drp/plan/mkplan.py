@@ -16,7 +16,7 @@ from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,utils,info
 from ..apred import makecal
 from .. import dailylsf_enabled
-from . import mkslurm,check
+from . import mkslurm,check,recipe,masterqa
 from sdss_access.path import path
 from astropy.io import fits
 from astropy.table import Table
@@ -370,8 +370,8 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
            dark=False,extra=False,sky=False,plugid=None,fixfiberid=None,stars=None,
            names=None,onem=False,hmags=None,mapper_data=None,suffix=None,
            ignore=False,test=False,logger=None,configid=None,designid=None,
-           fieldid=None,fps=False,force=False,fpi=None,ap3d=False,ap2d=False,
-           waveid=None,psflibrary=None,modelpsf=None,clobber=False):
+           fieldid=None,fps=False,force=False,fpi=None,ap3d=False,
+           waveid=None,modelpsf=None,clobber=False):
     """
     Makes plan files given input image numbers, MJD, psfid, fluxid
     includes options for dark frames, calibration frames, sky frames,
@@ -438,13 +438,9 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
         The exposure number for a full-frame FPI exposure.  Default is None.
     ap3d : boolean, optional
         This is a simple plan file for a ap3d run.
-    ap2d : boolean, optional
-        This is a simple plan file for a ap2d run.
     waveid : int, optional
         Name of wavelength calibration file.  By default the multiwave
           calibration file from the master calibration inventory is used.
-    psflibrary : boolean, optional
-        Use PSF library for extraction.
     modelpsf : str, optional
         The Model PSF calibration file to use.
     clobber : boolean, optional
@@ -484,8 +480,6 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
 
     if ap3d:
         logger.info('Making simple 3D plan for: '+str(im1))
-    elif ap2d:
-        logger.info('Making simple 2D plan for: '+str(im1))
     else:
         logger.info('Making plan for MJD: '+str(mjd))
 
@@ -513,11 +507,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
             
 
     # Planfile name and directory
-    if ap2d:
-        planfile = load.filename('2D',num=im1,mjd=mjd)
-        planfile = os.path.dirname(planfile)+'/logs/'+os.path.basename(planfile)
-        planfile = planfile.replace('2D','2DPlan').replace('.fits','.yaml')
-    elif cal:
+    if cal:
         planfile = load.filename('CalPlan',mjd=mjd)
     elif dark:
         planfile = load.filename('DarkPlan',mjd=mjd)
@@ -543,6 +533,13 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
     if os.path.exists(outdir)==False:
         os.makedirs(outdir,exist_ok=True)
 
+    # The star and sky plans' names (before the check below, so that a sky
+    #  plan is not taken for the visit plan of the same plate)
+    if (stars is not None) & (onem==False):
+        planfile = os.path.dirname(planfile)+'/'+os.path.splitext(os.path.basename(planfile))[0]+'star.yaml'
+    elif sky==True:
+        planfile = os.path.dirname(planfile)+'/'+os.path.splitext(os.path.basename(planfile))[0]+'sky.yaml'
+
     # Check if it exists already
     if os.path.exists(planfile) and clobber==False:
         logger.info(planfile+' already exists and clobber not set')
@@ -556,13 +553,6 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
     caldata = makecal.getcal(calfile,mjd)
     if fix0 is not None:
         caldata['fixfiber'] = fix0
-
-    # outplan plan file name
-    if (stars is not None) & (onem==False):
-        planfile = os.path.dirname(planfile)+'/'+os.path.splitext(os.path.basename(planfile))[0]+'star.yaml'
-    else:
-        if sky==True:
-            planfile = os.path.dirname(planfile)+'/'+os.path.splitext(os.path.basename(planfile))[0]+'sky.yaml' 
 
     if sky==True:
         logger.info('apdailycals')
@@ -591,7 +581,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
         out['fieldid'] = int(fieldid)
     out['mjd'] = mjd
     out['planfile'] = os.path.basename(planfile)
-    if ap3d==False and ap2d==False:
+    if ap3d==False:
         out['logfile'] = 'apDiag-'+str(plate)+'-'+str(mjd)+'.log'
         out['plotfile'] = 'apDiag-'+str(plate)+'-'+str(mjd)+'.ps'
 
@@ -637,7 +627,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
     plateid = head.get('PLATEID')
     configid = head.get('CONFIGID')
     exptype = head.get('EXPTYPE')
-    if (ignore==False) and not ap3d and not ap2d:
+    if (ignore==False) and not ap3d:
         if fps==False and (plate!=0) and (plate!=plateid):
             raise ValueError('plateid in header does not match plate!')
 
@@ -647,7 +637,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
         
     # plugmap
     mapa = False  # use plugmapM by default
-    if ap3d==False and ap2d==False:
+    if ap3d==False:
         logger.info(str(plugid))
         if plugid is None:
             rawfile = sdss_path.full(load.prefix+'R',num=ims[0],chip='a',mjd=mjd)
@@ -663,7 +653,7 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
             else:
                 plugid = 'header'
     logger.info(str(im1))
-    if (cal==False) and (dark==False) and (extra==False) and (onem==False) and (ap3d==False) and (ap2d==False):
+    if (cal==False) and (dark==False) and (extra==False) and (onem==False) and (ap3d==False):
         logger.info(str(plugid))
         tmp = plugid.split('-')
         if mjd<59556:
@@ -768,15 +758,11 @@ def mkplan(ims,plate=0,mjd=None,psfid=None,fluxid=None,apred=None,telescope=None
             else:
                 logger.info('No PSF files for MJD='+str(mjd))
                 out['psfid'] = 0
-        # Use psflibrary for all FPS exposures
-        if fps and psflibrary:
-            out['psflibrary'] = 1
         # Use Model PSF for extraction
-        if psflibrary is None or modelpsf:
-            if modelpsf is not None and str(modelpsf).isnumeric():
-                out['modelpsf'] = str(modelpsf)
-            elif caldata['modelpsf'] is not None:
-                out['modelpsf'] = str(caldata['modelpsf'])  # use from library
+        if modelpsf is not None and str(modelpsf).isnumeric():
+            out['modelpsf'] = str(modelpsf)
+        elif caldata['modelpsf'] is not None:
+            out['modelpsf'] = str(caldata['modelpsf'])  # use from library
         # Flux calibration file
         if fluxid is not None:
             out['fluxid'] = fluxid
@@ -914,28 +900,14 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         for i in range(len(plateindex['value'])):
             logger.info('  '+plateindex['value'][i]+': '+str(plateindex['num'][i])) 
 
-    # Do QA check of the files
-    qachk = check.check(expinfo['num'],apred,telescope,verbose=False)
+    # QA of the files: the results ap3d stored (check.check only for
+    #  exposures without one)
+    qachk = masterqa.stored_check(apload.ApLoad(apred=apred,telescope=telescope),
+                                  expinfo['num'],exptypes=expinfo['exptype'],logger=logger)
 
-    # Get gang connector plugging groups
-    # Loop over the exposures and mark time periods of constant dither position
-    expinfo['pluggroup'] = -1
-    currentgangstate = expinfo['gangstate'][0]
-    pluggroup = 0
-    for e in range(len(expinfo)):
-        if expinfo['gangstate'][e] == currentgangstate:
-            if expinfo['gangstate'][e]=='FPS':
-                expinfo['pluggroup'][e] = pluggroup
-        else:
-            # Podium -> FPS, new plugging group
-            if currentgangstate=='Podium':
-                pluggroup += 1
-                currentgangstate = expinfo['gangstate'][e]
-                expinfo['pluggroup'][e] = pluggroup
-            # FPS -> Podium
-            else:
-                expinfo['pluggroup'][e] = -1
-    # THIS DOES **NOT** WORK FOR LCO, we don't know the gangstate!!!!
+    # Get gang connector plugging groups (shared with plan/recipe.py)
+    #   THIS DOES **NOT** WORK FOR LCO, we don't know the gangstate!!!!
+    expinfo['pluggroup'] = recipe.pluggroups(expinfo['gangstate'])
                 
     # Get domeflat and quartzflats for this night
     domeind, = np.where((expinfo['exptype']=='DOMEFLAT') & (qachk['okay']==True) )
@@ -1061,186 +1033,148 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         logger.info('Dailywave '+dailywave+' not found')
         waveid = None
         
-    # Scan through all files, accumulate IDs of the various types
-    dark, cal, exp, exppluggroup, sky, extra, calpsfid = [], [], [], [], [], [], None
+    # Scan through all files, sort them into plans (shared with plan/recipe.py)
+    category = recipe.classify(expinfo,qachk['okay'],fps)
+    dark, cal, calpsfid = [], [], None
     domeused, out, planfiles = [], [], []
     for i in range(nfiles):
-        # Load image number in variable according to exptype and nreads
-        #  discard images that have problems
-        if qachk['okay'][i]==False:
+        # Discard images that have problems
+        if category[i]==recipe.BAD:
             badbits = ', '.join(check.bitmask(qachk['mask'][i])[1])
             logger.info(str(expinfo['num'][i])+' %-13s has QA problems:  %-s ' % (expinfo['exptype'][i],badbits))
-        # Dark
-        elif (expinfo['exptype'][i]=='DARK') and (qachk['okay'][i]==True):
+        # Dark and internal flat (reduced only to 2D, hence treated like darks)
+        elif category[i]==recipe.DARK:
             dark.append(int(expinfo['num'][i]))
-        # Internal flat
-        #   reduced only to 2D, hence treated like darks
-        elif (expinfo['exptype'][i]=='INTERNALFLAT') and (qachk['okay'][i]==True):
-            dark.append(int(expinfo['num'][i]))
-        # Quartz flat
-        elif (expinfo['exptype'][i]=='QUARTZFLAT') and (qachk['okay'][i]==True):
+        # Quartz flat and arc lamps
+        elif category[i]==recipe.CAL:
             cal.append(int(expinfo['num'][i]))
-            calpsfid = int(expinfo['num'][i])
-        # Arc lamps
-        elif (expinfo['exptype'][i]=='ARCLAMP') and (qachk['okay'][i]==True):
-            cal.append(int(expinfo['num'][i]))
-        # Sky frame
-        #   identify sky frames as object frames with 10<nread<13
-        #elif (expinfo['exptype'][i]=='OBJECT') and (expinfo['nread'][i]<13 and expinfo['nread'][i]>10) and (qachk['okay'][i]==True):
-        #elif ((expinfo['exptype'][i]=='SKYFLAT') or (expinfo['designid'][i]=='-999')) and (qachk['okay'][i]==True):
-        elif (((expinfo['exptype'][i]=='SKYFLAT') or (expinfo['designid'][i]=='-999')) and
-              (qachk['okay'][i]==True) and (expinfo['exptype'][i] not in caltypes)):
-            sky.append(int(expinfo['num'][i]))
-        # Plate era (as DR17 apmkplan.pro): short OBJECT exposures with
-        #   10<nread<15, taken after the first plate of the night, are sky frames
-        elif ((not fps) and (expinfo['exptype'][i]=='OBJECT') and
-              (expinfo['nread'][i]>10) and (expinfo['nread'][i]<15) and (qachk['okay'][i]==True)):
-            sky.append(int(expinfo['num'][i]))
-        # Object exposure, used to be >15
-        elif (expinfo['exptype'][i]=='OBJECT') and (expinfo['nread'][i]>13) and (qachk['okay'][i]==True):
-            exp.append(int(expinfo['num'][i]))
-            exppluggroup.append(expinfo['pluggroup'][i])
-        # Dome flat, dealt with above
-        elif (expinfo['exptype'][i]=='DOMEFLAT'):
-            pass
-        # FPI, dealt with above
-        elif (expinfo['exptype'][i]=='FPI'):
-            pass
-        else:
+            if expinfo['exptype'][i]=='QUARTZFLAT':
+                calpsfid = int(expinfo['num'][i])
+        elif category[i]==recipe.EXTRA:
             print('Unknown exposure: ',expinfo['num'][i],expinfo['exptype'][i],expinfo['nread'][i],' adding to extra plan file')
-            extra.append(int(expinfo['num'][i]))
-            
-        # End of this plate block
-        #  if plateid changed or last exposure
-        platechange = expinfo['plateid'][i] != expinfo['plateid'][np.minimum(i+1,nfiles-1)]
-        # We don't need a domeflat with each field visit in the SDSS-V FPS era since
-        #   we will use the domeflat lookup table
-        if (platechange or i==nfiles-1) and expinfo['plateid'][i]!='' and len(exp)>0 and (len(dome)>0 or fps):
-            # Object plate visit
-            if fps:
-                plate = expinfo['configid'][i]
-                try:
-                    plate = int(plate)
-                except:
-                    plate = 0
-            else:
-                plate = int(expinfo['plateid'][i])
 
-            # Get PSF calibration file
-            #  use quartz flats if possible, make sure they exist
-            # Try to use ones that exist
-            if len(psfquartz)>0 or len(psfdome)>0:
-                if len(psfquartz)>0:
-                    bestind = np.argsort(np.abs(np.array(psfquartz)-int(exp[0])))
-                    psf1 = int(psfquartz[bestind[0]])
-                elif len(psfdome)>0:
-                    bestind = np.argsort(np.abs(np.array(psfdome)-int(exp[0])))
-                    psf1 = int(psfdome[bestind[0]])
-            # No apPSF files exist, they'll need to be made
+    # Visits: object exposures grouped by plate/configuration, with their sky exposures
+    #   We don't need a domeflat with each field visit in the SDSS-V FPS era since
+    #   we will use the domeflat lookup table
+    visits,extra,unplanned = recipe.group_visits(expinfo,category,expinfo['pluggroup'],fps,len(dome))
+    for v in visits:
+        i = v.index
+        exp = v.ims
+        exppluggroup = [v.pluggroup]
+        sky = v.sky
+        plate = v.plate
+
+        # Get PSF calibration file
+        #  use quartz flats if possible, make sure they exist
+        # Try to use ones that exist
+        if len(psfquartz)>0 or len(psfdome)>0:
+            if len(psfquartz)>0:
+                bestind = np.argsort(np.abs(np.array(psfquartz)-int(exp[0])))
+                psf1 = int(psfquartz[bestind[0]])
+            elif len(psfdome)>0:
+                bestind = np.argsort(np.abs(np.array(psfdome)-int(exp[0])))
+                psf1 = int(psfdome[bestind[0]])
+        # No apPSF files exist, they'll need to be made
+        else:
+            if len(quartz)>0:
+                bestind = np.argsort(np.abs(np.array(quartz)-int(exp[0])))
+                psf1 = int(quartz[bestind[0]])
+            elif len(dome)>0:
+                bestind = np.argsort(np.abs(np.array(dome)-int(exp[0])))
+                psf1 = int(dome[bestind[0]])
             else:
-                if len(quartz)>0:
-                    bestind = np.argsort(np.abs(np.array(quartz)-int(exp[0])))
-                    psf1 = int(quartz[bestind[0]])
-                elif len(dome)>0:
-                    bestind = np.argsort(np.abs(np.array(dome)-int(exp[0])))
-                    psf1 = int(dome[bestind[0]])
-                else:
-                    psf1 = None
-            # Flux calibration file
-            # Use existing apFlux calibration file
-            if len(flux)>0:
+                psf1 = None
+        # Flux calibration file
+        # Use existing apFlux calibration file
+        if len(flux)>0:
+            # Use apFlux for this gang connector plugging
+            samegroup, = np.where(np.array(fluxpluggroup)==exppluggroup[0])
+            # Some apFlux for this plugging group
+            if len(samegroup)>0:
+                bestind = np.argsort(np.abs(np.array(flux)[samegroup]-int(exp[0])))
+                flux1 = int(np.array(flux)[samegroup][bestind[0]])
+            # No apFlux for this plugging, use closest apFlux
+            else:
+                logger.info('No apFlux for this gang connector plugging. Using closest apFlux')
+                bestind = np.argsort(np.abs(np.array(flux)-int(exp[0])))
+                flux1 = int(flux[bestind[0]])
+        # No apFlux calibration file exists yet, it'll need to be made
+        else:
+            # Use domeflat for flux calibration
+            if len(dome)>0:
                 # Use apFlux for this gang connector plugging
-                samegroup, = np.where(np.array(fluxpluggroup)==exppluggroup[0])
-                # Some apFlux for this plugging group
+                samegroup, = np.where(np.array(domepluggroup)==exppluggroup[0])
+                # Some dome for this plugging group
                 if len(samegroup)>0:
-                    bestind = np.argsort(np.abs(np.array(flux)[samegroup]-int(exp[0])))
-                    flux1 = int(np.array(flux)[samegroup][bestind[0]])
-                # No apFlux for this plugging, use closest apFlux
+                    bestind = np.argsort(np.abs(np.array(dome)[samegroup]-int(exp[0])))
+                    flux1 = int(np.array(dome)[samegroup][bestind[0]])
+                # No domeflat for this plugging, use closest domeflat
                 else:
-                    logger.info('No apFlux for this gang connector plugging. Using closest apFlux')
-                    bestind = np.argsort(np.abs(np.array(flux)-int(exp[0])))
-                    flux1 = int(flux[bestind[0]])
-            # No apFlux calibration file exists yet, it'll need to be made
+                    logger.info('No domeflat for this gang connector plugging. Using closest domeflat')
+                    bestind = np.argsort(np.abs(np.array(dome)-int(exp[0])))
+                    flux1 = int(dome[bestind[0]])
             else:
-                # Use domeflat for flux calibration
-                if len(dome)>0:
-                    # Use apFlux for this gang connector plugging
-                    samegroup, = np.where(np.array(domepluggroup)==exppluggroup[0])
-                    # Some dome for this plugging group
-                    if len(samegroup)>0:
-                        bestind = np.argsort(np.abs(np.array(dome)[samegroup]-int(exp[0])))
-                        flux1 = int(np.array(dome)[samegroup][bestind[0]])
-                    # No domeflat for this plugging, use closest domeflat
-                    else:
-                        logger.info('No domeflat for this gang connector plugging. Using closest domeflat')
-                        bestind = np.argsort(np.abs(np.array(dome)-int(exp[0])))
-                        flux1 = int(dome[bestind[0]])
+                flux1 = None
+        # Put everything together for this configuration/plate
+        if fps:
+            objplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
+                       'plate':plate, 'psfid':psf1, 'fluxid':flux1, 'ims':exp, 'fps':fps}
+            # FPS era: the model PSF
+            #   quartzflat PSFID is a "backup" 
+            objplan['modelpsf'] = True
+            if len(fpi)>0 and mjd>=59604:  # two-FPI fibers weren't used routinely until 59604
+                # Get closest FPI to this exposure
+                if len(fpi)>1:
+                    si = np.argsort(np.abs(np.array(fpi)-np.mean(np.array(exp))))
+                    objplan['fpi'] = str(fpi[si[0]])
                 else:
-                    flux1 = None
-            # Put everything together for this configuration/plate
-            if fps:
-                objplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
-                           'plate':plate, 'psfid':psf1, 'fluxid':flux1, 'ims':exp, 'fps':fps}
-                # Use PSF library during FPS era
-                #   quartzflat PSFID is a "backup" 
-                #objplan['psflibrary'] = 1  
-                objplan['modelpsf'] = True
-                if len(fpi)>0 and mjd>=59604:  # two-FPI fibers weren't used routinely until 59604
-                    # Get closest FPI to this exposure
-                    if len(fpi)>1:
-                        si = np.argsort(np.abs(np.array(fpi)-np.mean(np.array(exp))))
-                        objplan['fpi'] = str(fpi[si[0]])
-                    else:
-                        objplan['fpi'] = str(fpi[0])
-                objplan['configid'] = str(expinfo['configid'][i])
+                    objplan['fpi'] = str(fpi[0])
+            objplan['configid'] = str(expinfo['configid'][i])
+            objplan['designid'] = str(expinfo['designid'][i])
+            objplan['fieldid'] = str(expinfo['fieldid'][i])
+            #print('Setting force=True for now')
+            objplan['force'] = True
+        else:  # plates
+            objplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
+                       'plate':plate, 'psfid':psf1, 'fluxid':flux1, 'ims':exp, 'fps':fps}
+            if expinfo['designid'][i] != 'None':
                 objplan['designid'] = str(expinfo['designid'][i])
-                objplan['fieldid'] = str(expinfo['fieldid'][i])
-                #print('Setting force=True for now')
-                objplan['force'] = True
-            else:  # plates
-                objplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
-                           'plate':plate, 'psfid':psf1, 'fluxid':flux1, 'ims':exp, 'fps':fps}
-                if expinfo['designid'][i] != 'None':
-                    objplan['designid'] = str(expinfo['designid'][i])
-                if expinfo['fieldid'][i] != 'None':
-                    objplan['fieldid'] = str(expinfo['fieldid'][i])                
+            if expinfo['fieldid'][i] != 'None':
+                objplan['fieldid'] = str(expinfo['fieldid'][i])                
+        if waveid:
+            objplan['waveid'] = str(waveid)
+        out.append(objplan)
+        planfile = load.filename('Plan',plate=plate,field=expinfo['fieldid'][i],mjd=mjd)
+        planfiles.append(planfile)
+
+        # Sky exposures
+        #   use same cals as for object
+        if len(sky)>0:
+            skyplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
+                       'plate':plate, 'psfid':psf1, 'fluxid':flux1, 
+                       'ims':sky, 'fps':fps, 'sky':True}
+            if fps:
+                # FPS era: the model PSF
+                #   quartzflat PSFID is a "backup" 
+                skyplan['modelpsf'] = True
+                skyplan['configid'] = str(expinfo['configid'][i])
+                if skyplan['configid'] is None or str(skyplan['configid'])=='': skyplan['configid']='0'
+                skyplan['designid'] = str(expinfo['designid'][i])
+                if skyplan['designid'] is None or str(skyplan['designid'])=='': skyplan['designid']='0'
+                skyplan['fieldid'] = str(expinfo['fieldid'][i])
+                if skyplan['fieldid'] is None or str(skyplan['fieldid'])=='': skyplan['fieldid']='0'
+                
             if waveid:
-                objplan['waveid'] = str(waveid)
-            out.append(objplan)
-            planfile = load.filename('Plan',plate=plate,field=expinfo['fieldid'][i],mjd=mjd)
-            planfiles.append(planfile)
-            exp = []
+                skyplan['waveid'] = str(waveid)
+            out.append(skyplan)
+            skyplanfile = planfile.replace('.yaml','sky.yaml')
+            planfiles.append(skyplanfile)
 
-            # Sky exposures
-            #   use same cals as for object
-            if len(sky)>0:
-                skyplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
-                           'plate':plate, 'psfid':psf1, 'fluxid':flux1, 
-                           'ims':sky, 'fps':fps, 'sky':True}
-                if fps:
-                    # Use PSF library during FPS era
-                    #   quartzflat PSFID is a "backup" 
-                    #skyplan['psflibrary'] = 1  
-                    skyplan['modelpsf'] = True
-                    skyplan['configid'] = str(expinfo['configid'][i])
-                    if skyplan['configid'] is None or str(skyplan['configid'])=='': skyplan['configid']='0'
-                    skyplan['designid'] = str(expinfo['designid'][i])
-                    if skyplan['designid'] is None or str(skyplan['designid'])=='': skyplan['designid']='0'
-                    skyplan['fieldid'] = str(expinfo['fieldid'][i])
-                    if skyplan['fieldid'] is None or str(skyplan['fieldid'])=='': skyplan['fieldid']='0'
-                    
-                if waveid:
-                    skyplan['waveid'] = str(waveid)
-                out.append(skyplan)
-                skyplanfile = planfile.replace('.yaml','sky.yaml')
-                planfiles.append(skyplanfile)
-                sky = []
-
+    i = nfiles-1   # the dark, cal and extra plans use the last exposure's IDs
     # Some object exposures not used in visit plan files
-    if len(exp)>0:
-        logger.info(str(len(exp))+' unused object exposures in visit plan files.  Adding them to ExtraPlan')
-        extra += exp
-        exp = []
+    nleft = int(np.sum([category[list(expinfo['num']).index(e)]==recipe.OBJECT for e in extra]))
+    if nleft>0:
+        logger.info(str(nleft)+' unused object exposures in visit plan files.  Adding them to ExtraPlan')
     # Some domeflat exposures not used in visit plan files
     #if len(dome)>0 and len(dome)>len(domeused):
     #    # add unused dome flats to ExtraPlan
@@ -1258,9 +1192,8 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         darkplan = {'apred':str(apred), 'telescope':str(load.telescope), 'mjd':int(mjd),
                     'plate':0, 'psfid':0, 'fluxid':0, 'ims':dark, 'fps':fps, 'dark':True}
         if fps:
-            # Use PSF library during FPS era
+            # FPS era: the model PSF
             #   quartzflat PSFID is a "backup" 
-            #darkplan['psflibrary'] = 1  
             darkplan['modelpsf'] = True
             darkplan['configid'] = str(expinfo['configid'][i])
             if darkplan['configid'] is None or str(darkplan['configid'])=='': darkplan['configid']='0'
@@ -1288,9 +1221,8 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         if waveid:
             calplan['waveid'] = str(waveid)
         if fps:
-            # Use PSF library during FPS era
+            # FPS era: the model PSF
             #   quartzflat PSFID is a "backup" 
-            #calplan['psflibrary'] = 1  
             calplan['modelpsf'] = True
             calplan['configid'] = str(expinfo['configid'][i])
             if calplan['configid'] is None or str(calplan['configid'])=='': calplan['configid']='0'
@@ -1327,7 +1259,7 @@ def make_mjd5_yaml(mjd,apred,telescope,clobber=False,logger=None):
         if waveid:
             extraplan['waveid'] = str(waveid)
         if fps:
-            # Use PSF library during FPS era
+            # FPS era: the model PSF
             #   quartzflat PSFID is a "backup"
             # We have switched to using modelpsf as the default
             extraplan['modelpsf'] = True

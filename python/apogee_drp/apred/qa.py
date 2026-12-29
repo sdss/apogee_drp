@@ -179,6 +179,28 @@ def apqaALL(mjdstart='59146', observatory='apo', apred='daily', makeplatesum=Tru
 
 ###################################################################################################
 '''APQAMJD: Wrapper for running apqa for all plates on an mjd '''
+def cal_dark_exposures(load, mjd):
+    """ The night's cal and dark exposures (what the apCalPlan and apDarkPlan
+    listed: categories 'cal' and 'dark' of plan/recipe.classify), from the
+    night's recipe record (exposures/<inst>/<mjd>/logs/apRecipe-<mjd>.yaml).
+
+    Returns (cal, dark) lists of exposure numbers, or (None, None) if there
+    is no recipe record.
+    """
+    import yaml
+    from ..plan import stage2d
+    filename = stage2d.recipe_file(load, mjd)
+    if not os.path.exists(filename):
+        return None, None
+    with open(filename) as f:
+        record = yaml.safe_load(f) or {}
+    part = record.get('calib1d') or record.get('2d') or {}
+    recipes = part.get('recipes', [])
+    cal = sorted(int(r['num']) for r in recipes if r.get('category') == 'cal')
+    dark = sorted(int(r['num']) for r in recipes if r.get('category') == 'dark')
+    return cal, dark
+
+
 def apqaMJD(mjd='59146', observatory='apo', apred='daily', makeplatesum=True, makeobshtml=True,
             makeobsplots=True, makevishtml=True, makestarhtml=False, makevisplots=True, 
             makestarplots=False, makemasterqa=True, makenightqa=True, makeqafits=True, 
@@ -228,6 +250,26 @@ def apqaMJD(mjd='59146', observatory='apo', apred='daily', makeplatesum=True, ma
     planstr = plan.load(planfile, np=True)
     try: fpinum = int(planstr['fpi'])
     except: fpinum = 0
+
+    # No cal or dark plans (the new driver, design decision 19): the same
+    #   exposure lists from the night's recipe record
+    calims, darkims = None, None
+    if ncalplans == 0 and ndarkplans == 0:
+        calims, darkims = cal_dark_exposures(load, mjd)
+        if calims is not None:
+            print('No cal or dark plans: ' + str(len(calims)) + ' cal and ' + str(len(darkims))
+                  + ' dark exposures from the recipe record')
+
+    if makeqafits is True and calims is not None:
+        if len(calims) > 0:
+            all_ims = np.array(calims)
+            all_types = np.full(len(all_ims), 'cal')
+            if fpinum != 0:
+                all_ims = np.append(all_ims, fpinum)
+                all_types = np.append(all_types, 'fpi')
+            x = makeCalFits(load=load, ims=all_ims, types=all_types, mjd=mjd, instrument=instrument, clobber=clobber)
+        if len(darkims) > 0:
+            x = makeDarkFits(load=load, ims=np.array(darkims), mjd=mjd, instrument=instrument, clobber=clobber)
 
     if makeqafits is True:
         # Run apqa on the cal  plans

@@ -32,7 +32,7 @@ separate calibration subsystem.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 import getpass
 import os
@@ -1162,6 +1162,7 @@ def process_array(
     littrow: np.ndarray | None = None,
     persistence_mask: np.ndarray | None = None,
     persistence_model: np.ndarray | None = None,
+    persistence_trap: tuple | None = None,
     saturation_level: float = 65_000.0,
     fix_cosmic_rays: bool = True,
     detect_cosmic_rays: bool = True,
@@ -1202,6 +1203,13 @@ def process_array(
     persistence subtraction, and flat-fielding. With ``verbose=True``, major
     stages are timestamped. The returned FITS header records the UTC processing
     start in ``AP3DTIME`` and elapsed seconds in ``AP3DSEC``.
+
+    Persistence can be removed two ways.  ``persistence_trap`` = (TrapModel,
+    amplitudes), from the exposure's apPersistModel and apTrapState (see
+    :func:`read_persistence_trap`), subtracts the trap model's charge from
+    every read after the dark, before the ramp fit.  ``persistence_model``
+    is a 2-D image subtracted after the fit (the older interface).  The
+    total removed is written to the ap2D's persistence HDU either way.
     """
 
     processing_started = perf_counter()
@@ -1300,6 +1308,22 @@ def process_array(
         cube[:, :, :science_nx] -= dark_cube[:nread]
     else:
         dark_cube = None
+    # Persistence from the trap model (apTrapState + apPersistModel): the
+    # charge the traps release by each read, subtracted read by read before
+    # the ramp fit (it decays during the exposure, so it is not a constant
+    # rate).  Its total over the exposure is kept for the output HDU and
+    # the Poisson variance.
+    persist_total = None
+    if persistence_trap is not None:
+        from .cal import persisttrap
+        trap_model, amplitudes = persistence_trap
+        if verbose:
+            _log(f"Subtracting trap-model persistence ({trap_model.npix} pixels)")
+        charge = persisttrap.read_model(amplitudes, trap_model, nread,
+                                        persisttrap.READTIME)
+        cube[:, trap_model.yy, trap_model.xx] -= charge
+        persist_total = np.zeros((2048, 2048), np.float32)
+        persist_total[trap_model.yy, trap_model.xx] = charge[-1]
 
     ny, nx = cube.shape[1:]
     sat_info = np.zeros((ny, nx, 3), dtype=np.int32)
@@ -1428,6 +1452,10 @@ def process_array(
         if pmodel.shape != image.shape:
             raise ValueError("persistence_model must match the 2-D science image")
         image -= pmodel
+    if persist_total is not None:
+        # Already subtracted read by read: only recorded and used in the
+        # variance below.
+        pmodel = persist_total if pmodel is None else pmodel + persist_total
 
     # ap3dproc.pro: "x > 0" floors and "varim*(1-m) + m*99999999." masking.
     # Both keep IDL's NaN behaviour: NaN > 0 is 0 (np.fmax), and a NaN
@@ -1675,6 +1703,28 @@ def load_raw_ramp(
             temporary_file.unlink()
 
             
+def read_persistence_trap(trap_state, persist_model):
+    """(TrapModel, amplitudes) for ``process_array(persistence_trap=...)``.
+
+    ``trap_state`` is the exposure's apTrapState file and
+    ``persist_model`` the apPersistModel it was made with (checked against
+    the state's PMODEL card when the model file has its ID in its name).
+    """
+    from .. import datamodel as dm
+    from .cal import persisttrap
+    state = dm.read_files("TrapState", str(trap_state))
+    model = persisttrap.model_from_file(dm.read_files("PersistModel", str(persist_model)))
+    amplitudes = np.asarray(state.amplitudes, np.float32)
+    if amplitudes.shape != (len(model.taus), model.npix):
+        raise ValueError(f"{trap_state}: amplitudes {amplitudes.shape} do not match "
+                         f"{persist_model} ({len(model.taus)} families, {model.npix} pixels)")
+    pmid = state.header.get("PMODEL")
+    if pmid is not None and f"-{int(pmid)}." not in Path(str(persist_model)).name:
+        raise ValueError(f"{trap_state} was made with apPersistModel {pmid}, "
+                         f"not {persist_model}")
+    return model, amplitudes
+
+
 def process_cube(
     filename: str | Path,
     *,
@@ -1910,13 +1960,20 @@ def process_file(
     flat: str | Path | None = None,
     littrow: str | Path | None = None,
     persistence_mask: str | Path | None = None,
+    trap_state: str | Path | None = None,
+    persist_model: str | Path | None = None,
     overwrite: bool = False,
     max_read: int | None = None,
     verbose: bool = False,
     debug: bool = False,
+    header_cards: Callable[[ProcessResult], Mapping[str, Any]] | None = None,
     **options: Any,
 ) -> ProcessResult:
     """Reduce a raw APOGEE ramp and write an ``ap2D`` FITS product.
+
+    ``trap_state`` (the exposure's apTrapState) and ``persist_model`` (its
+    apPersistModel), given together, turn on the trap-model persistence
+    correction (see :func:`process_array`).
 
     This orchestration entry point loads calibrations, decompresses APZ input
     with :mod:`apogee_drp.utils.apzip`, reduces the resulting 3-D FITS ramp,
@@ -1927,6 +1984,11 @@ def process_file(
     With ``verbose=True``, messages contain UTC timestamps and cumulative
     elapsed times. The final time includes calibration I/O, APZ decompression,
     numerical processing, and output writing.
+
+    ``header_cards``, if given, is called with the reduced result before it
+    is written; the cards it returns (keyword -> value or (value, comment))
+    are added to the primary header. The nightly ``ap3d`` uses it to write
+    the exposure QA check (``QAMASK``, ``QAFLUX``) into the chip-b header.
     """
 
     started = perf_counter()
@@ -1944,12 +2006,18 @@ def process_file(
             ("flat", flat),
             ("Littrow", littrow),
             ("persistence mask", persistence_mask),
+            ("trap state", trap_state),
+            ("persistence trap model", persist_model),
         ):
             if value is not None:
                 _log(f"Using {label}: {value}", started)
     calibrations = read_calibrations(detector=detector,bpm=bpm,
                                      dark=dark,flat=flat,littrow=littrow,
                                      persistence_mask=persistence_mask)
+    if (trap_state is None) != (persist_model is None):
+        raise ValueError("trap_state and persist_model must be given together")
+    if trap_state is not None:
+        calibrations["persistence_trap"] = read_persistence_trap(trap_state, persist_model)
     if "refcorr_coupling" in options:
         # an explicit coupling overrides the detector file's
         calibrations.pop("refcorr_coupling", None)
@@ -1994,6 +2062,16 @@ def process_file(
                            nfowler=int(options.get("nfowler", 10)),
                            fix_cosmic_rays=bool(options.get("fix_cosmic_rays", True)),
                            fix_saturation=bool(options.get("fix_saturation", True)))
+    if trap_state is not None:
+        result.header["TRAPFILE"] = (os.path.basename(str(trap_state)), "apTrapState file")
+        result.header["PMODFILE"] = (os.path.basename(str(persist_model)),
+                                     "apPersistModel file")
+        result.header.add_history("AP3D: persistence removed read by read (trap model)")
+    # The settings used (no comment: the card is near 80 characters)
+    result.header["AP3DSET"] = Settings3D.from_options(options).as_card()
+    if header_cards is not None:
+        for keyword, value in header_cards(result).items():
+            result.header[keyword] = value
     if verbose:
         _log(f"Writing ap2D product: {output}", started)
     write_ap2d(output, result, overwrite=overwrite)
@@ -2026,6 +2104,27 @@ def _per_chip_values(
     return dict(zip(chips, values))
 
 
+def _trap_files(load, persistmodelid, number, chip, mjd=None):
+    """apTrapState and apPersistModel files for one exposure and chip.
+
+    Returns ({}, None) when there is no trap model for this chip (no ID,
+    no apPersistModel file for the chip -- only chips with persistence have
+    one -- or an old IDL-format file without PMODEL = 'TRAP').  Otherwise ({"trap_state": ..., "persist_model": ...}, missing),
+    where ``missing`` is the apTrapState file if the nightly history step
+    (makehist) has not made it, else None.
+    """
+    if persistmodelid is None or int(persistmodelid) <= 0:
+        return {}, None
+    model = load.filename("PersistModel", mjd=int(persistmodelid), chip=chip)
+    if not Path(model).exists():
+        return {}, None
+    if str(fits.getheader(model).get("PMODEL", "")).strip().upper() != "TRAP":
+        return {}, None  # an old IDL-format apPersistModel: not used
+    state = load.filename("TrapState", num=int(number), mjd=mjd, chip=chip)
+    files = {"trap_state": state, "persist_model": model}
+    return files, (None if Path(state).exists() else state)
+
+
 def process_exposures(
     exposures: int | Sequence[int] | np.ndarray,
     *,
@@ -2036,11 +2135,15 @@ def process_exposures(
     bpmid: int | None = None,
     littrowid: int | None = None,
     persistid: int | None = None,
+    persistmodelid: int | None = None,
     chips: Sequence[str] = ("a", "b", "c"),
     maxread: int | Sequence[int] | Mapping[str, int] | None = None,
     overwrite: bool = False,
     verbose: bool = False,
     continue_on_error: bool = False,
+    outdir: str | Path | None = None,
+    settings: Settings3D | None = None,
+    mjd: int | str | None = None,
     **process_options: Any,
 ) -> list[ExposureProcessRecord]:
     """Process one or more APOGEE exposures across detector chips.
@@ -2048,7 +2151,18 @@ def process_exposures(
     This is the reusable orchestration layer between process_file() and the
     plan-driven ap3d(). Calibration identifiers are resolved through the
     supplied ApLoad instance. Existing ap2D files are skipped unless
-    overwrite is true.
+    overwrite is true. With ``outdir`` the ap2D files are written there
+    (same names) instead of the exposures directory, e.g. a builder's
+    work directory.
+
+    ``settings`` (:class:`Settings3D`) says how the ramps are processed; it
+    defaults to ``Settings3D()`` (:func:`process_array`'s defaults). Loose
+    ``process_options`` (``detect_cosmic_rays=False``, ...) are applied on
+    top of it, as before. ``mjd`` is the night of the raw files when it is
+    not the one ApLoad computes from the exposure number.
+    With ``persistmodelid``, chips that have that apPersistModel get the
+    trap-model persistence correction, which needs each exposure's
+    apTrapState (from makehist).
     """
     numbers = [int(value) for value in np.atleast_1d(exposures)]
     if not numbers:
@@ -2064,6 +2178,7 @@ def process_exposures(
         raise ValueError("chips cannot contain duplicates")
 
     maxreads = _per_chip_values(maxread, chips, label="maxread")
+    process_options = dict((settings or Settings3D()).options(), **process_options)
     calibration_ids = {
         "detector": ("Detector", detectorid),
         "dark": ("Dark", darkid),
@@ -2093,8 +2208,11 @@ def process_exposures(
     for number in numbers:
         for chip in chips:
             started = perf_counter()
-            raw_file = str(load.filename("R", num=number, chip=chip))
-            output_file = str(load.filename("2D", num=number, chip=chip))
+            night = {} if mjd is None else {"mjd": str(mjd)}
+            raw_file = str(load.filename("R", num=number, chip=chip, **night))
+            output_file = str(load.filename("2D", num=number, chip=chip, **night))
+            if outdir is not None:
+                output_file = str(Path(outdir) / Path(output_file).name)
 
             if Path(output_file).exists() and not overwrite:
                 records.append(ExposureProcessRecord(
@@ -2105,6 +2223,12 @@ def process_exposures(
 
             Path(output_file).parent.mkdir(parents=True, exist_ok=True)
             try:
+                trap_files, missing = _trap_files(
+                    load, persistmodelid, number, chip,
+                    mjd=None if mjd is None else int(mjd))
+                if missing is not None:
+                    raise FileNotFoundError(
+                        f"{missing} is missing: run makehist for this night first")
                 process_file(
                     raw_file,
                     output_file,
@@ -2112,6 +2236,7 @@ def process_exposures(
                     max_read=maxreads[chip],
                     verbose=verbose,
                     **calibration_files[chip],
+                    **trap_files,
                     **process_options,
                 )
             except Exception as exc:
@@ -2199,6 +2324,84 @@ def _chip_filename(base: str | Path, root: str, chip: str) -> str:
     return str(path.with_name(path.name.replace(marker, f"{root}-{chip}-", 1)))
 
 
+@dataclass(frozen=True)
+class Settings3D:
+    """How a raw ramp is turned into an ap2D: the one place for the 3D settings.
+
+    The field defaults are :func:`process_array`'s. :func:`default_settings`
+    gives the settings of the nightly ``3d`` step for each exposure type;
+    builders start from those and state what they change with
+    :meth:`replace`. The calibration files (detector, dark, flat, ...) and
+    ``max_read`` are not settings: they are passed with the exposures.
+    ``as_card()`` is written to the ap2D header as ``AP3DSET``.
+    """
+
+    detect_cosmic_rays: bool = True
+    fix_cosmic_rays: bool = True
+    up_the_ramp: bool = False
+    nfowler: int = 10
+    use_reference: bool = False
+    linearity_mode: str = "idl"
+    fix_saturation: bool = True
+    fix_three_read_saturation: bool = False
+    iterative_cosmic_rays: bool = False
+    q3fix: bool = False
+
+    # Short names for the header card, in field order
+    _CARD = {"detect_cosmic_rays": "crd", "fix_cosmic_rays": "crf",
+             "up_the_ramp": "utr", "nfowler": "nfs", "use_reference": "ref",
+             "linearity_mode": "lin", "fix_saturation": "sat",
+             "fix_three_read_saturation": "sat3",
+             "iterative_cosmic_rays": "criter", "q3fix": "q3fix"}
+
+    def replace(self, **changes: Any) -> "Settings3D":
+        """A copy with ``changes`` applied (unknown names raise TypeError)."""
+        return replace(self, **changes)
+
+    def options(self) -> dict[str, Any]:
+        """The settings as keyword arguments of :func:`process_file`."""
+        return asdict(self)
+
+    @classmethod
+    def from_options(cls, options: Mapping[str, Any]) -> "Settings3D":
+        """The settings named in ``options``; the rest at their defaults."""
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in options.items() if k in names})
+
+    def as_card(self) -> str:
+        """Compact text for the ``AP3DSET`` header card."""
+        def text(value):
+            return str(int(value)) if isinstance(value, bool) else str(value)
+        return " ".join(f"{self._CARD[f.name]}={text(getattr(self, f.name))}"
+                        for f in fields(self))
+
+
+def default_settings(exptype: str, *, single_plate: bool = False,
+                     use_reference: bool = True) -> Settings3D:
+    """The nightly ``3d`` step's settings for an exposure type.
+
+    These are IDL ``ap3d.pro``'s per-flavor choices (:func:`_flavor_options`)
+    with its reference-output subtraction (``usereference``, plan default 1)
+    and the IDL linearity. ``exptype`` is the plan flavor: psf, lamp, wave,
+    object or flux. The nightly ``3d`` step uses only 'object' and 'psf'
+    (:func:`nightly_flavor`: dome flats are 'psf', everything else 'object');
+    the other flavors are those of full plan files (IDL ``ap3d.pro``).
+    """
+    settings = Settings3D(**_flavor_options(exptype, single_plate=single_plate))
+    return settings.replace(use_reference=bool(use_reference), linearity_mode="idl")
+
+
+def nightly_flavor(exptype: str) -> str:
+    """The plan flavor the nightly ``3d`` step gives an exposure type.
+
+    ``ap3d --num`` writes a one-exposure plan (``mkplan(ap3d=True)``,
+    ``mkplan.py:808``) whose flavor is 'object' for every exposure except
+    dome flats ('psf'). So nightly, arcs, quartz flats and FPIs are
+    up-the-ramp with cosmic rays, and only dome flats are CDS (Fowler 1).
+    """
+    return "psf" if str(exptype).strip().lower() == "domeflat" else "object"
+
+
 def _flavor_options(flavor: str, *, single_plate: bool = False) -> dict[str, Any]:
     """Return the legacy ``ap3d.pro`` processing choices for an exposure."""
 
@@ -2239,19 +2442,53 @@ def _flavor_options(flavor: str, *, single_plate: bool = False) -> dict[str, Any
     raise ValueError(f"Unsupported AP3D exposure flavor {flavor!r}")
 
 
+def _qa_header_hook(
+    number: int,
+    apred: str,
+    telescope: str,
+    verbose: bool = False,
+) -> Callable[[ProcessResult], dict[str, Any]]:
+    """Return a ``header_cards`` hook that runs the exposure QA check.
+
+    The check (:func:`apogee_drp.plan.check.check_exposure`) uses the chip-b
+    flux image as it is written (float32, non-finite values set to zero), so
+    the result equals the check run later on the file. A failure is logged
+    and writes no cards; the 3d driver's gather then runs the check on the
+    file.
+    """
+
+    def hook(result: ProcessResult) -> dict[str, Any]:
+        try:
+            from apogee_drp.plan import check
+
+            image = np.nan_to_num(result.flux, nan=0.0, posinf=0.0,
+                                  neginf=0.0).astype(np.float32)
+            out = check.check_exposure(number, apred, telescope, im=image,
+                                       head=result.header)
+            if out["mask"] is None:
+                if verbose:
+                    _log(f"QA check: exposure type {out['exptype']!r} not known")
+                return {}
+            if verbose:
+                _log(f"QA check: QAMASK={out['mask']} QAFLUX={out['flux']}")
+            return check.qa_header_cards(out["mask"], out["flux"])
+        except Exception as exc:  # the QA check must not fail ap3d
+            _log(f"QA check failed for {number:08d}: {exc}")
+            return {}
+
+    return hook
+
+
 def ap3d(
     planfiles: str | Path | Sequence[str | Path],
     *,
     verbose: bool = False,
     debug: bool = False,
     clobber: bool = False,
-    calclobber: bool = False,
-    unlock: bool = False,
-    make_calibrations: bool = False,
     continue_on_error: bool = False,
     plan_loader: Callable[..., Mapping[str, Any]] | None = None,
     load_factory: Callable[..., Any] | None = None,
-    calibration_builder: Callable[..., Any] | None = None,
+    qa: bool = True,
     **process_options: Any,
 ) -> list[PlanProcessRecord]:
     """Process all exposures and detector chips in APOGEE plan files.
@@ -2262,10 +2499,10 @@ def ap3d(
     options for each exposure flavor, applies chip-specific calibrations, and
     calls :func:`process_file`.
 
-    Calibration creation is optional because it belongs to the separate
-    ``makecal`` subsystem. Set ``make_calibrations=True`` to invoke it before
-    processing. The injectable loader/factory/builder arguments support unit
-    tests and alternate orchestration environments.
+    The calibrations must exist: they are built by the ``cal`` step
+    (master calibrations, ``mkmastercals``), not here. The injectable
+    loader/factory arguments support unit tests and alternate orchestration
+    environments.
 
     Parameters
     ----------
@@ -2273,16 +2510,12 @@ def ap3d(
         One plan filename or a sequence of ``.par``/``.yaml`` plan files.
     clobber
         Replace existing ap2D products.
-    calclobber
-        Allow the calibration builder to replace existing calibrations.
-    unlock
-        Forward the unlock request to calibration creation.
-    make_calibrations
-        Build required detector, BPM, dark, flat, Littrow, and persistence
-        products before reducing exposures.
     continue_on_error
         Record failed chips and continue. By default, the first failure is
         raised immediately.
+    qa
+        Run the exposure QA check on chip b and write ``QAMASK``/``QAFLUX``
+        into its ap2D header (default True).
     process_options
         Explicit numerical options forwarded to :func:`process_file`; these
         override the flavor defaults and plan settings.
@@ -2309,11 +2542,6 @@ def ap3d(
             plan_loader = _plan.load
         if load_factory is None:
             load_factory = _apload.ApLoad
-    if make_calibrations and calibration_builder is None:
-        from apogee_drp.apred.makecal import makecal
-
-        calibration_builder = makecal
-
     records: list[PlanProcessRecord] = []
     overall_started = perf_counter()
     if verbose:
@@ -2346,16 +2574,6 @@ def ap3d(
             "littrow": _calibration_id(plan_data, "littrowid"),
             "persistence_mask": _calibration_id(plan_data, "persistid"),
         }
-        if make_calibrations:
-            cal_types = {"detector": "det","bpm": "bpm","dark": "dark",
-                         "flat": "flat","littrow": "littrow",
-                         "persistence_mask": "persist"}
-            for name, cal_id in cal_ids.items():
-                if cal_id is not None:
-                    calibration_builder(cal_id,cal_types[name],
-                        load=load,clobber=calclobber,
-                        unlock=unlock,verbose=verbose)
-
         cal_roots = {"detector": "Detector","bpm": "BPM","dark": "Dark",
                      "flat": "Flat","littrow": "Littrow",
                      "persistence_mask": "Persist"}
@@ -2381,9 +2599,8 @@ def ap3d(
             flavor = str(
                 _plan_scalar(_record_value(exposure, "flavor"), "")
             ).strip().lower()
-            settings = _flavor_options(flavor, single_plate=plan_plate_type == "single")
-            settings.update({"linearity_mode": "idl",
-                             "use_reference": plan_reference})
+            settings = default_settings(flavor, single_plate=plan_plate_type == "single",
+                                        use_reference=plan_reference).options()
             if plan_max_read is not None:
                 settings["max_read"] = int(plan_max_read)
             settings.update(process_options)
@@ -2421,6 +2638,12 @@ def ap3d(
                     for path in calibration_files.values()
                     if path is not None and not Path(path).exists()
                 ]
+                # Trap-model persistence: only chips with an apPersistModel;
+                # their apTrapState comes from makehist, run before ap3d.
+                trap_files, trap_missing = _trap_files(
+                    load, _calibration_id(plan_data, "persistmodelid"), number, chip, mjd=mjd)
+                if trap_missing is not None:
+                    missing.append(trap_missing)
                 if not Path(raw_file).exists():
                     missing.insert(0, raw_file)
                 if missing:
@@ -2442,10 +2665,13 @@ def ap3d(
                     and (plan_q3fix or 56_930 < mjd < 57_600)
                 )
                 max_read = chip_settings.pop("max_read", None)
+                hook = (_qa_header_hook(number, apred, telescope, verbose)
+                        if qa and chip == "b" else None)
                 try:
                     process_file(raw_file,output_file,overwrite=clobber,
                                  max_read=max_read,verbose=verbose,
-                                 debug=debug,**calibration_files,**chip_settings)
+                                 debug=debug,header_cards=hook,
+                                 **calibration_files,**trap_files,**chip_settings)
                     if verbose:
                         _log(" ")
                 except Exception as exc:

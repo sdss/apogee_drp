@@ -95,6 +95,9 @@ class VisitResult:
         True if the apPlate files existed and were reused.
     errors : list of str
         One message per failed exposure.
+    shift : dict
+        The wavelength shifts of the combined exposures
+        (:func:`shift_summary`).
     """
 
     planfile: str
@@ -104,6 +107,60 @@ class VisitResult:
     failed_frames: int = 0
     skipped_plate_reduction: bool = False
     errors: list[str] = field(default_factory=list)
+    shift: dict = field(default_factory=dict)
+
+
+# A visit mixing FPI- and sky-shifted exposures is flagged (MIXSHIFT) when
+# an FPI exposure's FPI - sky difference exceeds this (km/s, design section
+# 4.7).  Survey of 10 FPS nights (2026-12-28, 404 exposures): FPI - sky is
+# +0.11 (APO) / -0.13 (LCO) km/s median, 95% within 0.20, max 0.30.
+# Provisional, for review.
+FPISKY_MIXED_MAX = 0.3
+
+
+def shift_summary(headers: list, threshold: float = FPISKY_MIXED_MAX) -> dict:
+    """The wavelength shifts of a visit's exposures, from their headers.
+
+    Parameters
+    ----------
+    headers : list of fits.Header (or dict)
+        One per exposure (WSHIFT, and FPISKY on FPI-shifted exposures).
+    threshold : float, optional
+        Largest |FPI - sky| (km/s) at which a mixed visit is not flagged.
+
+    Returns
+    -------
+    dict
+        nfpi, nsky, nnone : exposures per shift method;
+        fpiskymax : the largest |FPISKY| of the FPI exposures (None if none
+        was measured); mixed : both FPI and sky exposures; flagged : mixed,
+        and fpiskymax above the threshold or not measured.
+    """
+    used = [str(h.get("WSHIFT", "") or "").strip().lower() for h in headers]
+    nfpi, nsky = used.count("fpi"), used.count("sky")
+    vals = []
+    for u, h in zip(used, headers):
+        if u == "fpi" and h.get("FPISKY") is not None:
+            try:
+                vals.append(abs(float(h.get("FPISKY"))))
+            except (TypeError, ValueError):
+                pass
+    fpiskymax = max(vals) if vals else None
+    mixed = nfpi > 0 and nsky > 0
+    flagged = mixed and (fpiskymax is None or fpiskymax > threshold)
+    return {"nfpi": nfpi, "nsky": nsky, "nnone": len(used) - nfpi - nsky,
+            "fpiskymax": fpiskymax, "mixed": mixed, "flagged": flagged}
+
+
+def add_shift_cards(frame: Frame, summary: dict) -> None:
+    """The shift summary as header cards of the combined visit frame."""
+    frame.add_header("NSHFTFPI", summary["nfpi"], "exposures with the FPI wavelength shift")
+    frame.add_header("NSHFTSKY", summary["nsky"], "exposures with the sky-line shift")
+    if summary["fpiskymax"] is not None:
+        frame.add_header("FPISKYMX", round(summary["fpiskymax"], 5),
+                         "largest |FPI - sky| of the FPI exposures, km/s")
+    frame.add_header("MIXSHIFT", bool(summary["flagged"]),
+                     "FPI and sky shifts mixed, FPI - sky large or unknown")
 
 
 @dataclass
@@ -521,6 +578,13 @@ def ap1dvisit(
         if pairs is None and not nodither:
             raise PlanFailure("no dither pairs")
         final = flux_calibrate(combined, plugmap)
+        # 4.7: which shifts the exposures used; flag a visit that mixes
+        #   FPI and sky when the two disagree
+        result.shift = shift_summary([f.chipa.header for f in allframes])
+        add_shift_cards(final, result.shift)
+        if result.shift["flagged"]:
+            log.warning("visit mixes FPI (%d) and sky (%d) shifts, |FPI - sky| max %s km/s",
+                        result.shift["nfpi"], result.shift["nsky"], result.shift["fpiskymax"])
         products = write_visit_products(
             final, plugmap, shifts, pairs,
             plate_files=visit.plate_files,

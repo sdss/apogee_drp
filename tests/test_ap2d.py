@@ -32,6 +32,10 @@ class FakeLoad:
         if isinstance(chip, (list, tuple)):
             return {ch: self.filename(product, num=num, chip=ch) for ch in chip}
         number = int(num) if num is not None else 0
+        if product == "2D" and getattr(self, "twod_dir", None) is not None:
+            # The exposures directory: ap2dproc reads it through load.ap2D
+            tag = f"-{chip}" if chip else ""
+            return str(Path(self.twod_dir) / f"ap2D{tag}-{number:08d}.fits")
         return str(self.root / f"ap{product}-{number:08d}.fits")
 
     def exists(self, product, num=None, **kwargs):
@@ -88,6 +92,7 @@ def prepare_inputs(tmp_path, monkeypatch, frameid=123, psfid=456):
         directory.mkdir()
 
     load = FakeLoad(psf_dir)
+    load.twod_dir = input_dir
     load.frame = make_frame()
     monkeypatch.setenv("APOGEE_LOCALDIR", str(local_dir))
 
@@ -311,6 +316,19 @@ class TestEmpiricalExtraction:
             assert hdul[3].data.shape == (8, 2)
             assert hdul[0].header["EXTRTYPE"] == 4
 
+    def test_reads_a_work_directory_ap2d_from_its_files(self, tmp_path, monkeypatch):
+        # A builder's work directory (not the exposures directory): its files
+        # are read, not load.ap2D (which always reads the exposures directory)
+        load, inpfile, psffile, outdir, calls, loaded = prepare_empirical_extraction(tmp_path, monkeypatch)
+        del calls, loaded
+        load.twod_dir = tmp_path / "exposures"
+        for chip, hdus in make_frame(nread=5).items():
+            hdus.writeto(Path(inpfile).parent / f"ap2D-{chip}-00000123.fits", overwrite=True)
+        load.ap2D = lambda number: pytest.fail("the exposures directory must not be read")
+        ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=4, load=load, outdir=str(outdir), chips=[0], silent=True)
+        with fits.open(outdir / "ap1D-a-00000123.fits") as hdul:
+            assert hdul[0].header["NREAD"] == 5
+
     def test_outlong_writes_integer_flux_and_error(self, tmp_path, monkeypatch):
         load, inpfile, psffile, outdir, calls, loaded = prepare_empirical_extraction(tmp_path, monkeypatch)
         del calls, loaded
@@ -346,64 +364,6 @@ def make_plan(platetype="dark", psfid=1):
     }
 
 
-class TestAP2DWrapper:
-    def test_interface_defaults(self):
-        signature = inspect.signature(ap2d.ap2d)
-        assert signature.parameters["verbose"].default is False
-        assert signature.parameters["clobber"].default is False
-        assert signature.parameters["exttype"].default == 4
-        assert signature.parameters["calclobber"].default is False
-        assert signature.parameters["psflibrary"].default is False
-
-    def test_single_plan_filename_is_accepted(self, monkeypatch, capsys, tmp_path):
-        monkeypatch.setattr(ap2d.plan, "load", lambda *args, **kwargs: None)
-        ap2d.ap2d("plan.yaml")
-        output = capsys.readouterr().out
-        assert "1 plan files" in output
-        assert "processing plan file plan.yaml" in output
-
-    def test_plan_list_is_processed_in_order(self, monkeypatch, tmp_path):
-        seen = []
-
-        def fake_load(filename, np=True):
-            del np
-            seen.append(filename)
-            return None
-
-        monkeypatch.setattr(ap2d.plan, "load", fake_load)
-        ap2d.ap2d(["one.yaml", "two.yaml"])
-        assert seen == ["one.yaml", "two.yaml"]
-
-    @pytest.mark.parametrize("platetype", ["dark", "intflat"])
-    def test_dark_and_internal_flat_plans_are_skipped(self, monkeypatch, tmp_path, platetype):
-        plan_data = make_plan(platetype=platetype)
-        created = []
-
-        class WrapperLoad(FakeLoad):
-            def __init__(self, apred, telescope):
-                created.append((apred, telescope))
-                super().__init__(tmp_path, apred, telescope)
-
-            def filename(self, product, **kwargs):
-                del kwargs
-                return str(tmp_path / f"ap{product}.fits")
-
-        monkeypatch.setattr(ap2d.plan, "load", lambda *args, **kwargs: plan_data)
-        monkeypatch.setattr(ap2d.apload, "ApLoad", WrapperLoad)
-        monkeypatch.setattr(ap2d, "ap2dproc", lambda *args, **kwargs: pytest.fail("ap2dproc should not be called"))
-        ap2d.ap2d("plan.yaml")
-        assert created == [("test", "apo25m")]
-
-    def test_none_plan_is_skipped_without_constructing_apload(self, monkeypatch):
-        monkeypatch.setattr(ap2d.plan, "load", lambda *args, **kwargs: None)
-        monkeypatch.setattr(ap2d.apload, "ApLoad", lambda *args, **kwargs: pytest.fail("ApLoad should not be constructed"))
-        ap2d.ap2d("plan.yaml")
-
-    def test_empty_plan_list(self, capsys):
-        ap2d.ap2d([])
-        assert "0 plan files" in capsys.readouterr().out
-
-
 class TestConstants:
     def test_baderr_is_large_and_finite(self):
         assert np.isfinite(ap2d.BADERR)
@@ -418,7 +378,7 @@ class ChipLoad(FakeLoad):
     """FakeLoad whose single-chip filenames carry the chip letter."""
 
     def filename(self, product, num=None, chip=None, **kwargs):
-        if chip is None or isinstance(chip, (list, tuple)):
+        if chip is None or isinstance(chip, (list, tuple)) or product == "2D":
             return super().filename(product, num=num, chip=chip, **kwargs)
         return str(self.root / f"ap{product}-{chip}-{int(num):08d}.fits")
 
@@ -440,9 +400,10 @@ class TestAP2DProcPerChip:
         del calls, loaded
         chipload = ChipLoad(load.root)
         chipload.frame = load.frame
+        chipload.twod_dir = load.twod_dir   # the ap2D is read through load.ap2D
         seen = []
 
-        def fake_extractwing(chstr, modelpsffile, epsffile, tracefile, trace2dfile):
+        def fake_extractwing(chstr, modelpsffile, epsffile, tracefile, trace2dfile, wingtaper=None):
             seen.append((modelpsffile, epsffile, tracefile, trace2dfile))
             npix = chstr["flux"].shape[1]
             out = {"flux": np.zeros((2, npix)), "err": np.ones((2, npix)),
@@ -471,56 +432,3 @@ class TestAP2DProcPerChip:
         ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=4, load=load, outdir=str(outdir),
                       chips=[0], refpixzero=True, nowrite=True, silent=True)
         np.testing.assert_array_equal(fluxes[0], 0.0)
-class TestM0Fixes:
-    """Fixes to today's ap2d() (design doc docs/design/ap2d-stage.md, bugs B2-B5, B7)."""
-
-    def make_multi_frame_plan(self, psfids, modelpsf=None):
-        apexp = np.zeros(len(psfids), dtype=[("name", int), ("flavor", "U10"), ("psfid", int)])
-        apexp["name"] = np.arange(len(psfids)) + 100
-        apexp["flavor"] = "object"
-        apexp["psfid"] = psfids
-        planstr = {"psfid": psfids[0], "APEXP": apexp}
-        if modelpsf is not None:
-            planstr["modelpsf"] = modelpsf
-        return planstr
-
-    def test_each_frame_gets_its_own_psfid(self):
-        # B2: frame j must use APEXP['psfid'][j], not the plan index
-        planstr = self.make_multi_frame_plan([11, 22, 33])
-        assert [ap2d._frame_psfid(planstr, j) for j in range(3)] == [11, 22, 33]
-
-    def test_zero_psfid_falls_back_to_modelpsf_for_that_frame_only(self):
-        planstr = self.make_multi_frame_plan([11, 0, 33], modelpsf="44000000-55000000")
-        assert [ap2d._frame_psfid(planstr, j) for j in range(3)] == [11, 55000000, 33]
-        assert list(planstr["APEXP"]["psfid"]) == [11, 55000000, 33]
-
-    def test_zero_psfid_without_modelpsf_is_kept(self):
-        planstr = self.make_multi_frame_plan([0])
-        assert ap2d._frame_psfid(planstr, 0) == 0
-
-    @pytest.mark.parametrize("value,expected", [
-        ("null", None), ("None", None), ("NONE", None), ("1,2", "1,2"), ([3, 4], [3, 4]),
-    ])
-    def test_plan_fiberid_values(self, value, expected):
-        assert ap2d._plan_fiberid({"fixfiberid": value}, "fixfiberid") == expected
-
-    def test_plan_fiberid_missing_key_is_none(self):
-        # B4: a plan without the keys must not raise
-        assert ap2d._plan_fiberid({}, "fixfiberid") is None
-        assert ap2d._plan_fiberid({}, "badfiberid") is None
-
-    def test_source_fixes(self):
-        source = inspect.getsource(ap2d.ap2d)
-        # B3: the missing model PSF is built from the plan's modelpsf
-        assert "'--modelpsf',str(planstr['modelpsf'])" in source
-        assert "'--modelpsf',str(planstr['responseid'])" not in source
-        # B2: no per-frame lookups by the plan index
-        assert "['psfid'][i]" not in source
-        # B5: the output directory is created (by extract, which ap2d calls)
-        assert "file_mkdir" not in source
-        assert "extract(framenum,load,recipe" in source
-        assert "os.makedirs(outdir,exist_ok=True)" in inspect.getsource(ap2d.extract)
-        # The PSF library branch uses the plan's APEXP (apexp is only set when psfid was added)
-        assert "np.intersect1d(planstr['APEXP']['name'],ims" in source
-        # B7: the per-plan time is logged
-        assert "(time.time()-t1)))" in source

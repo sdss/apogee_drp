@@ -12,7 +12,7 @@ from ..apred import makecal,calplots,qa,monitor
 from ..apred.cal.dependencies import calibration_dependency_tree
 from ..database import apogeedb
 from .. import dailylsf_enabled
-from . import mkplan,check
+from . import mkplan,check,masterqa
 from sdss_access.path import path
 from astropy.time import Time
 from astropy.io import fits
@@ -63,11 +63,23 @@ def loadmjd(mjd):
         mjds = np.arange(59146,lastnightmjd5()+1)
     return mjds
 
+# The reduction steps, in order (the 2D stage: psf, 2d, cal, calib1d, visit;
+#  design docs/design/ap2d-stage.md)
+ALLSTEPS = ['setup','master','hist','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
+# The old step names: 'plan' (the plan files, now written by visit) and
+#  'apred' (ap2d and ap1dvisit on the plans, now 2d, calib1d and visit)
+STEP_ALIASES = {'plan':['visit'], 'apred':['2d','calib1d','visit']}
+
+
 def loadsteps(steps):
-    """ Parse and expand input steps into a list."""
+    """ Parse and expand input steps into a list.
+
+    Ranges (3d-cal) follow ALLSTEPS; the old names in STEP_ALIASES expand
+    to their new steps (a range ending at an alias ends at its last step).
+    """
     # Reduction steps
     # The default is to do all
-    allsteps = ['setup','master','3d','cal','plan','apred','rv','summary','unified','qa']
+    allsteps = ALLSTEPS
     if steps is None:
         steps = allsteps
     else:
@@ -78,6 +90,10 @@ def loadsteps(steps):
         for s in steps:
             if s.find('-') > -1:
                 parts = s.split('-')
+                if parts[0] in STEP_ALIASES:
+                    parts[0] = STEP_ALIASES[parts[0]][0]
+                if parts[1] in STEP_ALIASES:
+                    parts[1] = STEP_ALIASES[parts[1]][-1]
                 step1 = parts[0]
                 ind1, = np.where(np.array(allsteps)==step1)
                 if len(ind1)==0:
@@ -88,7 +104,11 @@ def loadsteps(steps):
                     raise ValueError('Step '+step2+' not found in steps: '+','.join(allsteps))                
                 multisteps = list(np.array(allsteps)[ind1[0]:ind2[0]+1])
                 newsteps += multisteps
+            elif s in STEP_ALIASES:
+                newsteps += STEP_ALIASES[s]
             else:
+                if s not in allsteps:
+                    raise ValueError('Step '+s+' not found in steps: '+','.join(allsteps))
                 newsteps.append(s)
         newsteps = list(np.unique(newsteps))
         steps = newsteps
@@ -459,13 +479,109 @@ def check_mastercals(names,caltype,logfiles,pbskey,apred,telescope,verbose=False
     return chkmaster
 
 
-def check_ap3d(expinfo,pbskey,apred=None,telescope=None,verbose=False,logger=None):
-    """ Check that ap3d ran okay and load into database."""
+AP3D_STATUS_DTYPE = np.dtype([('exposure_pk',int),('planfile',(str,300)),('apred_vers',(str,20)),('v_apred',(str,50)),
+                              ('instrument',(str,20)),('telescope',(str,10)),('platetype',(str,50)),('mjd',int),
+                              ('plate',int),('configid',(str,20)),('designid',(str,20)),('fieldid',(str,20)),
+                              ('proctype',(str,30)),('pbskey',(str,50)),('checktime',(str,100)),
+                              ('num',int),('success',bool),
+                              ('qa_mask',object),('qa_flux',object),('qa_okay',object)])
+QA_STATUS_COLUMNS = ('qa_mask','qa_flux','qa_okay')
+
+
+def _ap3d_status_one(num,outfiles,apred,telescope):
+    """
+    Status of one exposure's ap3d output, from its ap2D files.
+
+    Returns (success, v_apred, qa_mask, qa_flux).  success means all three
+    chips exist and the chip-b header can be read.  The QA values come from
+    the chip-b header (QAMASK, QAFLUX, written by ap3d); if they are missing
+    (older ap2Ds, or the check failed in ap3d), the check is run on the file.
+    """
+    exists = [os.path.exists(f) for f in outfiles]
+    head = None
+    if exists[1]:
+        try:
+            head = fits.getheader(outfiles[1])
+        except Exception:
+            head = None
+    success = bool(np.all(exists) and head is not None)
+    v_apred = head.get('V_APRED','') if head is not None else ''
+    mask,flux = check.qa_from_header(head)
+    if mask is None and success:
+        try:
+            out = check.check_exposure(num,apred,telescope)
+            mask,flux = out['mask'],out['flux']
+        except Exception:
+            mask,flux = None,None
+    return success,v_apred,mask,flux
+
+
+def exposure_status_columns(db,table='exposure_status'):
+    """ Column names of an apogee_drp table (lower case)."""
+    cur = db.connection.cursor()
+    cur.execute("select column_name from information_schema.columns where table_schema='apogee_drp' "+
+                "and table_name='"+table+"'")
+    cols = [c[0].lower() for c in cur.fetchall()]
+    cur.close()
+    return cols
+
+
+def ingest_ap3d_status(db,chk3d,logger=None):
+    """
+    Insert AP3D rows into exposure_status in one statement.
+
+    The QA columns (qa_mask, qa_flux, qa_okay) are left out if the table
+    does not have them yet (docs/design/sql/alter_exposure_status_qa.sql).
+    """
+    if logger is None:
+        logger = dln.basiclogger()
+    if len(chk3d)==0:
+        return
+    cols = exposure_status_columns(db)
+    names = list(chk3d.dtype.names)
+    if any(c not in cols for c in QA_STATUS_COLUMNS):
+        names = [n for n in names if n not in QA_STATUS_COLUMNS]
+        logger.info('exposure_status has no QA columns yet; loading the rows without them')
+    db.ingest('exposure_status',chk3d[names])
+
+
+def check_ap3d(expinfo,pbskey,apred=None,telescope=None,verbose=False,logger=None,db=None,nthreads=32):
+    """
+    Check that ap3d ran okay and load into database.
+
+    The ap2D headers are read with a thread pool; all rows go into
+    exposure_status (proctype AP3D) in one insert, with the exposure QA
+    check (qa_mask, qa_flux, qa_okay) from the chip-b header.
+
+    Parameters
+    ----------
+    expinfo : numpy structured array
+       Exposure table (num, pk) of the exposures to check.
+    pbskey : str
+       Slurm job key.
+    apred : str
+       Reduction version.
+    telescope : str
+       Telescope.
+    verbose : bool, optional
+       Log one line per exposure.
+    logger : logger, optional
+       Logging object.
+    db : DBSession, optional
+       Open database session.  If not given, one is opened and closed.
+    nthreads : int, optional
+       Threads used to read the headers.  Default is 32.
+
+    Returns
+    -------
+    chk3d : numpy structured array
+       One row per exposure.
+
+    """
+    from concurrent.futures import ThreadPoolExecutor
 
     if logger is None:
         logger = dln.basiclogger()
-
-    db = apogeedb.DBSession()  # open db session
 
     if verbose==True:
         logger.info('')
@@ -474,57 +590,62 @@ def check_ap3d(expinfo,pbskey,apred=None,telescope=None,verbose=False,logger=Non
         logger.info('=================')
 
     load = apload.ApLoad(apred=apred,telescope=telescope)
-
+    nexp = len(expinfo)
     if verbose:
         logger.info('')
-        logger.info('%d exposures' % len(expinfo))
-        logger.info(' NUM         SUCCESS')
+        logger.info('%d exposures' % nexp)
+        logger.info(' NUM         SUCCESS   QAMASK')
 
-    # Loop over the stars
-    nexp = len(expinfo)
-
-    dtype = np.dtype([('exposure_pk',int),('planfile',(str,300)),('apred_vers',(str,20)),('v_apred',(str,50)),
-                      ('instrument',(str,20)),('telescope',(str,10)),('platetype',(str,50)),('mjd',int),
-                      ('plate',int),('configid',(str,20)),('designid',(str,20)),('fieldid',(str,20)),
-                      ('proctype',(str,30)),('pbskey',(str,50)),('checktime',(str,100)),
-                      ('num',int),('success',bool)])
-    chk3d = np.zeros(nexp,dtype=dtype)
+    chk3d = np.zeros(nexp,dtype=AP3D_STATUS_DTYPE)
     chk3d['apred_vers'] = apred
     chk3d['telescope'] = telescope
     chk3d['pbskey'] = pbskey
     chk3d['proctype'] = 'AP3D'
     chk3d['success'] = False
+    chk3d['qa_mask'] = None
+    chk3d['qa_flux'] = None
+    chk3d['qa_okay'] = None
+    if nexp==0:
+        return chk3d
     chips = ['a','b','c']
+    allfiles = []
     for i,num in enumerate(expinfo['num']):
-        chk3d['exposure_pk'] = expinfo['pk'][i]
+        num = int(num)
+        chk3d['exposure_pk'][i] = expinfo['pk'][i]
         chk3d['num'][i] = num
         mjd = int(load.cmjd(num))
+        chk3d['mjd'][i] = mjd
         outfile = load.filename('2D',num=num,mjd=mjd)
-        outfiles = [outfile.replace('2D-','2D-'+ch+'-') for ch in chips]
-        planfile = os.path.dirname(outfile)+'/logs/'+os.path.basename(outfile)
-        planfile = outfile.replace('2D','3DPlan').replace('.fits','.yaml')
-        chk3d['planfile'][i] = planfile
-        outinfo = info.file_status(outfiles)
-        if outinfo['okay'][0]:
-            head = fits.getheader(outfiles[0])
-            chk3d['v_apred'][i] = head.get('V_APRED')
-            head = fits.getheader(outfiles[0])
-            chk3d['v_apred'][i] = head.get('V_APRED')
-            head = fits.getheader(outfiles[0])
-            chk3d['v_apred'][i] = head.get('V_APRED')
-            head = fits.getheader(outfiles[0])
-            chk3d['v_apred'][i] = head.get('V_APRED')
-        chk3d['checktime'][i] = str(datetime.now())
-        chk3d['success'][i] = np.sum(outinfo['exists'])==3
+        allfiles.append([outfile.replace('2D-','2D-'+ch+'-') for ch in chips])
+        chk3d['planfile'][i] = outfile.replace('2D','3DPlan').replace('.fits','.yaml')
 
+    with ThreadPoolExecutor(max_workers=max(1,min(nthreads,nexp))) as pool:
+        results = list(pool.map(lambda args: _ap3d_status_one(args[0],args[1],apred,telescope),
+                                zip([int(n) for n in expinfo['num']],allfiles)))
+    checktime = str(datetime.now())
+    for i,(success,v_apred,mask,flux) in enumerate(results):
+        chk3d['success'][i] = success
+        chk3d['v_apred'][i] = v_apred
+        chk3d['checktime'][i] = checktime
+        if mask is not None:
+            chk3d['qa_mask'][i] = int(mask)
+            chk3d['qa_okay'][i] = bool(mask==0)
+        if flux is not None and np.isfinite(flux):
+            chk3d['qa_flux'][i] = float(flux)
         if verbose:
-            logger.info('%5d %20s %9s' % (i+1,num,chk3d['success'][i]))
+            logger.info('%5d %20s %9s %8s' % (i+1,chk3d['num'][i],chk3d['success'][i],str(chk3d['qa_mask'][i])))
     success, = np.where(chk3d['success']==True)
     logger.info('%d/%d succeeded' % (len(success),nexp))
     
     # Insert into the database
-    db.ingest('exposure_status',chk3d)
-    db.close()        
+    closedb = db is None
+    if db is None:
+        db = apogeedb.DBSession()  # open db session
+    try:
+        ingest_ap3d_status(db,chk3d,logger=logger)
+    finally:
+        if closedb:
+            db.close()
 
     return chk3d
 
@@ -2084,48 +2205,6 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
                     else:
                         logger.info('No '+os.path.basename(srcdir)+' .fits files')
                         
-        # Link all of the PSF files in the PSF library
-        psflibrary = False
-        if psflibrary:
-            for obs in ['apogee-n','apogee-s']:
-                logger.info('Creating symlinks for PSF library files '+obs)
-                tscope = {'apogee-n':'apo25m','apogee-s':'lco25m'}
-                sload = apload.ApLoad(apred=linkvers,telescope=tscope)
-                dload = apload.ApLoad(apred=apred,telescope=tscope)
-                dpsflibraryfile = os.environ['APOGEE_REDUX']+'/'+linkvers+'/monitor/'+obs+'DomeFlatTrace-all.fits'
-                qpsflibraryfile = os.environ['APOGEE_REDUX']+'/'+linkvers+'/monitor/'+obs+'QuartzFlatTrace-all.fits'
-                psfid = []
-                if os.path.exists(dpsflibraryfile):
-                    dpsf = Table.read(dpsflibraryfile)
-                    psfid = np.array(dpsf['PSFID'])
-                else:
-                    logger.info(dpsflibraryfile+' not found')
-                if os.path.exists(qpsflibraryfile):
-                    qpsf = Table.read(qpsflibraryfile)
-                    if len(psfid)==0:
-                        psfid = np.array(qpsf['PSFID'])
-                    else:
-                        psfid = np.hstack((psfid,np.array(qpsf['PSFID'])))
-                else:
-                    logger.info(qpsflibraryfile+' not found')
-                if len(psfid)==0:
-                    continue
-                # Loop over the files and link them
-                psfid = np.unique(psfid)
-                for i in range(len(psfid)):
-                    srcfile = sload.filename('PSF',num=psfid[i])
-                    destfile = dload.filename('PSF',num=psfid[i])
-                    for ch in chips:
-                        srcfile1 = srcfile.replace('PSF-','PSF-'+ch+'-')
-                        destfile1 = destfile.replace('PSF-','PSF-'+ch+'-')
-                        if os.path.exists(srcfile1):
-                            subprocess.run(['ln -s '+srcfile1+' '+destfile1],shell=True)
-                            srcfile1 = srcfile.replace('PSF-','EPSF-'+ch+'-')
-                            destfile1 = destfile.replace('PSF-','EPSF-'+ch+'-')
-                            subprocess.run(['ln -s '+srcfile1+' '+destfile1],shell=True)
-                            srcfile1 = sload.filename('ETrace',num=psfid[i]).replace('ETrace-','ETrace-'+ch+'-')
-                            destfile1 = load.filename('ETrace',num=psfid[i]).replace('ETrace-','ETrace-'+ch+'-')
-                            subprocess.run(['ln -s '+srcfile1+' '+destfile1],shell=True)
 
         return
 
@@ -2156,6 +2235,23 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
                                         caltypes=caltypes,calfile=calfile,
                                         check_exists=not clobber,print_tree=True,
                                         logger=logger)
+
+    # QA check of the rows to build: report the ones that name an exposure
+    # that failed the exposure QA (database, else the ap2D header).  It does
+    # not stop the build; the rows are a person's choice.
+    logger.info('Checking the exposure QA of the master calibration rows')
+    try:
+        qadb = apogeedb.DBSession()
+    except Exception as e:
+        logger.info('No database for the QA check ('+str(e).strip()+'); using the ap2D headers')
+        qadb = None
+    try:
+        masterqa.check_master_rows(load,graph,allcaldict,db=qadb,logger=logger)
+    except Exception as e:
+        logger.info('Master rows QA check failed: '+str(e))
+    finally:
+        if qadb is not None:
+            qadb.close()
     
 
     # -- Master calibration products made every year or so --
@@ -3157,6 +3253,124 @@ def mkmastercals(load,mjds,slurmpars,caltypes=None,clobber=False,linkvers=None,l
     return chkmaster
     
     
+def _merge_ap3d_status(expinfo,gathered,pbskey,apred,telescope,logger=None):
+    """
+    Combine the gathered AP3D rows into expinfo order.  Exposures with no
+    row (a gather call failed) are checked and loaded now.
+    """
+    if logger is None:
+        logger = dln.basiclogger()
+    rows = np.hstack(gathered) if len(gathered)>0 else np.zeros(0,dtype=AP3D_STATUS_DTYPE)
+    missing = np.isin(expinfo['num'],rows['num'])==False
+    if np.sum(missing)>0:
+        logger.info(str(np.sum(missing))+' exposures not gathered; checking them now')
+        rows = np.hstack([rows,check_ap3d(expinfo[missing],pbskey,apred,telescope,logger=logger)])
+    # one row per exposure (the last one), in expinfo order
+    index = {int(n):i for i,n in enumerate(rows['num'])}
+    return rows[[index[int(n)] for n in expinfo['num']]]
+
+
+def runhist(load,mjds,slurmpars,clobber=False,logger=None):
+    """
+    Make the persistence histories (apHist, apTrapState) of a list of MJDs.
+
+    This must run after the master calibrations and before ap3d: ap3d
+    reads each exposure's apTrapState for the chips with a trap model.
+    Only nights whose calibration index entry has a trap-model
+    apPersistModel need it (chip c of APOGEE-1, chip b of SDSS-V APO once
+    its model is in the index); the other nights are skipped.
+
+    1. Find the nights that need a history (a trap model in the index, and
+       no apHist yet unless clobber).
+    2. Split them into runs of consecutive nights.  Each night is seeded by
+       the night before, so the nights of a run are done in order by one
+       makehist command; separate runs go to separate Slurm tasks (the first
+       night of a run is seeded from the previous night's apHist if it
+       already exists, else from empty traps).
+    3. Submit the makehist commands and wait for them.
+
+    Parameters
+    ----------
+    load : ApLoad object
+       ApLoad object that contains "apred" and "telescope".
+    mjds : list
+       List of MJDs to process.
+    slurmpars : dictionary
+       Dictionary of slurmpars settings.
+    clobber : boolean, optional
+       Remake existing histories.  Default is False.
+    logger : logger, optional
+       Logging object.
+
+    Returns
+    -------
+    nights : list
+       The MJDs a makehist command was run for.
+
+    Example
+    -------
+
+    runhist(load,mjds,slurmpars)
+
+    """
+    from ..apred.cal.history import night_calibrations, trap_chips, split_runs
+
+    if logger is None:
+        logger = dln.basiclogger()
+    apred = load.apred
+    telescope = load.telescope
+    logtime = datetime.now().strftime("%Y%m%d%H%M%S")
+
+    # 1. Nights that need a history
+    todo = []
+    chipcache = {}   # persistmodel ID -> chips with that trap model
+    for mjd in sorted(int(m) for m in mjds):
+        pmodel,dark = night_calibrations(load,mjd)
+        if pmodel not in chipcache:
+            chipcache[pmodel] = trap_chips(load,pmodel)
+        chips = chipcache[pmodel]
+        if not chips:
+            continue
+        if not clobber and all(os.path.exists(load.filename('Hist',mjd=mjd,chip=c)) for c in chips):
+            logger.info(str(mjd)+' apHist already exists and clobber==False')
+            continue
+        todo.append(mjd)
+    if len(todo)==0:
+        logger.info('No nights need a persistence history')
+        return []
+    logger.info(str(len(todo))+' nights to make persistence histories for')
+
+    # 2. Runs of consecutive nights, about one per Slurm task slot
+    runs = split_runs(todo,max(int(slurmpars.get('ppn',1)),1))
+
+    # 3. Submit and wait
+    tasks = Table(np.zeros(len(runs),dtype=np.dtype([('cmd',str,5000),('outfile',str,1000),
+                                                     ('errfile',str,1000),('dir',str,1000)])))
+    for i,run in enumerate(runs):
+        cmd1 = 'makehist '+' '.join(str(m) for m in run)+' --apred {0} --telescope {1}'.format(apred,telescope)
+        if clobber:
+            cmd1 += ' --clobber'
+        logfile1 = os.path.dirname(load.filename('Hist',mjd=run[0],chip='a'))
+        logfile1 = logfile1+'/logs/'+load.prefix+'Hist-'+str(run[0])+'_pbs.'+logtime+'.log'
+        os.makedirs(os.path.dirname(logfile1),exist_ok=True)
+        logger.info('Command : '+cmd1)
+        logger.info('Logfile : '+logfile1)
+        tasks['cmd'][i] = cmd1
+        tasks['outfile'][i] = logfile1
+        tasks['errfile'][i] = logfile1.replace('.log','.err')
+        tasks['dir'][i] = os.path.dirname(logfile1)
+    slurmpars1 = slurmpars.copy()
+    if len(runs)<slurmpars1['ppn']:
+        slurmpars1['cpus'] = len(runs)
+    key,jobid = slrm.submit(tasks,label='makehist',verbose=True,logger=logger,**slurmpars1)
+    slrm.queue_wait('makehist',key,jobid,sleeptime=60,verbose=True,logger=logger)
+    for m in todo:
+        for c in chipcache[night_calibrations(load,m)[0]]:
+            if not os.path.exists(load.filename('Hist',mjd=m,chip=c)):
+                logger.info('makehist did not make '+load.filename('Hist',mjd=m,chip=c))
+    return todo
+
+
 def runap3d(load,mjds,slurmpars,clobber=False,logger=None,inputlist=None,sparsegrid=None):
     """
     Run AP3D on all exposures for a list of MJDs.
@@ -3308,12 +3522,24 @@ def runap3d(load,mjds,slurmpars,clobber=False,logger=None,inputlist=None,sparseg
             #queue.append(cmd1,outfile=logfile1,errfile=logfile1.replace('.log','.err'))
         logger.info('Running AP3D on '+str(ntorun)+' exposures')
         key,jobid = slrm.submit(tasks,label='ap3d',verbose=True,logger=logger,**slurmpars1)
-        slrm.queue_wait('ap3d',key,jobid,sleeptime=60,verbose=True,logger=logger) # wait for jobs to complete  
-        #queue.commit(hard=True,submit=True)
-        #logger.info('PBS key is '+queue.key)
-        #queue_wait(queue,sleeptime=60,verbose=True,logger=logger)  # wait for jobs to complete
-        # This should check if the ap3d ran okay and puts the status in the database
-        chk3d = check_ap3d(expinfo,key,apred,telescope,verbose=False,logger=logger)
+        # Streaming gather: load the finished exposures' status and QA into
+        #  the database while the tasks run (task ID i is tasks row i-1)
+        db = apogeedb.DBSession()
+        gathered = []
+        def on_progress(taskids):
+            sub = expinfo[torun[np.array(taskids,int)-1]]
+            gathered.append(check_ap3d(sub,key,apred,telescope,verbose=False,logger=logger,db=db))
+        try:
+            slrm.queue_wait('ap3d',key,jobid,sleeptime=60,verbose=True,logger=logger,
+                            on_progress=on_progress,progress_interval=300) # wait for jobs to complete
+            # The exposures that were not run (outputs existed already)
+            notrun, = np.where(do3d==False)
+            if len(notrun)>0:
+                gathered.append(check_ap3d(expinfo[notrun],key,apred,telescope,verbose=False,
+                                           logger=logger,db=db))
+        finally:
+            db.close()
+        chk3d = _merge_ap3d_status(expinfo,gathered,key,apred,telescope,logger=logger)
     else:
         chk3d = None
         logger.info('No exposures need AP3D processing')
@@ -3479,7 +3705,8 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
     logger.info(' ')
     logger.info('Doing quality checks on all calibration exposures')
     if len(expinfo)>0:
-        qachk = check.check(expinfo['num'],apred,telescope,verbose=True,logger=logger)
+        qachk = masterqa.stored_check(load,expinfo['num'],exptypes=expinfo['exptype'],
+                                      verbose=True,logger=logger)
         logger.info(' ')
         okay, = np.where(qachk['okay']==True)
         if len(okay)>0:
@@ -3847,7 +4074,7 @@ def rundailycals(load,mjds,slurmpars,caltypes=None,clobber=False,logger=None,
     return chkcal
 
 
-def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
+def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None,visits=False):
     """
     Make plan files for a list of MJDs.
 
@@ -3863,6 +4090,9 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
        Overwrite existing files.  Default is False.
     logger : logger, optional
        Logging object.  If not is input, then a default one will be created.
+    visits : boolean, optional
+       Only the visit and sky plans, from the night's recipes (mkplan
+       --visits, the visit step).  Default False: all of mkplan's plans.
 
     Returns
     -------
@@ -3915,6 +4145,8 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
         cmd += ' --pbskey '+pbskey
         if clobber:
             cmd += ' --clobber'
+        if visits:
+            cmd += ' --visits'
         logger.info('mkplan %d : %s' % (i+1,m))
         logger.info('Command : '+cmd)
         logger.info('Logfile : '+logfile)
@@ -3937,7 +4169,7 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
         planfiles = []
     
     # -- Summary statistics --
-    if chkplan is not None:
+    if chkplan is not None and len(chkplan)>0:
         ind, = np.where(chkplan['success']==True)
         logger.info('%d/%d planfiles successfully made' % (len(ind),len(chkplan)))
     else:
@@ -3947,7 +4179,7 @@ def makeplanfiles(load,mjds,slurmpars,clobber=False,logger=None):
     return planfiles
 
 
-def runapred(load,mjds,slurmpars,clobber=False,logger=None):
+def runapred(load,mjds,slurmpars,clobber=False,logger=None,flag=None,prefixes=None):
     """
     Run APRED on all plan files for a list of MJDs.
 
@@ -3963,6 +4195,12 @@ def runapred(load,mjds,slurmpars,clobber=False,logger=None):
        Overwrite existing files.  Default is False.
     logger : logger, optional
        Logging object.  If not is input, then a default one will be created.
+    flag : str, optional
+       apred's --flag (binary: 1 ap3d, 2 ap2d, 4 ap1dvisit; '100' runs only
+       ap1dvisit, as the visit step does).  Default: apred's own ('11111').
+    prefixes : tuple of str, optional
+       Only plan files whose name starts with the prefix plus one of these
+       (e.g. ('Plan-',): the visit and sky plans).  Default: all.
 
     Returns
     -------
@@ -3990,6 +4228,9 @@ def runapred(load,mjds,slurmpars,clobber=False,logger=None):
     
     # Get plan files from the database
     planfiles = getplanfiles(load,mjds,exist=True,logger=logger)
+    if prefixes is not None:
+        planfiles = [pf for pf in planfiles
+                     if any(os.path.basename(pf).startswith(load.prefix+p) for p in prefixes)]
     # No plan files for these MJDs
     if len(planfiles)==0:
         return None,None
@@ -4096,6 +4337,8 @@ def runapred(load,mjds,slurmpars,clobber=False,logger=None):
             if os.path.exists(outdir)==False:   # make sure the output directory exists
                 os.makedirs(outdir,exist_ok=True)
             cmd1 = 'apred {0}'.format(pf)
+            if flag is not None:
+                cmd1 += ' --flag '+str(flag)
             if clobber:
                 cmd1 += ' --clobber'
             logger.info('planfile %d : %s' % (i+1,pf))
@@ -4640,11 +4883,11 @@ def summary_email(observatory,apred,mjd,steps,chkmaster=None,chk3d=None,chkcal=N
         message += 'Cal: %d/%d daily calibrations successfully processed<br> \n' % (len(ind),len(chkcal))
  
     # Plan files
-    if 'plan' in steps and planfiles is not None:
+    if ('plan' in steps or 'visit' in steps) and planfiles is not None:
         message += 'Plan: %d plan files successfully made<br> \n' % len(planfiles)
 
     # APRED step
-    if 'apred' in steps and chkexp is not None and chkvisit is not None:
+    if ('apred' in steps or 'visit' in steps) and chkexp is not None and chkvisit is not None:
         inde, = np.where(chkexp['success']==True)
         message += 'APRED: %d/%d exposures successfully processed<br> \n' % (len(inde),len(chkexp))
         indv, = np.where(chkvisit['success']==True)
@@ -4704,8 +4947,10 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
          By default, all SDSS-V MJDs are run.
     steps : list, optional
        Processing steps to perform.  The full list is:
-         ['setup','master','3d','cal','plan','apred','rv','summary','unified','qa']
-         By default, all steps are run.
+         ['setup','master','hist','3d','psf','2d','cal','calib1d','visit','rv','summary','unified','qa']
+         By default, all steps are run.  The old names still work: 'plan' is
+         'visit', 'apred' is '2d','calib1d','visit'.  'hist' (the persistence
+         histories, makehist) does nothing for nights without a trap model.
     caltypes : list, optional
        Calibration types to run.  This is used to select a subset of the master cals or daily cals
          to run.  Default is to run all of them.
@@ -4867,6 +5112,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
 
     # Defaults for check tables
     chkmaster,chk3d,chkcal,planfiles,chkexp,chkvisit,chkrv = None,None,None,None,None,None,None
+    chkpsf,chk2d,chk1d = None,None,None
     
     # 1) Setup the directory structure
     #----------------------------------
@@ -4906,6 +5152,16 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
         rootLogger.info('')
         chkmaster = mkmastercals(load,mjds,caltypes=caltypes,linkvers=linkvers,dryrun=dryrun,**kws)
 
+    # 2b) Persistence histories (apHist, apTrapState), needed by ap3d
+    #----------------------------------------------------------------
+    if 'hist' in steps:
+        rootLogger.info('')
+        rootLogger.info('------------------------------------------')
+        rootLogger.info('2b) Making persistence histories (makehist)')
+        rootLogger.info('==========================================')
+        rootLogger.info('')
+        runhist(load,mjds,**kws)
+
     # 3) Process all exposures through ap3d
     #---------------------------------------
     if '3d' in steps:
@@ -4916,44 +5172,80 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
         rootLogger.info('')
         chk3d = runap3d(load,mjds,inputlist=inputlist,sparsegrid=sparsegrid,**kws)
 
-    # 4) Make all daily cals (domeflats, quartzflats, arclamps, FPI)
-    #----------------------------------------------------------------
+    # The 2D stage (design docs/design/ap2d-stage.md): psf -> 2d -> cal ->
+    #  calib1d -> visit.  psf and cal are rundailycals split by type; the
+    #  others are in plan/stage2d.py.
+    from . import stage2d
+    allcaltypes = ['psf','flux','arcs','dailywave','fpi','dailylsf','telluric']
+    if not dailylsf_enabled():
+        # Only on request until DailyLSF is switched on (etc/apogee_drp.yml)
+        allcaltypes.remove('dailylsf')
+    if caltypes is not None:
+        caltypes = [c for c in dln.loadinput(caltypes)]
+
+    # 4) PSFs (the 2d step extracts with them)
+    #------------------------------------------
+    if 'psf' in steps and (caltypes is None or 'psf' in caltypes):
+        rootLogger.info('')
+        rootLogger.info('---------------------------')
+        rootLogger.info('4) Generating the PSF files')
+        rootLogger.info('===========================')
+        rootLogger.info('')
+        chkpsf = rundailycals(load,mjds,caltypes=['psf'],inputlist=inputlist,
+                              sparsegrid=sparsegrid,**kws)
+
+    # 5) Extract every exposure into its ap1X (recipes resolved here)
+    #-----------------------------------------------------------------
+    if '2d' in steps:
+        rootLogger.info('')
+        rootLogger.info('-------------------------------------')
+        rootLogger.info('5) Extracting the exposures (2d step)')
+        rootLogger.info('=====================================')
+        rootLogger.info('')
+        chk2d = stage2d.run2d(load,mjds,slurmpars,clobber=clobber,logger=rootLogger,dryrun=dryrun)
+
+    # 6) The other daily cals (dome flats, arcs, DailyWave, FPI, DailyLSF,
+    #    telluric), from the exposures' ap1X
+    #-----------------------------------------------------------------------
     if 'cal' in steps:
         rootLogger.info('')
         rootLogger.info('----------------------------------------')
-        rootLogger.info('5) Generating daily calibration products')
+        rootLogger.info('6) Generating daily calibration products')
         rootLogger.info('========================================')
         rootLogger.info('')
-        chkcal = rundailycals(load,mjds,caltypes=caltypes,inputlist=inputlist,
-                              sparsegrid=sparsegrid,**kws)
+        cals = [c for c in (caltypes or allcaltypes) if c!='psf']
+        if len(cals)>0:
+            chkcal = rundailycals(load,mjds,caltypes=cals,inputlist=inputlist,
+                                  sparsegrid=sparsegrid,**kws)
 
-    # 5) Make plan files
-    #-------------------
+    # 7) Calibrate every exposure into its ap1D
+    #-------------------------------------------
+    if 'calib1d' in steps:
+        rootLogger.info('')
+        rootLogger.info('-------------------------------------------')
+        rootLogger.info('7) Calibrating the exposures (calib1d step)')
+        rootLogger.info('===========================================')
+        rootLogger.info('')
+        chk1d = stage2d.runcalib1d(load,mjds,slurmpars,clobber=clobber,logger=rootLogger,dryrun=dryrun)
+
+    # 8) Plan files and ap1dvisit on the visits
+    #-------------------------------------------
     planerror = None
-    if 'plan' in steps:
+    if 'visit' in steps:
         rootLogger.info('')
-        rootLogger.info('--------------------')
-        rootLogger.info('6) Making plan files')
-        rootLogger.info('====================')
+        rootLogger.info('-------------------------------------')
+        rootLogger.info('8) Plan files and visits (visit step)')
+        rootLogger.info('=====================================')
         rootLogger.info('')
-        planfiles = makeplanfiles(load,mjds,**kws)
-        
-    # 6) Run APRED on all of the plan files (ap3d-ap1dvisit), go through each MJD chronologically
-    #--------------------------------------------------------------------------------------------
-    if 'apred' in steps:
-        rootLogger.info('')
-        rootLogger.info('----------------')
-        rootLogger.info('7) Running APRED')
-        rootLogger.info('================')
-        rootLogger.info('')
-        chkexp,chkvisit = runapred(load,mjds,**kws)
-            
+        planfiles,chkexp,chkvisit = stage2d.runvisit(load,mjds,slurmpars,clobber=clobber,
+                                                      logger=rootLogger)
+
     # 7) Run "rv" on all unique stars
     #--------------------------------
     if 'rv' in steps:
         rootLogger.info('')
         rootLogger.info('--------------------------------')
-        rootLogger.info('8) Running RV+Visit Combination')
+        rootLogger.info('9) Running RV+Visit Combination')
         rootLogger.info('================================')
         rootLogger.info('')
         chkrv = runrv(load,mjds,limited=rvlimited,inputlist=inputlist,**kws)
@@ -4963,7 +5255,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
     if 'summary' in steps:
         rootLogger.info('')
         rootLogger.info('-----------------------')
-        rootLogger.info('9) Create summary files')
+        rootLogger.info('10) Create summary files')
         rootLogger.info('=======================')
         rootLogger.info('')
         runsumfiles(load,mjds,logger=rootLogger)
@@ -4973,7 +5265,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
     if 'unified' in steps:
         rootLogger.info('')
         rootLogger.info('---------------------------------------------')
-        rootLogger.info('10) Generating unified MWM directory structure')
+        rootLogger.info('11) Generating unified MWM directory structure')
         rootLogger.info('=============================================')
         rootLogger.info('')
         #rununified(load,mjds,**kws)
@@ -4983,7 +5275,7 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
     if 'qa' in steps:
         rootLogger.info('')
         rootLogger.info('--------------')
-        rootLogger.info('11) Running QA')
+        rootLogger.info('12) Running QA')
         rootLogger.info('==============')
         rootLogger.info('')
         runqa(load,mjds,**kws)

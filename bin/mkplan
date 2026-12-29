@@ -24,6 +24,8 @@ if __name__ == "__main__":
     parser.add_argument('telescope', type=str, nargs=1, help='Telescope')
     parser.add_argument('--pbskey', type=str, nargs=1, default='', help='Slurm key')
     parser.add_argument('--clobber', action='store_true', help='Overwrite any existing files')
+    parser.add_argument('--visits', action='store_true',
+                        help='Only the visit and sky plans, from the recipes (the visit step)')
     parser.add_argument('--verbose', action='store_true', help='Verbose output')
     args = parser.parse_args()
 
@@ -49,6 +51,19 @@ if __name__ == "__main__":
     
     logger.info(' ')
     logger.info('Making plan files for MJD='+str(mjd))
+
+    # The visit step (M8): the visit and sky plans from what the exposures
+    #   were calibrated with; no cal, dark or extra plans
+    if args.visits:
+        from apogee_drp.plan import stage2d
+        load = apload.ApLoad(apred=apred,telescope=telescope)
+        # (write_visit_plans loads the plans into the database; check_plan
+        #  is not used, it needs the MJD5 file this path does not write)
+        planfiles = stage2d.write_visit_plans(load,mjd,pbskey=pbskey,clobber=clobber,logger=logger)
+        now = datetime.datetime.now()
+        logger.info("End: "+now.strftime("%Y-%m-%d %H:%M:%S"))
+        logger.info("elapsed: {:.2f} sec".format(time.time()-start))
+        sys.exit(0)
 
     # Make the MJD5 file
     plandicts,planfiles0 = mkplan.make_mjd5_yaml(mjd,apred,telescope,clobber=clobber,logger=logger)

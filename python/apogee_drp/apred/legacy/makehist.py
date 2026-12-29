@@ -1,21 +1,31 @@
-"""Run the ``makehist`` command for one night (nightly dark-current histograms)."""
+"""Run the ``makehist`` command for one night: the persistence history
+(apHist and the apTrapState files; see :mod:`apogee_drp.apred.cal.history`)."""
 
 from __future__ import annotations
 
 import subprocess
 
 
-def makehist(mjd, *, apred, dark=None, clobber=False, runner=subprocess.run):
-    """Run ``makehist <mjd> --apred <apred> [--darkid <dark>] [--clobber]``.
+def makehist(mjd, *, apred, telescope="apo25m", persistmodel=None, chips=None,
+             dark=None, clobber=False, runner=subprocess.run):
+    """Run ``makehist <mjd...> --apred <apred> --telescope <telescope>
+    [--persistmodel <id>] [--chips <chips>] [--darkid <dark>] [--clobber]``.
 
     Parameters
     ----------
-    mjd : int
-        MJD of the night.
+    mjd : int or sequence of int
+        MJD(s) of the night(s); makehist runs them in time order.
     apred : str, keyword-only
         Reduction version.
+    telescope : str, optional, keyword-only
+        Default "apo25m".
+    persistmodel : int, optional, keyword-only
+        apPersistModel ID.  Default: from the master calibration index.
+    chips : str, optional, keyword-only
+        Chips, e.g. "b".  Default: those with the trap model.
     dark : int, optional, keyword-only
-        Dark calibration ID to compare with.  Default None.
+        apDark ID subtracted from the lit exposures.  Default: from the
+        master calibration index.
     clobber : bool, optional, keyword-only
         Remake the products.  Default False.
     runner : callable, optional, keyword-only
@@ -32,10 +42,15 @@ def makehist(mjd, *, apred, dark=None, clobber=False, runner=subprocess.run):
     subprocess.CalledProcessError
         If the command fails.
     """
-    command = ["makehist", f"{int(mjd):05d}", "--apred", str(apred)]
+    mjds = [mjd] if isinstance(mjd, (int, str)) else list(mjd)
+    command = ["makehist"] + [f"{int(m):05d}" for m in mjds] + \
+        ["--apred", str(apred), "--telescope", str(telescope)]
+    if persistmodel is not None:
+        command.extend(["--persistmodel", str(int(persistmodel))])
+    if chips is not None:
+        command.extend(["--chips", str(chips)])
     if dark is not None:
         command.extend(["--darkid", str(int(dark))])
     if clobber:
         command.append("--clobber")
     return runner(command, check=True)
-

@@ -23,7 +23,8 @@ from __future__ import annotations
 from typing import Dict
 
 from .calibration import (BPM, EPSF, DarkCal, DarkRate, Detector, FlatCal,
-                          FluxCal, LineList, Littrow, LSFCal, LSFMonitor, Persist, PSFCal,
+                          FluxCal, LineList, Littrow, LSFCal, LSFMonitor, Persist, PersistHist,
+                          PersistModel, PSFCal, TrapState,
                           PSFModel, Sparse, TelluricGrid, Trace, WaveCal,
                           WaveFPI)
 from .fitsio import HDU, Layout
@@ -193,6 +194,27 @@ _add(Layout("Persist", Persist, (
     HDU("mask", "PERSIST", dtype="i2"),
     HDU("ratio", "PERSIST_RATE", aliases=("RATIO",), dtype="f4"),
 ), description="persistence mask"))
+_add(Layout("PersistModel", PersistModel, (
+    HDU(None, cards=(("PMODEL", ("TRAP", "Persistence model type")),)),
+    HDU("taus", "TAUS", dtype="f8", cards=(("BUNIT", "s"),)),
+    HDU("pops", "POPULATIONS", kind="table", case="upper"),
+    HDU("pixels", "PIXELS", kind="table", case="upper"),
+    HDU("N", "TRAPS", dtype="f4", compress=("GZIP_2", 0.0),  # lossless
+        cards=(("BUNIT", "ADU"),)),
+), chips=("b", "c"), description="persistence trap model"))
+_add(Layout("Hist", PersistHist, (
+    EMPTY,
+    HDU("exposures", "EXPOSURES", kind="table", case="upper"),
+    HDU("endstate", "ENDSTATE", dtype="f4", optional=True),
+    # One per lit exposure; a night of darks only has none.
+    HDU("rates", "RATE", dtype="f4", repeat=True, optional=True, compress=("RICE_1", 0.1),
+        cards=(("BUNIT", "ADU/read"),)),
+), chips=("b", "c"), description="nightly exposure history for persistence"))
+_add(Layout("TrapState", TrapState, (
+    EMPTY,
+    HDU("amplitudes", "AMPLITUDES", dtype="f4", compress=("RICE_1", 0.01),
+        cards=(("BUNIT", "ADU"),)),
+), chips=("b", "c"), description="persistence trap state at the start of an exposure"))
 
 # --- Traces and PSFs --------------------------------------------------------
 

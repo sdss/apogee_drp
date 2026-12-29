@@ -70,6 +70,7 @@ from ...utils import apload
 from ...utils.bitmask import PixelBitMask
 from ...utils import numerics
 from .utils import average_calibration_frames, product_build_lock
+from .extraction import BuilderSpectra, DARK_UTR_3D, LAMP_3D
 
 CHIPS = ("a", "b", "c")
 
@@ -948,8 +949,8 @@ def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
     average : int, optional, keyword-only
         Smoothing width in columns for :func:`find_traces`.  Default 50.
     clobber : bool, optional, keyword-only
-        Rebuild, and remake the ap2D file, even if they exist.  Default
-        False.
+        Rebuild even if it exists.  Default False.  The exposure is
+        always processed afresh, in ``fiber/work/<frameid>/``.
     unlock : bool, optional, keyword-only
         Remove a stale lock file before building.  Default False.
     verbose : bool, optional, keyword-only
@@ -992,12 +993,12 @@ def build_fiber(frameid, *, apred="daily", telescope="apo25m", darkid=None,
 
         # The y shift of the reference positions, per chip
         shifts = np.broadcast_to(0.0 if yshift is None else yshift, (3,))
-        # Reduce the flat to 2D
-        ap3d.process_exposures(
-            [frameid], load=load, darkid=darkid, flatid=flatid,
-            bpmid=bpmid, overwrite=clobber, verbose=verbose,
-            detect_cosmic_rays=False, up_the_ramp=False, nfowler=1)
-        frames = load.frame(frameid)
+        # Reduce the flat to 2D: its own 3D settings, in fiber/work/<frameid>/
+        #  (deleted after)
+        with BuilderSpectra(load, "fiber", frameid, verbose=verbose) as work:
+            work.ap3d([frameid], darkid=darkid, flatid=flatid, bpmid=bpmid,
+                      settings=LAMP_3D)
+            frames = work.frame(frameid)
         # Find the traces of each chip, add the fibers not found from the
         #  reference, and write them
         for index, chip in enumerate(CHIPS):
@@ -1070,8 +1071,8 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
         Scattered light removal, see :func:`build_empirical_psf_idl`.
         Default 2.
     clobber : bool, optional, keyword-only
-        Rebuild, and reprocess the exposures, even if they exist.
-        Default False.
+        Rebuild even if it exists.  Default False.  The exposures are
+        always processed afresh, in ``sparse/work/<id>/``.
     unlock : bool, optional, keyword-only
         Remove a stale lock file before building.  Default False.
     verbose : bool, optional, keyword-only
@@ -1112,30 +1113,29 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
         if not build:
             return
 
-        # Reduce the sparse exposures (up to maxread reads per chip), and
-        #  the darks taken with them, to 2D
-        ap3d.process_exposures(
-            exposures, load=load, darkid=darkid, flatid=flatid,
-            bpmid=bpmid, maxread=maxread, overwrite=clobber,
-            verbose=verbose, detect_cosmic_rays=False,
-            up_the_ramp=False, nfowler=1)
         dark_exposures = ([] if darkframes is None else [
             value for value in np.atleast_1d(darkframes).astype(int).tolist()
             if value > 0
         ])
-        if dark_exposures:
-            # IDL mkepsf: approcess(darkims,darkid=,/nocr,maxread=) -- no
-            # nfs=1, so the darks are up-the-ramp (unlike the sparse frames).
-            ap3d.process_exposures(
-                dark_exposures, load=load, darkid=darkid, bpmid=bpmid,
-                maxread=maxread, overwrite=clobber, verbose=verbose,
-                detect_cosmic_rays=False, up_the_ramp=True)
-        frames_by_exposure = {
-            exposure: load.frame(exposure) for exposure in exposures
-        }
-        dark_frames_by_exposure = {
-            exposure: load.frame(exposure) for exposure in dark_exposures
-        }
+        # Its own 3D settings, in sparse/work/<outid>/ (deleted after)
+        with BuilderSpectra(load, "sparse", outid, verbose=verbose) as work:
+            work.ap3d(exposures, darkid=darkid, flatid=flatid, bpmid=bpmid,
+                      maxread=maxread, settings=LAMP_3D)
+            darks_only = [value for value in dark_exposures
+                          if value not in exposures]
+            if darks_only:
+                # IDL mkepsf: approcess(darkims,darkid=,/nocr,maxread=) -- no
+                # nfs=1, so the darks are up-the-ramp (unlike the sparse
+                # frames).  An exposure in both lists keeps its first ap2D,
+                # as when the old code skipped an existing ap2D.
+                work.ap3d(darks_only, darkid=darkid, bpmid=bpmid,
+                          maxread=maxread, settings=DARK_UTR_3D)
+            frames_by_exposure = {
+                exposure: work.frame(exposure) for exposure in exposures
+            }
+            dark_frames_by_exposure = {
+                exposure: work.frame(exposure) for exposure in dark_exposures
+            }
         chip_images = []
         bits = PixelBitMask().badval()
         for index, chip in enumerate(CHIPS):
@@ -1179,7 +1179,7 @@ def build_sparse(frames, *, apred="daily", telescope="apo25m", darkid=None,
 def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
               flatid=None, bpmid=None, sparseid=None, fiberid=None,
               littrowid=None, average=50, clobber=False, unlock=False,
-              verbose=False):
+              verbose=False, work=None):
     """Build the PSF calibration (apPSF, apEPSF, apETrace) of a flat exposure.
 
     Python version of IDL ``mkpsf.pro``/``mkepsf.pro``.  The empirical
@@ -1218,12 +1218,17 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
     average : int, optional, keyword-only
         Smoothing width in columns.  Default 50.
     clobber : bool, optional, keyword-only
-        Rebuild, and remake the ap2D file, even if they exist.  Default
-        False.
+        Rebuild even if it exists (and remake the ap2D file, unless
+        ``work`` is given).  Default False.
     unlock : bool, optional, keyword-only
         Remove a stale lock file before building.  Default False.
     verbose : bool, optional, keyword-only
         Print progress.  Default False.
+    work : BuilderSpectra, optional, keyword-only
+        Process the exposure afresh into this builder's work directory and
+        read it from there (the Littrow builder).  Default None: the
+        exposures directory, reusing an existing ap2D unless ``clobber``,
+        as the nightly PSF always has.
 
     Returns
     -------
@@ -1269,13 +1274,16 @@ def build_psf(frameid, *, apred="daily", telescope="apo25m", darkid=None,
         psf_files = outputs[0:3]
         epsf_files = outputs[3:6]
         trace_files = outputs[6:9]
-        # Reduce the flat to 2D
-        ap3d.process_exposures(
-            [frameid], load=load, darkid=darkid, flatid=flatid,
-            bpmid=bpmid, littrowid=littrowid, overwrite=clobber,
-            verbose=verbose, detect_cosmic_rays=False,
-            up_the_ramp=False, nfowler=1)
-        frames = load.frame(frameid)
+        # Reduce the flat to 2D (in the work directory, if given)
+        settings = dict(darkid=darkid, flatid=flatid, bpmid=bpmid,
+                        littrowid=littrowid, settings=LAMP_3D)
+        if work is not None:
+            work.ap3d([frameid], **settings)
+            frames = work.frame(frameid)
+        else:
+            ap3d.process_exposures([frameid], load=load, overwrite=clobber,
+                                   verbose=verbose, **settings)
+            frames = load.frame(frameid)
         for index, chip in enumerate(CHIPS):
             frame = frames[chip]
             # 1. The traces, matched to the fiber calibration

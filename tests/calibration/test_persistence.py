@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from apogee_drp.apred.cal import extraction
 from astropy.io import fits
 
 from apogee_drp.apred import makecal
@@ -244,6 +245,9 @@ def patch_builder(monkeypatch, tmp_path):
         return frames if chip is None else frames[chip]
     load.frame = load_frame
     load.frame_calls = frame_calls
+    # The builder reads its work directory's ap2D
+    monkeypatch.setattr(extraction.BuilderSpectra, "frame",
+                        lambda self, number, chip=None: load_frame(number, chip))
     return load, lock_calls, process_calls
 
 
@@ -255,10 +259,11 @@ def test_build_persist_processes_and_writes_all_chips(monkeypatch, tmp_path):
     assert result is None
     args, kwargs = process_calls[0]
     assert args[1] == [10, 20]
-    assert kwargs == {
-        "cmjd": "60000", "darkid": 30, "flatid": 40,
-        "clobber": False, "unlock": False, "verbose": True,
-    }
+    # Into persist/work/99/ (afresh), removed afterwards
+    assert isinstance(args[0], extraction.BuilderSpectra)
+    assert args[0].workdir.parts[-3:] == ("persist", "work", "99")
+    assert not args[0].workdir.exists()
+    assert kwargs == {"cmjd": "60000", "darkid": 30, "flatid": 40}
     for chip, filename in zip("abc", load.product_files("persist", 99)):
         with fits.open(filename) as hdul:
             np.testing.assert_array_equal(hdul[0].data, 1)
@@ -309,7 +314,7 @@ def test_clobber_rebuilds_complete_product(monkeypatch, tmp_path):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
         Path(filename).write_bytes(b"old")
     persist.build_persist(99, 10, 20, clobber=True)
-    assert process_calls[0][1]["clobber"] is True
+    assert len(process_calls) == 1
     assert Path(outputs[0]).read_bytes() != b"old"
 
 

@@ -81,6 +81,12 @@ class HDU:
         HISTORY lines for new data.
     case : {"upper", "lower"}
         Column-name case for a new table.
+    compress : (str, float), optional
+        Write a new image as a tile-compressed HDU: (compression type,
+        quantization step).  A float image is quantized to the step given
+        (absolute, in the image's units) before compressing, e.g.
+        ``("RICE_1", 0.01)``; step 0 with a GZIP type is lossless.  Not
+        for the primary HDU.
     """
 
     field: Optional[str]
@@ -94,6 +100,7 @@ class HDU:
     fill: Optional[float] = None
     cards: Tuple[Tuple[str, Any], ...] = ()
     history: Tuple[str, ...] = ()
+    compress: Optional[Tuple[str, float]] = None
     case: str = "upper"
 
     def names(self) -> set:
@@ -424,7 +431,10 @@ def read_layout(filename: str | Path, layout: Layout, container=None, *,
             take = True if wanted is None else (spec.field in wanted)
             if spec.repeat:
                 items, headers = [], []
-                for j in range(max(position, 0), len(hdul)):
+                # Start right after the previous match if that is earlier
+                # than the layout position: a missing optional HDU before
+                # the repeated ones shifts them forward.
+                for j in range(max(min(position, last + 1), 0), len(hdul)):
                     if j in used or not _kind_matches(hdul[j], spec.kind):
                         continue
                     used.add(j)
@@ -537,6 +547,11 @@ def _image_hdu(value, spec: HDU, info: IOInfo, name: str, header, *, primary=Fal
         header = _clean_header(header)
     if primary:
         return fits.PrimaryHDU(data, header=header)
+    if spec.compress is not None:
+        ctype, step = spec.compress
+        # A negative quantize_level is an absolute step (cfitsio convention).
+        return fits.CompImageHDU(data, header=header, compression_type=ctype,
+                                 quantize_level=-abs(float(step)))
     if compress and data.ndim > 0 and data.size > 0:
         return compressed_hdu(data, header)
     return fits.ImageHDU(data, header=header)

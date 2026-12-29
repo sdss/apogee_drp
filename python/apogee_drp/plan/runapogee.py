@@ -8,7 +8,8 @@ import pdb
 from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,plan,email,info
 from ..database import apogeedb
-from . import mkplan, check, apogeedrp
+from .. import dailylsf_enabled
+from . import mkplan, check, apogeedrp, masterqa
 from sdss_access.path import path
 from astropy.io import fits
 from astropy.table import Table
@@ -331,6 +332,10 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
             mjds = [mjd5,mjd5+1,mjd5+2,mjd5+3]
         else:
             mjds = [mjd5]
+        # The persistence histories (apHist, apTrapState) first: ap3d reads
+        #  each exposure's apTrapState for the chips with a trap model.
+        #  Nights without a trap model in the calibration index are skipped.
+        apogeedrp.runhist(load,mjds,slurm,clobber=clobber,logger=rootLogger)
         chk3d = apogeedrp.runap3d(load,mjds,slurm,clobber=clobber,logger=rootLogger)        
     else:
         rootLogger.info('No exposures to process with AP3D')
@@ -339,7 +344,8 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
     # Do QA check of the files
     rootLogger.info(' ')
     rootLogger.info('Doing quality checks on all exposures')
-    qachk = check.check(expinfo['num'],apred,telescope,verbose=True,logger=rootLogger)
+    qachk = masterqa.stored_check(load,expinfo['num'],exptypes=expinfo['exptype'],
+                                  verbose=True,logger=rootLogger)
     rootLogger.info(' ')
 
     
@@ -367,11 +373,37 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
             chkcal = apogeedrp.rundailycals(load,mjds,slurm,caltypes=caltypes,
                                             clobber=clobber,logger=rootLogger)
             rootLogger.info('Incremental processing: Regular daily calibration products')
-        # Now make regular daily cals for this night
-        chkcal = apogeedrp.rundailycals(load,[mjd5],slurm,clobber=clobber,logger=rootLogger)
+        # Now make regular daily cals for this night, around the 2d step
+        #  (design docs/design/ap2d-stage.md): the PSFs, then every
+        #  exposure's ap1X, then the other cals from those ap1X
+        chkcal = apogeedrp.rundailycals(load,[mjd5],slurm,caltypes=['psf'],
+                                        clobber=clobber,logger=rootLogger)
     else:
         rootLogger.info('No calibration files to run')
         chkcal = None
+
+    # The 2d step: every exposure's ap1X, with the night's recipes
+    from apogee_drp.plan import stage2d
+    rootLogger.info('')
+    rootLogger.info('-------------------------------------')
+    rootLogger.info('2b) Extracting the exposures (2d step)')
+    rootLogger.info('=====================================')
+    chk2d = stage2d.run2d(load,[mjd5],slurm,clobber=clobber,logger=rootLogger)
+
+    # The other daily cals, from the ap1X
+    if len(calind)>0:
+        cals = ['flux','arcs','dailywave','fpi','dailylsf','telluric']
+        if not dailylsf_enabled():
+            cals.remove('dailylsf')   # only once DailyLSF is switched on
+        chkcal = apogeedrp.rundailycals(load,[mjd5],slurm,caltypes=cals,
+                                        clobber=clobber,logger=rootLogger)
+
+    # The calib1d step: every exposure's ap1D
+    rootLogger.info('')
+    rootLogger.info('-------------------------------------------')
+    rootLogger.info('2c) Calibrating the exposures (calib1d step)')
+    rootLogger.info('===========================================')
+    chk1d = stage2d.runcalib1d(load,[mjd5],slurm,clobber=clobber,logger=rootLogger)
 
 
     # Make MJD5 and plan files
@@ -383,8 +415,10 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
     rootLogger.info('====================')
     # Default is to remake the plan files, just in case something changed since
     #  the same thing this was run.  For example, the daily wave crashed and it
-    #  tried to use an old multiwave file
-    planfiles = apogeedrp.makeplanfiles(load,[mjd5],slurm,clobber=True,logger=rootLogger)        
+    #  tried to use an old multiwave file.  Only the visit and sky plans, from
+    #  what the exposures were calibrated with (no cal, dark or extra plans)
+    planfiles = apogeedrp.makeplanfiles(load,[mjd5],slurm,clobber=True,logger=rootLogger,
+                                        visits=True)
     nplanfiles = len(planfiles)
     # Start entry in daily_status table
     daycat = np.zeros(1,dtype=np.dtype([('mjd',int),('telescope',(str,10)),('nplanfiles',int),
@@ -405,7 +439,9 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
         rootLogger.info('----------------')
         rootLogger.info('4) Running APRED')
         rootLogger.info('================')
-        chkexp,chkvisit = apogeedrp.runapred(load,[mjd5],slurm,clobber=clobber,logger=rootLogger)
+        # ap1dvisit only, on the visit and sky plans (the ap1Ds are calib1d's)
+        chkexp,chkvisit = apogeedrp.runapred(load,[mjd5],slurm,clobber=clobber,logger=rootLogger,
+                                             flag='100',prefixes=stage2d.VISIT_PLAN_PREFIXES)
     else:
         rootLogger.info('No plan files to run')
         chkexp,chkvisit = None,None

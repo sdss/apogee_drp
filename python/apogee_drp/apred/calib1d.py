@@ -15,9 +15,13 @@ the calibrated ap1D (design: docs/design/ap2d-stage.md, section 4.5):
 4. Fit the shift of this exposure, on the flux-calibrated spectra in
    memory: FPI lines (``fpi.fpishift``) or sky lines (``wave.skyshift``).
    A failed shift leaves the wavelengths unshifted, with WSHIFTOK = F.
+   With the FPI shift the sky shift is fitted too, as a check: the
+   difference FPI - sky (km/s, median over fibers and pixels) goes in
+   FPISKY (and FPISKYA/B/C per chip); the wavelengths stay the FPI ones.
 5. Write the ap1D (``1D`` layout plus FLUXCAL) atomically, with the
    header cards of the calibration (FLUXFILE, WAVEFILE, FPIFILE, the
-   shift) and the new cards RAWFILE, WSHIFT, WSHIFTOK, FPIFLUX, CALBKEY.
+   shift) and the new cards RAWFILE, WSHIFT, WSHIFTOK, FPIFLUX, FPISKY,
+   CALBKEY.
 
 The extension headers (FLUX, ERROR, MASK from the ap1X; WAVELENGTH,
 WAVEPARS, FPITABLE as skycal and fpi1dwavecal wrote them) and the HISTORY
@@ -25,9 +29,8 @@ lines are those of today's ap1D, so the files differ from today's only in
 the new cards, FLUXCAL and, by ~1e-7 relative, FLUX and ERROR (the
 division now starts from the float32 ap1X).
 
-``run`` does one exposure.  ``ap2d.ap2d`` (the plan-file shim) calls it
-for each frame of a plan; the calib1d driver (M6) will call it per
-exposure from the recipes.
+``run`` does one exposure.  The calib1d driver (plan/stage2d.py) calls it
+per exposure from the night's recipes, through ``ap2d --recipefile``.
 """
 
 import os
@@ -52,6 +55,8 @@ FPI_MINFLUX = 20.0      # median chip-b FPI-fiber flux per read; ~65 when lit
 
 # The shift methods
 SHIFTS = ('fpi','sky','none','auto')
+
+CLIGHT = 299792.458     # km/s
 
 
 def _rget(recipe,key,default=None):
@@ -304,8 +309,71 @@ def fpi_solution(fpiid,load):
     return _FPIWAVE[key]
 
 
+def wave_difference(wave1,wave2,step=16):
+    """ Median velocity difference wave1 - wave2 (km/s) of one chip.
+
+    Over all fibers and every ``step``-th pixel where both wavelength
+    arrays are finite and positive.  None if there are no such pixels.
+    """
+    w1 = np.asarray(wave1,dtype=float)[:,::step]
+    w2 = np.asarray(wave2,dtype=float)[:,::step]
+    good = np.isfinite(w1) & np.isfinite(w2) & (w1>0) & (w2>0)
+    if not np.any(good):
+        return None
+    return float(np.median(CLIGHT*(w1[good]-w2[good])/w2[good]))
+
+
+def fpisky_check(frame,fpiwaves,waveid,skyrows,load,mjd):
+    """ The FPI - sky check of an FPI-shifted exposure (design section 4.7).
+
+    Fits the sky-line shift of the same flux-calibrated frame against the
+    base solution ``waveid`` and compares the two wavelength arrays.
+
+    Parameters
+    ----------
+    frame : dict of HDULists
+       The flux-calibrated chips (as run() passes them to the shift fits).
+    fpiwaves : ndarray (3, 300, 2048)
+       The FPI-shifted wavelengths (fpi.fpishift's 'waves').
+    waveid : int
+       The base wavelength solution (DailyWave or apWave).
+    skyrows : ndarray
+       Sky-fiber rows.
+    load : ApLoad
+    mjd : int
+
+    Returns
+    -------
+    dict
+       ok : bool, the sky shift was fitted
+       w : the sky-shift parameters (or None)
+       chips : list of the per-chip FPI - sky differences (km/s, or None)
+       fpisky : the median of the chip values (km/s), or None
+       reason : str, why there is no value
+    """
+    out = {'ok':False,'w':None,'chips':[None,None,None],'fpisky':None,'reason':''}
+    if waveid in (None,0) or skyrows is None or len(skyrows)==0:
+        out['reason'] = 'no base wavelength solution or no sky fibers'
+        return out
+    wavesol = wave_solution(waveid,load)
+    res = wave.skyshift(frame,skyrows,wavesol[3],skylines(),telescope=load.telescope,
+                        mjd=int(mjd),instrument=load.instrument)
+    if not res['ok'] or res['w'] is None:
+        out['reason'] = 'sky-line fit failed'
+        return out
+    out['ok'], out['w'] = True, res['w']
+    sky = sky_wave_hdus(wavesol,res['w'],load,waveid)
+    out['chips'] = [wave_difference(fpiwaves[i],sky[ch][0].data) for i,ch in enumerate(CHIPS)]
+    vals = [v for v in out['chips'] if v is not None]
+    if len(vals)>0:
+        out['fpisky'] = float(np.median(vals))
+    else:
+        out['reason'] = 'no overlapping wavelengths'
+    return out
+
+
 def run(num,load,recipe,indir=None,outdir=None,shift=None,skyrows=None,
-        nosky=False,strict=True,write=True,verbose=False):
+        nosky=False,strict=True,write=True,verbose=False,fpicheck=True):
     """ Calibrate one exposure: its ap1X into its ap1D.
 
     Parameters
@@ -331,12 +399,15 @@ def run(num,load,recipe,indir=None,outdir=None,shift=None,skyrows=None,
     strict : bool, optional
        True (the calib1d step): an ap1D is written only when it can be
        flux-calibrated and given wavelengths (rule 1); otherwise none is
-       written and the status says what is missing.  False (the plan-file
-       shim): write what today's ap2d writes, e.g. a flux-calibrated ap1D
-       without wavelengths for a cal plan.
+       written and the status says what is missing.  False: write what the
+       old plan-file ap2d wrote, e.g. a flux-calibrated ap1D without
+       wavelengths (kept for tests and by-hand use).
     write : bool, optional
        Write the ap1D.  Default True.
     verbose : bool, optional
+    fpicheck : bool, optional
+       With the FPI shift, also fit the sky shift and record FPI - sky
+       (fpisky_check).  Default True.
 
     Returns
     -------
@@ -352,6 +423,8 @@ def run(num,load,recipe,indir=None,outdir=None,shift=None,skyrows=None,
        w : ndarray (4) or None, the sky-line fit
        linestr, use : the sky lines (skyshift), for the QA plots
        fpi : the fpishift result, or None
+       fpisky : float or None, FPI - sky (km/s; FPI shift only)
+       fpisky_chips : list of the per-chip values
        calbkey : str
     """
     num = int(num)
@@ -365,6 +438,7 @@ def run(num,load,recipe,indir=None,outdir=None,shift=None,skyrows=None,
         raise ValueError('shift must be one of '+','.join(SHIFTS))
     out = {'status':'success','reason':'','files':[],'frame':None,'shift_used':'none',
            'shift_ok':True,'fpiflux':None,'w':None,'linestr':None,'use':None,'fpi':None,
+           'fpisky':None,'fpisky_chips':[None,None,None],
            'calbkey':calibration_key(fluxid,waveid,fpiid,shift,responseid)}
 
     # 1. The ap1X
@@ -446,6 +520,19 @@ def run(num,load,recipe,indir=None,outdir=None,shift=None,skyrows=None,
             phdu.header['EXTNAME'] = 'WAVEPARS'
             wavehdus[ch] = (whdu, phdu, Table(res['linestr'][ichip]))
         out['shift_used'] = 'fpi'
+        # The check: the sky shift of the same frame (wavelengths unchanged)
+        if fpicheck and waveid > 0 and not nosky:
+            if skyrows is None:
+                skyrows, nosky = recipe_sky_rows(recipe,load)
+            if not nosky:
+                mjd = _rget(recipe,'mjd',load.cmjd(num))
+                chk = fpisky_check(frame,res['waves'],waveid,skyrows,load,mjd)
+                out['fpisky'], out['fpisky_chips'] = chk['fpisky'], chk['chips']
+                if chk['fpisky'] is None:
+                    print('FPI - sky check for frame ',num,': ',chk['reason'])
+                else:
+                    print('FPI - sky (km/s) for frame ',num,': %.4f' % chk['fpisky'],
+                          ' chips: ',chk['chips'])
     elif waveid > 0:
         wavesol = wave_solution(waveid,load)
         w = np.zeros(4)
@@ -499,6 +586,12 @@ def run(num,load,recipe,indir=None,outdir=None,shift=None,skyrows=None,
         head['WSHIFTOK'] = (bool(out['shift_ok']), 'the shift was fitted')
         if out['fpiflux'] is not None:
             head['FPIFLUX'] = (out['fpiflux'], 'FPI-fiber flux per read, chip b')
+        if out['fpisky'] is not None:
+            head['FPISKY'] = (round(out['fpisky'],5), 'FPI - sky shift, km/s (median)')
+            for ich,cname in enumerate('ABC'):
+                if out['fpisky_chips'][ich] is not None:
+                    head['FPISKY'+cname] = (round(out['fpisky_chips'][ich],5),
+                                            'FPI - sky shift, km/s, chip '+cname.lower())
         head['CALBKEY'] = (out['calbkey'], 'calibration key')
         chip1d = ChipFrame(flux=c['flux'], err=c['err'], mask=c['mask'], header=head)
         for field in ('flux','err','mask'):

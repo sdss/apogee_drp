@@ -91,9 +91,23 @@ if __name__ == '__main__' :
             cmd = ['ap3d','--planfile',planfile]
             if args.clobber: cmd += ['--clobber']
             subprocess.call(cmd)
-        # ap2d (IDL apred always passes --clobber)
+        # ap2d: the plan's exposures through the 2d and calib1d substeps,
+        #  with the recipes recorded for their night (apRecipe-MJD.yaml,
+        #  written by the drivers' 2d/calib1d steps); IDL apred always
+        #  passes --clobber
         if (bits & 2) != 0:
-            subprocess.call(['ap2d','--planfile',planfile,'--clobber'])
+            from apogee_drp.utils import plan as plan_utils, apload
+            from apogee_drp.plan import stage2d
+            planstr = plan_utils.load(planfile,np=True)
+            load = apload.ApLoad(apred=planstr['apred_vers'],telescope=planstr['telescope'])
+            nums = [str(int(n)) for n in planstr['APEXP']['name']]
+            recfile = stage2d.recipe_file(load,int(planstr['mjd']))
+            if not os.path.exists(recfile):
+                print(recfile+' not found: run the 2d and calib1d steps for MJD '+str(planstr['mjd'])+
+                      ' first (apogeedrp.run steps 2d,calib1d), which record the recipes')
+                sys.exit(1)
+            subprocess.call(['ap2d','--num']+nums+['--apred',load.apred,'--telescope',load.telescope,
+                             '--recipefile',recfile,'--substeps','2d,calib1d','--clobber'])
         # ap1dvisit, with the visit rows loaded into the database
         if (bits & 4) != 0:
             from apogee_drp.apred.ap1dvisit import ap1dvisit

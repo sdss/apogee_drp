@@ -77,6 +77,14 @@ def _triplet(load, root, num, mjd=None):
     return [str(load.filename(root, num=int(num), mjd=mjd, chip=c)) for c in CHIPS]
 
 
+def _spectrum_files(load, num, mjd=None):
+    """An exposure's unfluxed spectra: its ap1X, else its ap1D (older
+    nights).  If it has neither, the ap1D names (which do not exist)."""
+    from .extraction import uncalibrated_files
+    files = uncalibrated_files(load, num, mjd=mjd)
+    return files if files is not None else _triplet(load, "1D", num, mjd)
+
+
 def monitor_path(load, refid, mjd, source):
     """Path of the per-night measurement table (next to the reference apLSF)."""
     lsfdir = Path(load.filename("LSF", num=int(refid), chip="a")).parent
@@ -200,10 +208,10 @@ def measure_lsf_night(mjd, *, load, refid, source, reference=None, nproc=1,
     exposures = _night_exposures(load, mjd)
     if source == "FPI":
         nums = [n for n, e, _ in exposures if e == "FPI"]
-        groups = [_triplet(load, "1D", n, mjd) for n in nums]
+        groups = [_spectrum_files(load, n, mjd) for n in nums]
         keep = [all(os.path.exists(f) for f in g) for g in groups]
         nums = _spread([n for n, k in zip(nums, keep) if k], MAX_FPI_PER_NIGHT)
-        groups = [_triplet(load, "1D", n, mjd) for n in nums]
+        groups = [_spectrum_files(load, n, mjd) for n in nums]
         wavelengths = None
     else:
         # Wavelengths: the night's DailyWave, valid for every fiber (a single
@@ -213,14 +221,14 @@ def measure_lsf_night(mjd, *, load, refid, source, reference=None, nproc=1,
         nums = [n for n, e, arc in exposures if e == "ARCLAMP" and arc in ("UNE", "THAR")]
         if not all(os.path.exists(f) for f in wavelengths):
             nums = []
-        groups = [_triplet(load, "1D", n, mjd) for n in nums]
+        groups = [_spectrum_files(load, n, mjd) for n in nums]
         keep = [all(os.path.exists(f) for f in g) for g in groups]
         lamps = {n: arc for n, e, arc in exposures}
         usable = [n for n, k in zip(nums, keep) if k]
         thar = _spread([n for n in usable if lamps[n] == "THAR"], MAX_ARC_PER_NIGHT // 2)
         une = _spread([n for n in usable if lamps[n] == "UNE"], MAX_ARC_PER_NIGHT // 2)
         nums = sorted(thar + une)
-        groups = [_triplet(load, "1D", n, mjd) for n in nums]
+        groups = [_spectrum_files(load, n, mjd) for n in nums]
     if not groups:
         if verbose:
             print(f"{mjd}: no usable {source} exposures")

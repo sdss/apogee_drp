@@ -17,7 +17,7 @@ if __name__ == "__main__":
     parser.add_argument('observatory', type=str, nargs=1, default='apo', help='Observatory (apo or lco)')
     parser.add_argument('apred', type=str, nargs=1, help='APOGEE Reduction version')
     parser.add_argument('--mjd', type=str, nargs=1, help='MJD list/range')
-    parser.add_argument('--steps', type=str, nargs=1, help='Processing steps (setup, master, 3d, cal, plan, apred, rv, summary, unified, qa)')    
+    parser.add_argument('--steps', type=str, nargs=1, help='Processing steps (setup, master, hist, 3d, cal, plan, apred, rv, summary, unified, qa)')    
     parser.add_argument('--caltypes', type=str, nargs=1, help='Calibration types to run (master/daily cal)')
     parser.add_argument('--rvlimited', action='store_true', help='Limit visits for RV+combination to max input MJD')
     parser.add_argument('--nodes', type=int, nargs=1, default=5, help='How many nodes to use')

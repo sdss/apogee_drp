@@ -163,6 +163,68 @@ class Persist(FileData):
 
 
 @dataclass
+class PersistModel(FileData):
+    """Persistence trap model of one chip (apPersistModel).
+
+    The calibration the persistence correction runs on (see
+    :mod:`apogee_drp.apred.cal.persisttrap`).  ``taus``: (K,) release
+    times of the trap families (s); ``pops``: one row per trap population
+    with columns S0 (ADU), POW, TAU_C (s); ``pixels``: Y, X of the
+    covered pixels; ``N``: (P, K, npix) trap amounts (ADU).  The primary
+    header has IDLERATE, the release rate while the detector is idle
+    relative to the rate during reads.  (The old IDL apPersistModel of
+    chip c, a different format, is no longer used.)
+    """
+
+    taus: np.ndarray | None = None
+    pops: Table | None = None
+    pixels: Table | None = None
+    N: np.ndarray | None = None
+    header: fits.Header = _header()
+    filename: str = ""
+    extra: dict[str, Any] = _extra()
+
+
+@dataclass
+class PersistHist(FileData):
+    """Nightly exposure history of one chip (apHist).
+
+    What the persistence correction needs to know about every exposure of
+    a night.  ``exposures``: one row per exposure in time order, with NUM,
+    IMAGETYP, TSTART (Unix s), NREAD, READTIME (s) and LIT (whether it put
+    light on the detector); ``rates``: one (2048, 2048) float32 image per
+    lit exposure, in table order, the count rate in ADU per read (for a
+    saturated pixel, the ramp's total over nread - 1, as the trap model
+    was fitted), stored compressed to 0.1 ADU; ``endstate``: the
+    trap fill fractions (P, K, npix) at the end of the night (time ENDTIME
+    in the header), which seed the next night.
+    """
+
+    exposures: Table | None = None
+    endstate: np.ndarray | None = None
+    rates: List[np.ndarray] = field(default_factory=list)
+    header: fits.Header = _header()
+    filename: str = ""
+    extra: dict[str, Any] = _extra()
+
+
+@dataclass
+class TrapState(FileData):
+    """Trap state at the start of one exposure (apTrapState).
+
+    ``amplitudes``: (K, npix) float32 (stored compressed to 0.01 ADU), the charge (ADU) each trap family
+    has left to release in each pixel covered by the apPersistModel named
+    in the header (PMODEL); ap3d turns it into a per-read persistence
+    model.  Header: NUM, TSTART, PMODEL, NREAD, READTIME.
+    """
+
+    amplitudes: np.ndarray | None = None
+    header: fits.Header = _header()
+    filename: str = ""
+    extra: dict[str, Any] = _extra()
+
+
+@dataclass
 class PSFCal(FileData):
     """Trace and PSF of a dome flat (apPSF).
 

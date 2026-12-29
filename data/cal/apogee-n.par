@@ -112,10 +112,15 @@ littrow    56861 99999 13400052 13400052
 # persistence mask
 persist    55600 56860 04680019 4680019 4680018 0.03
 persist    56861 99999 13400061 13400061 13400060 0.03
-# persistence correction (note that chip c correction MJD range is hardwired in ap3d.pro)
-persistmodel    55600 56860 57184  
+# persistence correction: trap-model apPersistModel (PMODEL='TRAP', python ap3d + makehist).
+# 56804 = old chip c (fit pix3_c_free, docs/design/persistence.md).  The old IDL-format
+# model was 57184; IDL ap3d.pro cannot read the trap format.
+# 60840 = chip b, SDSS-V (fit pix_b_full on FPS-era nights; idle rate 0.1).  Not yet tested
+# on APOGEE-2N (56861-59144), so off there.
+persistmodel    55600 56860 56804
 #persistmodel    55600 56860     0
-persistmodel    56861 99999 0  
+persistmodel    56861 59144 0
+persistmodel    59145 99999 60840  
 # response function
 #response   55600 56860 01710042 1710042 1710042 423
 #response   56861 99999 01710042 1710042 1710042 423
