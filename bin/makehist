@@ -14,11 +14,13 @@ before; see apogee_drp.apred.cal.history for the details):
      mkplan uses), and the chips that have that trap model.
   2. List the night's raw exposures of each chip.
   3. Measure the count rate of every lit exposure (flats, arcs, dome
-     flats, science) with a quick read-difference reduction.
-  4. Write apHist-<chip>-<mjd> in exposures/<instrument>/<mjd>/.
-  5. Run the trap model through the night (seeded by the last
+     flats, science) from the average read difference stored in the .apz
+     file (the reads are not uncompressed).
+  4. Run the trap model through the night (seeded by the last
      night's apHist within 14 nights, if any) and write apTrapState-<chip>-<num> for every
-     exposure, beside its ap2D; store the end-of-night state in apHist.
+     exposure, beside its ap2D.
+  5. Write apHist-<chip>-<mjd> in exposures/<instrument>/<mjd>/, with the
+     end-of-night state.  It comes last, so a night with an apHist is complete.
 
 Nights whose apHist exists are skipped unless --clobber is given.
 
