@@ -722,6 +722,192 @@ def save_fpiwave(outfile,mjd5,fpinum,fpiwcoef,fpiwaves,fpilinestr,fpilines,apred
                        outfile.replace('WaveFPI','WaveFPI-'+chip))
 
         
+def load_fpi_wave(fpiid,load,vers=None,instrument=None):
+    """ Read the apWaveFPI solution of fpiid (for its MJD).
+
+    Returns
+    -------
+    dict
+       file : str
+          The apWaveFPI file name (chip-independent).
+       waveframe : dict
+          The three chip HDULists.
+       npoly, norder : int
+       waves : ndarray (3, 300, 2048)
+          Wavelengths of each chip.
+    """
+    if vers is None : vers = load.apred
+    if instrument is None : instrument = load.instrument
+    reduxdir = os.environ['APOGEE_REDUX']+'/'+vers+'/'
+    mjd = int(load.cmjd(fpiid))
+    print('loading fpiid wavelength solution: ', fpiid)
+    fpiwavefile = reduxdir+'cal/'+instrument+'/wave/'+load.prefix+'WaveFPI-%5d-%8d.fits' % (mjd,fpiid)
+    waveframe = load._readchip(fpiwavefile,load.prefix+'WaveFPI')
+    npoly = waveframe['a'][0].header['NPOLY']
+    norder = npoly-1
+    waves = np.zeros((3,300,2048),float)
+    for ichip,chip in enumerate(chips):
+        waves[ichip,:,:] = waveframe[chip][2].data
+    return {'file':fpiwavefile, 'waveframe':waveframe, 'npoly':npoly,
+            'norder':norder, 'waves':waves}
+
+
+def fpishift(frame,fpiwave,telescope='apo25m',verbose=False):
+    """ Wavelengths of one exposure from its FPI lines.
+
+    For each chip the FPI lines of the two FPI fibers (75 and 225, or 87
+    and 218 at lco25m) are matched to those of the apWaveFPI reference
+    (within 1.5 pixels), a linear surface is fitted to the X shifts
+    (fpisurfit, method 'xy'), and each fiber's reference wavelengths are
+    refitted at the shifted positions.  Fibers with bad wavelengths take
+    a neighbour's.
+
+    Parameters
+    ----------
+    frame : dict
+       The three chip HDULists of the ap1D, as ApLoad.ap1D gives them.
+    fpiwave : dict
+       The reference solution (load_fpi_wave).
+    telescope : str
+    verbose : bool
+
+    Returns
+    -------
+    dict
+       waves : ndarray (3, 300, 2048)
+       chippars : ndarray (3, 14, 300)
+          Wavelength coefficients in the WAVEPARS form.
+       coef : ndarray (3, norder+1, 300)
+       lincoef : ndarray (3, 4)
+          The surface fit of each chip.
+       lincoefs : list
+          The same, as fpisurfit returned them (for the header cards).
+       linestr : list of Table
+          FPI lines found on each chip.
+       mlinestr : list
+          Matched lines of each chip, with dx.
+       method : str
+          The surface-fit method.
+    """
+    waveframe = fpiwave['waveframe']
+    npoly = fpiwave['npoly']
+    norder = fpiwave['norder']
+    waves = fpiwave['waves']
+
+    # FPI fibers
+    fpirows = [75,225]
+    if telescope == 'lco25m': fpirows = [87,218]
+
+    newwaves = np.zeros((3,300,2048),float)
+    newcoef = np.zeros((3,norder+1,300),float)    
+    newchippars = np.zeros([3,14,300],float)
+    newlincoef = np.zeros([3,4],float)
+    alllinestr = []
+    allmlinestr = []
+    alllincoef = []
+
+    # Do each chip separately
+    for ichip,chip in enumerate(chips):
+        print('chip: ',chip)
+
+        # Find the FPI lines
+        linestr = fitlines(frame,fpirows,chips=[chip],verbose=verbose)
+        linestr['x'] = linestr['pars'][:,1]
+        
+        # Match up the lines with the reference frame
+        fpilinestr = Table(waveframe[chip][3].data)   # unique FPI lines
+        fpilines = Table(waveframe[chip][4].data)     # all lines, these already have lineid's and linewave 
+        fpilines['x'] = fpilines['pars'][:,1]
+        mlinestr = []     # matched lines
+        mfpilines = []    # matched lines
+        for f in fpirows:
+            indfpi, = np.where(fpilines['row']==f)
+            indline, = np.where(linestr['row']==f)
+            if len(indfpi)>0 and len(indline)>0:
+                fpilines1 = fpilines[indfpi]
+                linestr1 = linestr[indline]
+                # crossmatch the two lists of positions, find matches within 1 pixel
+                x1 = np.vstack((np.array(linestr1['pars'][:,1]),np.zeros(len(linestr1),float))).T
+                x2 = np.vstack((np.array(fpilines1['pars'][:,1]),np.zeros(len(fpilines1),float))).T
+                dist,ind = coords.crossmatch(x1,x2,max_distance=5.0)
+                gd, = np.where(dist<1.5)
+                print('row: ',f,' ',len(gd),' matches within 1.5 pixels')
+                ind1 = gd
+                ind2 = ind[gd]
+                if len(mlinestr)==0:
+                    mlinestr = linestr1[ind1]
+                    mfpilines = fpilines1[ind2]
+                else:
+                    mlinestr = np.append(mlinestr,linestr1[ind1])
+                    mfpilines = np.append(mfpilines,fpilines1[ind2])
+            else:
+                print('row: ',f,' No measured FPI lines')
+        mlinestr = dln.addcatcols(mlinestr,np.dtype([('dx',float)]))
+        mlinestr['dx'] = mlinestr['x']-mfpilines['x']
+
+        # Perform the linear surface fit
+        fpifitmethod = 'xy'
+        lincoef,xoffset = fpisurfit(mlinestr,mfpilines,method=fpifitmethod)
+        print('Xshift 2D fit coef: ',lincoef)
+        newlincoef[ichip,:] = lincoef
+    
+        # Get new wavelength solutions for each fiber using the
+        #  shifts in X position
+        # loop over rows
+        # [14,300]
+        #oldpars = frame[chip][5].data
+        x = np.arange(2048)
+        chipoffsets = [-143.8, 0.0, 154.4]  # mean chip offsets
+        for irow in np.arange(300):
+            # get wavelengths for the FPI reference frame
+            w1 = waves[ichip][irow,:]
+            x1 = x+xoffset[irow,:]  # new x positions
+            # refit polynomial
+            newcoef1 = robust.polyfit(x1,w1,norder)
+            newwave1 = robust.npp_polyval(x,np.flip(newcoef1))
+            newcoef[ichip,:,irow] = newcoef1
+            newwaves[ichip,irow,:] = newwave1
+            # 14 parameter chip coefficients
+            pw = npoly-1-np.arange(npoly)
+            #xoffset1 = oldpars[0,irow]
+            xoffset1 = -1023.5 + (ichip-1)*2048 + chipoffsets[ichip]
+            polypars = np.polyfit((x+xoffset1)/3000.,newwave1,norder)  # refit for (x+xoffset)/3000 values
+            newchippars[ichip,:,irow] = np.append([xoffset1, 0., 0., 1., 0., 0.], 
+                                                  np.flip( np.append(np.zeros(8-npoly),polypars)))
+
+        # Fix wavelengths for broken fibers
+        #  just use neighboring good fibers
+        #  bad = all zeros, or non-finite/out-of-range values (e.g. 999999 fill values
+        #  in FPI reference solutions made before the fpiwavesol fill-in fix)
+        totwave = np.sum(newwaves[ichip,:,:],axis=1)
+        rowok = np.all(np.isfinite(newwaves[ichip,:,:]) & (newwaves[ichip,:,:] > 1.4e4) &
+                       (newwaves[ichip,:,:] < 1.8e4),axis=1)
+        goodwave = (totwave > 1) & rowok
+        bdrows, = np.where(~goodwave)
+        for brow in bdrows:
+            if brow==0:
+                newcoef[ichip,:,brow] = newcoef[ichip,:,brow+1]
+                newwaves[ichip,brow,:] = newwaves[ichip,brow+1,:]
+            elif brow==299:
+                newcoef[ichip,:,brow] = newcoef[ichip,:,brow-1]
+                newwaves[ichip,brow,:] = newwaves[ichip,brow-1,:]
+            else:
+                if goodwave[brow+1]:
+                    newcoef[ichip,:,brow] = newcoef[ichip,:,brow+1]
+                    newwaves[ichip,brow,:] = newwaves[ichip,brow+1,:]
+                else:
+                    newcoef[ichip,:,brow] = newcoef[ichip,:,brow-1]
+                    newwaves[ichip,brow,:] = newwaves[ichip,brow-1,:]
+        alllinestr.append(linestr)
+        allmlinestr.append(mlinestr)
+        alllincoef.append(lincoef)
+
+    return {'waves':newwaves, 'chippars':newchippars, 'coef':newcoef,
+            'lincoef':newlincoef, 'lincoefs':alllincoef,
+            'linestr':alllinestr, 'mlinestr':allmlinestr,
+            'method':fpifitmethod}
+
+
 def fpi1dwavecal(planfile=None,frameid=None,out=None,instrument=None,fpiid=None,
                  vers='daily',telescope='apo25m',plugmap=None,verbose=False):
     """ 
@@ -764,22 +950,9 @@ def fpi1dwavecal(planfile=None,frameid=None,out=None,instrument=None,fpiid=None,
     observatory = {'apo25m':'apo', 'apo1m':'apo', 'lco25m':'lco'}[telescope]
     datadir = {'apo':os.environ['APOGEE_DATA_N'],'lco':os.environ['APOGEE_DATA_S']}[observatory]
     load = apload.ApLoad(apred=vers,instrument=instrument,telescope=telescope)
-    mjd = int(load.cmjd(fpiid))
-        
     # Load the wavelength array/solution
-    print('loading fpiid wavelength solution: ', fpiid)
-    fpiwavefile = reduxdir+'cal/'+instrument+'/wave/'+load.prefix+'WaveFPI-%5d-%8d.fits' % (mjd,fpiid)
-    waveframe = load._readchip(fpiwavefile,load.prefix+'WaveFPI')
-    npoly = waveframe['a'][0].header['NPOLY']
-    norder = npoly-1
-    wcoef = waveframe['a'][1].data
-    waves = np.zeros((3,300,2048),float)    
-    for ichip,chip in enumerate(chips):
-        waves[ichip,:,:] = waveframe[chip][2].data
-
-    # FPI fibers
-    fpirows = [75,225]
-    if telescope == 'lco25m': fpirows = [87,218]
+    fpiwave = load_fpi_wave(fpiid,load,vers=vers,instrument=instrument)
+    fpiwavefile = fpiwave['file']
 
     # Loop over all frames in the planfile and assess FPI lines in each
     grid = []
@@ -790,110 +963,20 @@ def fpi1dwavecal(planfile=None,frameid=None,out=None,instrument=None,fpiid=None,
         print('frame: ', name)
         frame = load.ap1D(int(name))
 
-        newwaves = np.zeros((3,300,2048),float)
-        newcoef = np.zeros((3,norder+1,300),float)    
-        newchippars = np.zeros([3,14,300],float)
-        newlincoef = np.zeros([3,4],float)
+        res = fpishift(frame,fpiwave,telescope=telescope,verbose=verbose)
+        newwaves, newchippars = res['waves'], res['chippars']
+        # As before, every chip's FPITABLE gets the lines of the last chip (c)
+        linestr = res['linestr'][-1]
+        mlinestr, newlincoef = res['mlinestr'], res['lincoef']
 
-        # Do each chip separately
         for ichip,chip in enumerate(chips):
-            print('chip: ',chip)
-
-            # Find the FPI lines
-            linestr = fitlines(frame,fpirows,chips=[chip],verbose=verbose)
-            linestr['x'] = linestr['pars'][:,1]
-            
-            # Match up the lines with the reference frame
-            fpilinestr = Table(waveframe[chip][3].data)   # unique FPI lines
-            fpilines = Table(waveframe[chip][4].data)     # all lines, these already have lineid's and linewave 
-            fpilines['x'] = fpilines['pars'][:,1]
-            mlinestr = []     # matched lines
-            mfpilines = []    # matched lines
-            for f in fpirows:
-                indfpi, = np.where(fpilines['row']==f)
-                indline, = np.where(linestr['row']==f)
-                if len(indfpi)>0 and len(indline)>0:
-                    fpilines1 = fpilines[indfpi]
-                    linestr1 = linestr[indline]
-                    # crossmatch the two lists of positions, find matches within 1 pixel
-                    x1 = np.vstack((np.array(linestr1['pars'][:,1]),np.zeros(len(linestr1),float))).T
-                    x2 = np.vstack((np.array(fpilines1['pars'][:,1]),np.zeros(len(fpilines1),float))).T
-                    dist,ind = coords.crossmatch(x1,x2,max_distance=5.0)
-                    gd, = np.where(dist<1.5)
-                    print('row: ',f,' ',len(gd),' matches within 1.5 pixels')
-                    ind1 = gd
-                    ind2 = ind[gd]
-                    if len(mlinestr)==0:
-                        mlinestr = linestr1[ind1]
-                        mfpilines = fpilines1[ind2]
-                    else:
-                        mlinestr = np.append(mlinestr,linestr1[ind1])
-                        mfpilines = np.append(mfpilines,fpilines1[ind2])
-                else:
-                    print('row: ',f,' No measured FPI lines')
-            mlinestr = dln.addcatcols(mlinestr,np.dtype([('dx',float)]))
-            mlinestr['dx'] = mlinestr['x']-mfpilines['x']
-
-            # Perform the linear surface fit
-            fpifitmethod = 'xy'
-            lincoef,xoffset = fpisurfit(mlinestr,mfpilines,method=fpifitmethod)
-            print('Xshift 2D fit coef: ',lincoef)
-            newlincoef[ichip,:] = lincoef
-        
-            # Get new wavelength solutions for each fiber using the
-            #  shifts in X position
-            # loop over rows
-            # [14,300]
-            #oldpars = frame[chip][5].data
-            x = np.arange(2048)
-            chipoffsets = [-143.8, 0.0, 154.4]  # mean chip offsets
-            for irow in np.arange(300):
-                # get wavelengths for the FPI reference frame
-                w1 = waves[ichip][irow,:]
-                x1 = x+xoffset[irow,:]  # new x positions
-                # refit polynomial
-                newcoef1 = robust.polyfit(x1,w1,norder)
-                newwave1 = robust.npp_polyval(x,np.flip(newcoef1))
-                newcoef[ichip,:,irow] = newcoef1
-                newwaves[ichip,irow,:] = newwave1
-                # 14 parameter chip coefficients
-                pw = npoly-1-np.arange(npoly)
-                #xoffset1 = oldpars[0,irow]
-                xoffset1 = -1023.5 + (ichip-1)*2048 + chipoffsets[ichip]
-                polypars = np.polyfit((x+xoffset1)/3000.,newwave1,norder)  # refit for (x+xoffset)/3000 values
-                newchippars[ichip,:,irow] = np.append([xoffset1, 0., 0., 1., 0., 0.], 
-                                                      np.flip( np.append(np.zeros(8-npoly),polypars)))
-
-            # Fix wavelengths for broken fibers
-            #  just use neighboring good fibers
-            #  bad = all zeros, or non-finite/out-of-range values (e.g. 999999 fill values
-            #  in FPI reference solutions made before the fpiwavesol fill-in fix)
-            totwave = np.sum(newwaves[ichip,:,:],axis=1)
-            rowok = np.all(np.isfinite(newwaves[ichip,:,:]) & (newwaves[ichip,:,:] > 1.4e4) &
-                           (newwaves[ichip,:,:] < 1.8e4),axis=1)
-            goodwave = (totwave > 1) & rowok
-            bdrows, = np.where(~goodwave)
-            for brow in bdrows:
-                if brow==0:
-                    newcoef[ichip,:,brow] = newcoef[ichip,:,brow+1]
-                    newwaves[ichip,brow,:] = newwaves[ichip,brow+1,:]
-                elif brow==299:
-                    newcoef[ichip,:,brow] = newcoef[ichip,:,brow-1]
-                    newwaves[ichip,brow,:] = newwaves[ichip,brow-1,:]
-                else:
-                    if goodwave[brow+1]:
-                        newcoef[ichip,:,brow] = newcoef[ichip,:,brow+1]
-                        newwaves[ichip,brow,:] = newwaves[ichip,brow+1,:]
-                    else:
-                        newcoef[ichip,:,brow] = newcoef[ichip,:,brow-1]
-                        newwaves[ichip,brow,:] = newwaves[ichip,brow-1,:]
-
             # Update header for this chip
+            lincoef = res['lincoefs'][ichip]
             frame[chip][0].header['HISTORY'] = 'Added wavelengths from FPI cal, fpiid: '+str(fpiid)
-            frame[chip][0].header['FPIMETHD'] = fpifitmethod
+            frame[chip][0].header['FPIMETHD'] = res['method']
             frame[chip][0].header['FPINPARS'] = len(lincoef)
-            for ip,p in enumerate(lincoef):
-                frame[chip][0].header['FPIPAR'+str(ip)] = p
+            for ip,par in enumerate(lincoef):
+                frame[chip][0].header['FPIPAR'+str(ip)] = par
             frame[chip][0].header['FPIFILE'] = fpiwavefile
             frame[chip][0].header['WAVEFILE'] = fpiwavefile
             frame[chip][0].header['WAVEHDU'] = 5

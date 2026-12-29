@@ -471,3 +471,56 @@ class TestAP2DProcPerChip:
         ap2d.ap2dproc(str(inpfile), str(psffile), extract_type=4, load=load, outdir=str(outdir),
                       chips=[0], refpixzero=True, nowrite=True, silent=True)
         np.testing.assert_array_equal(fluxes[0], 0.0)
+class TestM0Fixes:
+    """Fixes to today's ap2d() (design doc docs/design/ap2d-stage.md, bugs B2-B5, B7)."""
+
+    def make_multi_frame_plan(self, psfids, modelpsf=None):
+        apexp = np.zeros(len(psfids), dtype=[("name", int), ("flavor", "U10"), ("psfid", int)])
+        apexp["name"] = np.arange(len(psfids)) + 100
+        apexp["flavor"] = "object"
+        apexp["psfid"] = psfids
+        planstr = {"psfid": psfids[0], "APEXP": apexp}
+        if modelpsf is not None:
+            planstr["modelpsf"] = modelpsf
+        return planstr
+
+    def test_each_frame_gets_its_own_psfid(self):
+        # B2: frame j must use APEXP['psfid'][j], not the plan index
+        planstr = self.make_multi_frame_plan([11, 22, 33])
+        assert [ap2d._frame_psfid(planstr, j) for j in range(3)] == [11, 22, 33]
+
+    def test_zero_psfid_falls_back_to_modelpsf_for_that_frame_only(self):
+        planstr = self.make_multi_frame_plan([11, 0, 33], modelpsf="44000000-55000000")
+        assert [ap2d._frame_psfid(planstr, j) for j in range(3)] == [11, 55000000, 33]
+        assert list(planstr["APEXP"]["psfid"]) == [11, 55000000, 33]
+
+    def test_zero_psfid_without_modelpsf_is_kept(self):
+        planstr = self.make_multi_frame_plan([0])
+        assert ap2d._frame_psfid(planstr, 0) == 0
+
+    @pytest.mark.parametrize("value,expected", [
+        ("null", None), ("None", None), ("NONE", None), ("1,2", "1,2"), ([3, 4], [3, 4]),
+    ])
+    def test_plan_fiberid_values(self, value, expected):
+        assert ap2d._plan_fiberid({"fixfiberid": value}, "fixfiberid") == expected
+
+    def test_plan_fiberid_missing_key_is_none(self):
+        # B4: a plan without the keys must not raise
+        assert ap2d._plan_fiberid({}, "fixfiberid") is None
+        assert ap2d._plan_fiberid({}, "badfiberid") is None
+
+    def test_source_fixes(self):
+        source = inspect.getsource(ap2d.ap2d)
+        # B3: the missing model PSF is built from the plan's modelpsf
+        assert "'--modelpsf',str(planstr['modelpsf'])" in source
+        assert "'--modelpsf',str(planstr['responseid'])" not in source
+        # B2: no per-frame lookups by the plan index
+        assert "['psfid'][i]" not in source
+        # B5: the output directory is created (by extract, which ap2d calls)
+        assert "file_mkdir" not in source
+        assert "extract(framenum,load,recipe" in source
+        assert "os.makedirs(outdir,exist_ok=True)" in inspect.getsource(ap2d.extract)
+        # The PSF library branch uses the plan's APEXP (apexp is only set when psfid was added)
+        assert "np.intersect1d(planstr['APEXP']['name'],ims" in source
+        # B7: the per-plan time is logged
+        assert "(time.time()-t1)))" in source

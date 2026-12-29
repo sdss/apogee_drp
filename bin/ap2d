@@ -7,6 +7,29 @@
 # @License: BSD 3-Clause
 # @Copyright: David Nidever
 
+# Runs the 2D stage of the APOGEE pipeline.
+#
+# Two ways to run it:
+#
+# 1. With a plan file (as bin/apred and the daily pipeline do today):
+#      ap2d --planfile apPlan-XXXX-MJD.yaml [--clobber]
+#    ap2d.ap2d() reads the plan and, for each frame, extracts it (the 2d
+#    step: ap2D -> ap1X) and calibrates it (the calib1d step: ap1X ->
+#    ap1D), with the calibrations and the FPI-or-sky choice of the plan.
+#
+# 2. Step by step, for given exposures (design docs/design/ap2d-stage.md):
+#      ap2d --num N [N ...] --apred daily --telescope apo25m \
+#           --substeps 2d,calib1d --psfid P [--modelpsf M] \
+#           [--fluxid F] [--waveid W] [--fpiid I] [--shift fpi|sky|none|auto]
+#    2d        ap2d.extract with psfid/modelpsf: writes the ap1X
+#    calib1d   calib1d.run with fluxid/waveid/fpiid and the shift: writes
+#              the ap1D (only when it can be fully calibrated)
+#    The calibration IDs are given here; resolving them for a night (the
+#    recipe) is done by the pipeline driver.
+#
+# 3. --num without --substeps keeps the old behaviour: a one-exposure plan
+#    is made with mkplan, then run as in 1.
+
 
 from __future__ import division
 from __future__ import print_function
@@ -32,13 +55,18 @@ if __name__ == '__main__' :
         prog=os.path.basename(sys.argv[0]),
         description='Runs apogee ap2D reduction')
     parser.add_argument('--planfile', type=str, nargs=1, help='Plan file')
-    parser.add_argument('--num', type=str, nargs=1, help='Exposure number')
+    parser.add_argument('--num', type=str, nargs='+', help='Exposure number(s)')
     parser.add_argument('--apred', type=str, nargs=1, help='APOGEE Reduction version')
     parser.add_argument('--telescope', type=str, nargs=1, help='Telescope')
     parser.add_argument('--psfid', type=str, nargs=1, help='PSF calibration file ID')
     parser.add_argument('--modelpsf', type=str, nargs=1, help='Model PSF calibration file ID')
     parser.add_argument('--waveid', type=str, nargs=1, help='Wavelength calibration file ID')
     parser.add_argument('--fluxid', type=str, nargs=1, help='Flux calibration file ID')
+    parser.add_argument('--fpiid', type=str, nargs=1, help='FPI wavelength calibration (apWaveFPI) ID')
+    parser.add_argument('--shift', type=str, nargs=1, default=['auto'],
+                        help='Wavelength shift: fpi, sky, none or auto (FPI if lit, else sky)')
+    parser.add_argument('--substeps', type=str, nargs=1,
+                        help='Steps to run for --num: 2d, calib1d or 2d,calib1d')
     parser.add_argument('--clobber', help='Overwrite files?',action="store_true")
     parser.add_argument('--unlock', help='Remove lock files and start fresh',action="store_true")
     args = parser.parse_args()
@@ -66,6 +94,39 @@ if __name__ == '__main__' :
 
     if args.planfile is None and args.num is None:
         raise ValueError('Must input either planfile or exposure number')
+
+    # 2. Step by step: the 2d and/or calib1d steps for the exposures given
+    if args.substeps is not None:
+        from apogee_drp.apred import calib1d
+        if args.num is None or args.apred is None or args.telescope is None:
+            raise ValueError('--substeps needs --num, --apred and --telescope')
+        steps = args.substeps[0].split(',')
+        for step in steps:
+            if step not in ('2d','calib1d'):
+                raise ValueError('unknown substep '+step)
+        load = apload.ApLoad(apred=args.apred[0],telescope=args.telescope[0])
+        fpiid = args.fpiid[0] if args.fpiid is not None else None
+        failed = 0
+        for num in args.num:
+            num = int(num)
+            recipe = {'num':num,'mjd':int(load.cmjd(num)),'psfid':psfid,'modelpsf':modelpsf,
+                      'exttype':5 if modelpsf is not None else 4,'fluxid':fluxid,
+                      'waveid':waveid,'fpiid':fpiid,'shift_method':args.shift[0]}
+            if '2d' in steps:
+                if psfid is None:
+                    raise ValueError('the 2d substep needs --psfid')
+                res = ap2d.extract(num,load,recipe,clobber=args.clobber,unlock=args.unlock)
+                print('2d',num,res['status'],res['reason'])
+                if res['status'] not in ('success','skipped'):
+                    failed += 1
+                    continue
+            if 'calib1d' in steps:
+                res = calib1d.run(num,load,recipe)
+                print('calib1d',num,res['status'],res['reason'],
+                      'shift:',res['shift_used'],'ok:',res['shift_ok'])
+                if res['status'] != 'success':
+                    failed += 1
+        sys.exit(1 if failed else 0)
 
     # Make plan file for single exposure, if necessary
     if args.num is not None:
