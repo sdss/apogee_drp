@@ -29,9 +29,8 @@ lines are those of today's ap1D, so the files differ from today's only in
 the new cards, FLUXCAL and, by ~1e-7 relative, FLUX and ERROR (the
 division now starts from the float32 ap1X).
 
-``run`` does one exposure.  ``ap2d.ap2d`` (the plan-file shim) calls it
-for each frame of a plan; the calib1d driver (M6) will call it per
-exposure from the recipes.
+``run`` does one exposure.  The calib1d driver (plan/stage2d.py) calls it
+per exposure from the night's recipes, through ``ap2d --recipefile``.
 """
 
 import os
@@ -400,9 +399,9 @@ def run(num,load,recipe,indir=None,outdir=None,shift=None,skyrows=None,
     strict : bool, optional
        True (the calib1d step): an ap1D is written only when it can be
        flux-calibrated and given wavelengths (rule 1); otherwise none is
-       written and the status says what is missing.  False (the plan-file
-       shim): write what today's ap2d writes, e.g. a flux-calibrated ap1D
-       without wavelengths for a cal plan.
+       written and the status says what is missing.  False: write what the
+       old plan-file ap2d wrote, e.g. a flux-calibrated ap1D without
+       wavelengths (kept for tests and by-hand use).
     write : bool, optional
        Write the ap1D.  Default True.
     verbose : bool, optional

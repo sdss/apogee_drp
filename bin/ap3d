@@ -68,7 +68,7 @@ if __name__ == '__main__' :
     # Python ap3d (default)
     from apogee_drp.apred import ap3d as ap3dmod
     try:
-        records = ap3dmod.ap3d(planfile,clobber=args.clobber,unlock=args.unlock,
+        records = ap3dmod.ap3d(planfile,clobber=args.clobber,
                                verbose=True,continue_on_error=True)
     except:
         traceback.print_exc()

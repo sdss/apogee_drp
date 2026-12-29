@@ -7,28 +7,28 @@
 # @License: BSD 3-Clause
 # @Copyright: David Nidever
 
-# Runs the 2D stage of the APOGEE pipeline.
+# Runs the 2D stage of the APOGEE pipeline for given exposures
+# (design docs/design/ap2d-stage.md):
 #
-# Two ways to run it:
+#   ap2d --num N [N ...] --apred daily --telescope apo25m \
+#        --recipefile .../exposures/<inst>/<mjd>/logs/apRecipe-<mjd>.yaml \
+#        [--substeps 2d,calib1d] [--clobber]
+#      Each exposure's recipe (PSF, model PSF, flux, wavelength and FPI IDs,
+#      shift method) is taken from the night's recipe record, which the 2d
+#      and calib1d drivers write.  This is what the driver's tasks run, and
+#      the way to rerun exposures as they were reduced.  --substeps defaults
+#      to 2d,calib1d.
 #
-# 1. With a plan file (as bin/apred and the daily pipeline do today):
-#      ap2d --planfile apPlan-XXXX-MJD.yaml [--clobber]
-#    ap2d.ap2d() reads the plan and, for each frame, extracts it (the 2d
-#    step: ap2D -> ap1X) and calibrates it (the calib1d step: ap1X ->
-#    ap1D), with the calibrations and the FPI-or-sky choice of the plan.
-#
-# 2. Step by step, for given exposures (design docs/design/ap2d-stage.md):
-#      ap2d --num N [N ...] --apred daily --telescope apo25m \
-#           --substeps 2d,calib1d --psfid P [--modelpsf M] \
-#           [--fluxid F] [--waveid W] [--fpiid I] [--shift fpi|sky|none|auto]
+#   ap2d --num N [N ...] --apred daily --telescope apo25m \
+#        --substeps 2d,calib1d --psfid P [--modelpsf M] \
+#        [--fluxid F] [--waveid W] [--fpiid I] [--shift fpi|sky|none|auto]
+#      The calibration IDs given by hand.
 #    2d        ap2d.extract with psfid/modelpsf: writes the ap1X
 #    calib1d   calib1d.run with fluxid/waveid/fpiid and the shift: writes
 #              the ap1D (only when it can be fully calibrated)
-#    The calibration IDs are given here; resolving them for a night (the
-#    recipe) is done by the pipeline driver.
 #
-# 3. --num without --substeps keeps the old behaviour: a one-exposure plan
-#    is made with mkplan, then run as in 1.
+# There is no plan-file mode: apred --flag 010 <planfile> runs the plan's
+# exposures through their recipe record (ap2d --recipefile).
 
 
 from __future__ import division
@@ -39,13 +39,6 @@ from __future__ import unicode_literals
 import argparse
 import os
 import sys
-import subprocess
-import pdb
-import traceback
-import datetime
-import time
-from astropy.io import fits
-from apogee_drp.plan import mkplan
 from apogee_drp.apred import ap2d
 from apogee_drp.utils import apload
 
@@ -54,7 +47,6 @@ if __name__ == '__main__' :
     parser = argparse.ArgumentParser(
         prog=os.path.basename(sys.argv[0]),
         description='Runs apogee ap2D reduction')
-    parser.add_argument('--planfile', type=str, nargs=1, help='Plan file')
     parser.add_argument('--num', type=str, nargs='+', help='Exposure number(s)')
     parser.add_argument('--apred', type=str, nargs=1, help='APOGEE Reduction version')
     parser.add_argument('--telescope', type=str, nargs=1, help='Telescope')
@@ -95,113 +87,61 @@ if __name__ == '__main__' :
     if type(fluxid) is list:
         fluxid = fluxid[0]
 
-    if args.planfile is None and args.num is None:
-        raise ValueError('Must input either planfile or exposure number')
+    if args.num is None:
+        raise ValueError('--num is required (there is no plan-file mode: use apred --flag 010 <planfile>)')
+    if args.substeps is None:
+        if args.recipefile is None:
+            raise ValueError('--num needs --recipefile or --substeps with the calibration IDs')
+        args.substeps = ['2d,calib1d']
 
-    # 2. Step by step: the 2d and/or calib1d steps for the exposures given
-    if args.substeps is not None:
-        from apogee_drp.apred import calib1d
-        if args.num is None or args.apred is None or args.telescope is None:
-            raise ValueError('--substeps needs --num, --apred and --telescope')
-        steps = args.substeps[0].split(',')
-        for step in steps:
-            if step not in ('2d','calib1d'):
-                raise ValueError('unknown substep '+step)
-        load = apload.ApLoad(apred=args.apred[0],telescope=args.telescope[0])
-        fpiid = args.fpiid[0] if args.fpiid is not None else None
-        failed = 0
-        # The recipes from the night's record (the part the last driver
-        #  resolved: calib1d's when it is there, else 2d's), else from the options
-        records = None
-        if args.recipefile is not None:
-            import yaml
-            with open(args.recipefile[0]) as f:
-                record = yaml.safe_load(f) or {}
-            part = 'calib1d' if ('calib1d' in steps and 'calib1d' in record) else '2d'
-            records = {int(r['num']):r for r in record[part]['recipes']}
-        for num in args.num:
-            num = int(num)
-            if records is not None:
-                if num not in records:
-                    print(num,'has no recipe in',args.recipefile[0])
-                    failed += 1
-                    continue
-                recipe = dict(records[num])
-                # A planned FPI shift is decided per exposure: FPI if lit, else sky
-                if recipe.get('shift_method')=='fpi':
-                    recipe['shift_method'] = 'auto'
-                psfid = recipe.get('psfid')
-            else:
-                recipe = {'num':num,'mjd':int(load.cmjd(num)),'psfid':psfid,'modelpsf':modelpsf,
-                          'exttype':5 if modelpsf is not None else 4,'fluxid':fluxid,
-                          'waveid':waveid,'fpiid':fpiid,'shift_method':args.shift[0]}
-            if '2d' in steps:
-                if psfid is None:
-                    raise ValueError('the 2d substep needs --psfid')
-                res = ap2d.extract(num,load,recipe,clobber=args.clobber,unlock=args.unlock)
-                print('2d',num,res['status'],res['reason'])
-                if res['status'] not in ('success','skipped'):
-                    failed += 1
-                    continue
-            if 'calib1d' in steps:
-                res = calib1d.run(num,load,recipe)
-                print('calib1d',num,res['status'],res['reason'],
-                      'shift:',res['shift_used'],'ok:',res['shift_ok'])
-                if res['status'] != 'success':
-                    failed += 1
-        sys.exit(1 if failed else 0)
-
-    # Make plan file for single exposure, if necessary
-    if args.num is not None:
-        if args.apred is None or args.telescope is None:
-            raise ValueError('apred and telescope must be input with exposure num')
-        num = int(args.num[0])
-        apred = args.apred[0]
-        telescope = args.telescope[0]
-        load = apload.ApLoad(apred=apred,telescope=telescope)
-        mjd = int(load.cmjd(num))
-        if mjd >= 59556:
-            fps = True
+    # The 2d and/or calib1d steps for the exposures given
+    from apogee_drp.apred import calib1d
+    if args.num is None or args.apred is None or args.telescope is None:
+        raise ValueError('--substeps needs --num, --apred and --telescope')
+    steps = args.substeps[0].split(',')
+    for step in steps:
+        if step not in ('2d','calib1d'):
+            raise ValueError('unknown substep '+step)
+    load = apload.ApLoad(apred=args.apred[0],telescope=args.telescope[0])
+    fpiid = args.fpiid[0] if args.fpiid is not None else None
+    failed = 0
+    # The recipes from the night's record (the part the last driver
+    #  resolved: calib1d's when it is there, else 2d's), else from the options
+    records = None
+    if args.recipefile is not None:
+        import yaml
+        with open(args.recipefile[0]) as f:
+            record = yaml.safe_load(f) or {}
+        part = 'calib1d' if ('calib1d' in steps and 'calib1d' in record) else '2d'
+        records = {int(r['num']):r for r in record[part]['recipes']}
+    for num in args.num:
+        num = int(num)
+        if records is not None:
+            if num not in records:
+                print(num,'has no recipe in',args.recipefile[0])
+                failed += 1
+                continue
+            recipe = dict(records[num])
+            # A planned FPI shift is decided per exposure: FPI if lit, else sky
+            if recipe.get('shift_method')=='fpi':
+                recipe['shift_method'] = 'auto'
+            psfid = recipe.get('psfid')
         else:
-            fps = False
-
-        # This makes sure that the plan file uses the input PSFID
-        # otherwise mkplan() will automatically use the default modelpsf
-        # even if the PSFID is input
-        if modelpsf is None and psfid is None:
-            psflibrary = True
-        else:
-            psflibrary = False
-        # Is this a cal file
-        # arc, flat
-        filename = load.filename('2D',num=num,chip='a')
-        if os.path.exists(filename)==False:
-            raise FileNotFoundError(filename)
-        hdu = fits.open(filename)
-        exptype = hdu[0].header['exptype']
-        hdu.close()
-        if exptype.upper() != 'OBJECT':
-            cal = True
-        else:
-            cal = False
-        print('NUM =',num)
-        print('EXPTYPE =',exptype)
-        planfile = mkplan.mkplan(num,apred=apred,telescope=telescope,waveid=waveid,
-                                 psfid=psfid,modelpsf=modelpsf,psflibrary=psflibrary,
-                                 fluxid=fluxid,fps=fps,cal=cal,ap2d=True,clobber=True)
-    else:
-        planfile = args.planfile[0]
-
-    now = datetime.datetime.now()
-    start = time.time()
-    print("Start: ",now.strftime("%Y-%m-%d %H:%M:%S"))
-        
-    try:
-        ap2d.ap2d(planfile,clobber=args.clobber,unlock=args.unlock)
-        #subprocess.call(["idl","-e","ap2d,'"+planfile+"',clobber="+clobber+",unlock="+unlock])
-    except:
-        traceback.print_exc()
-
-    now = datetime.datetime.now()
-    print("End: ",now.strftime("%Y-%m-%d %H:%M:%S"))
-    print("elapsed: ",time.time()-start)
+            recipe = {'num':num,'mjd':int(load.cmjd(num)),'psfid':psfid,'modelpsf':modelpsf,
+                      'exttype':5 if modelpsf is not None else 4,'fluxid':fluxid,
+                      'waveid':waveid,'fpiid':fpiid,'shift_method':args.shift[0]}
+        if '2d' in steps:
+            if psfid is None:
+                raise ValueError('the 2d substep needs --psfid')
+            res = ap2d.extract(num,load,recipe,clobber=args.clobber,unlock=args.unlock)
+            print('2d',num,res['status'],res['reason'])
+            if res['status'] not in ('success','skipped'):
+                failed += 1
+                continue
+        if 'calib1d' in steps:
+            res = calib1d.run(num,load,recipe)
+            print('calib1d',num,res['status'],res['reason'],
+                  'shift:',res['shift_used'],'ok:',res['shift_ok'])
+            if res['status'] != 'success':
+                failed += 1
+    sys.exit(1 if failed else 0)

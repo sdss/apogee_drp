@@ -2002,13 +2002,9 @@ def ap3d(
     verbose: bool = False,
     debug: bool = False,
     clobber: bool = False,
-    calclobber: bool = False,
-    unlock: bool = False,
-    make_calibrations: bool = False,
     continue_on_error: bool = False,
     plan_loader: Callable[..., Mapping[str, Any]] | None = None,
     load_factory: Callable[..., Any] | None = None,
-    calibration_builder: Callable[..., Any] | None = None,
     qa: bool = True,
     **process_options: Any,
 ) -> list[PlanProcessRecord]:
@@ -2020,10 +2016,10 @@ def ap3d(
     options for each exposure flavor, applies chip-specific calibrations, and
     calls :func:`process_file`.
 
-    Calibration creation is optional because it belongs to the separate
-    ``makecal`` subsystem. Set ``make_calibrations=True`` to invoke it before
-    processing. The injectable loader/factory/builder arguments support unit
-    tests and alternate orchestration environments.
+    The calibrations must exist: they are built by the ``cal`` step
+    (master calibrations, ``mkmastercals``), not here. The injectable
+    loader/factory arguments support unit tests and alternate orchestration
+    environments.
 
     Parameters
     ----------
@@ -2031,13 +2027,6 @@ def ap3d(
         One plan filename or a sequence of ``.par``/``.yaml`` plan files.
     clobber
         Replace existing ap2D products.
-    calclobber
-        Allow the calibration builder to replace existing calibrations.
-    unlock
-        Forward the unlock request to calibration creation.
-    make_calibrations
-        Build required detector, BPM, dark, flat, Littrow, and persistence
-        products before reducing exposures.
     continue_on_error
         Record failed chips and continue. By default, the first failure is
         raised immediately.
@@ -2070,11 +2059,6 @@ def ap3d(
             plan_loader = _plan.load
         if load_factory is None:
             load_factory = _apload.ApLoad
-    if make_calibrations and calibration_builder is None:
-        from apogee_drp.apred.makecal import makecal
-
-        calibration_builder = makecal
-
     records: list[PlanProcessRecord] = []
     overall_started = perf_counter()
     if verbose:
@@ -2107,16 +2091,6 @@ def ap3d(
             "littrow": _calibration_id(plan_data, "littrowid"),
             "persistence_mask": _calibration_id(plan_data, "persistid"),
         }
-        if make_calibrations:
-            cal_types = {"detector": "det","bpm": "bpm","dark": "dark",
-                         "flat": "flat","littrow": "littrow",
-                         "persistence_mask": "persist"}
-            for name, cal_id in cal_ids.items():
-                if cal_id is not None:
-                    calibration_builder(cal_id,cal_types[name],
-                        load=load,clobber=calclobber,
-                        unlock=unlock,verbose=verbose)
-
         cal_roots = {"detector": "Detector","bpm": "BPM","dark": "Dark",
                      "flat": "Flat","littrow": "Littrow",
                      "persistence_mask": "Persist"}

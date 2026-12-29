@@ -9,7 +9,7 @@ from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,plan,email,info
 from ..database import apogeedb
 from .. import dailylsf_enabled
-from . import mkplan, check, apogeedrp
+from . import mkplan, check, apogeedrp, masterqa
 from sdss_access.path import path
 from astropy.io import fits
 from astropy.table import Table
@@ -340,7 +340,8 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
     # Do QA check of the files
     rootLogger.info(' ')
     rootLogger.info('Doing quality checks on all exposures')
-    qachk = check.check(expinfo['num'],apred,telescope,verbose=True,logger=rootLogger)
+    qachk = masterqa.stored_check(load,expinfo['num'],exptypes=expinfo['exptype'],
+                                  verbose=True,logger=rootLogger)
     rootLogger.info(' ')
 
     

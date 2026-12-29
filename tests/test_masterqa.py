@@ -86,3 +86,30 @@ def test_database_without_qa_columns_uses_headers(tmp_path, monkeypatch):
     _ap2d(load, 10, 4)
     monkeypatch.setattr(masterqa, "_columns", lambda db: ["num"])
     assert masterqa.exposure_qa(load, [10], db=object()) == {10: 4}
+
+
+def test_stored_check_reads_headers_and_checks_only_the_unknown(tmp_path, monkeypatch):
+    """Stored QA is used as it is; check.check runs only for exposures
+    without a stored result (M9: no recomputed QA)."""
+    load = Load(tmp_path)
+    _ap2d(load, 101, qamask=0)
+    _ap2d(load, 102, qamask=8)
+    _ap2d(load, 103)                      # older ap2D: no QA cards
+    called = []
+
+    def fake_check(nums, apred, telescope, verbose=False, logger=None):
+        called.append(list(nums))
+        out = np.zeros(len(nums), dtype=[("num", int), ("exptype", "U50"), ("mask", int), ("okay", bool)])
+        out["num"], out["exptype"], out["mask"] = nums, "DOMEFLAT", 0
+        out["okay"] = True
+        return out
+    monkeypatch.setattr(masterqa.check, "check", fake_check)
+    out = masterqa.stored_check(load, [103, 101, 102], exptypes=["DOMEFLAT", "OBJECT", "ARCLAMP"])
+    assert called == [[103]]
+    assert list(out["num"]) == [103, 101, 102]
+    assert list(out["mask"]) == [0, 0, 8] and list(out["okay"]) == [True, True, False]
+    assert list(out["exptype"]) == ["DOMEFLAT", "OBJECT", "ARCLAMP"]
+    # Everything stored: no check at all
+    called.clear()
+    masterqa.stored_check(load, [101, 102])
+    assert called == []
