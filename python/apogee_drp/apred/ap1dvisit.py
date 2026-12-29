@@ -321,8 +321,14 @@ def reduce_exposure(
             log.info('  Wavelength calibration')
         check_wavelengths(frame)
 
-    log.info('  Sky subtraction')
-    frame, _ = sky_subtract(frame, plugmap, force=visit.force, return_metrics=True)
+    log.info('  Sky subtraction ({})'.format(visit.skysub))
+    # The new methods need the telescope (FPI rows, per-chip correction).
+    # The production method keeps its old default ("apo25m") for now: passing
+    # the telescope there too changes the LCO FPI rows (IDL apskysub.pro uses
+    # 87/218 at LCO), which waits on a separate decision.
+    sky_kw = {"telescope": visit.telescope} if visit.skysub in ("rows", "hybrid") else {}
+    frame, _ = sky_subtract(frame, plugmap, force=visit.force, return_metrics=True,
+                            method=visit.skysub, **sky_kw)
 
     log.info('  Telluric correction')
     models = load_preconvolved_telluric(visit.telluric_files, frame)

@@ -26,6 +26,18 @@ FULL_REDUCTION_TYPES = {"normal", "single", "twilight"}
 FPS_START_MJD = 59556
 
 
+def _skysub(value: Any) -> str:
+    """Sky-subtraction method of a plan: its ``skysub`` keyword if set,
+    else the pipeline setting (:func:`apogee_drp.skysub_method`)."""
+    from ... import SKYSUB_METHODS, skysub_method
+    if value is None or not str(value).strip():
+        return skysub_method()
+    value = str(value).strip().lower()
+    if value not in SKYSUB_METHODS:
+        raise ValueError(f"plan skysub must be one of {SKYSUB_METHODS}, not {value!r}")
+    return value
+
+
 def _gitvers() -> str:
     """Version string of the installed apogee_drp code, or ``""``."""
     try:
@@ -81,6 +93,9 @@ class Visit:
         Measure dither shifts on object spectra instead of sky lines.
     starfitopt : int
         Telluric-star fitting option passed to the telluric correction.
+    skysub : str
+        Sky-subtraction method (:func:`.sky.sky_subtract` ``method``): the
+        plan's ``skysub`` keyword, else :func:`apogee_drp.skysub_method`.
     """
 
     planfile: str
@@ -104,6 +119,7 @@ class Visit:
     dither_shift_mode: str = "xcorr"
     dither_object_spectra: bool = False
     starfitopt: int = 1
+    skysub: str = "nearest"
 
     @classmethod
     def from_planfile(
@@ -173,6 +189,7 @@ class Visit:
             dither_shift_mode=str(plan.get("dither_shift_mode", "xcorr")).lower(),
             dither_object_spectra=bool(plan.get("dither_object_spectra", False)),
             starfitopt=int(plan.get("starfitopt", 1)),
+            skysub=_skysub(plan.get("skysub")),
         )
 
     # ------------------------------------------------------------------

@@ -1,10 +1,13 @@
 """Sky subtraction of visit exposures (IDL ``apskysub.pro``).
 
-The production method subtracts, from each fiber, an average of the
-nearest sky fibers with the sky lines scaled to the fiber.  An
-alternative fits a plate-wide model of the airglow lines
-(:mod:`.airglow`).  ``BADMASK`` (16639 = 0x40FF) are the PIXMASK bits
-treated as bad.
+The production method (``method="nearest"``) subtracts, from each fiber,
+an average of the nearest sky fibers with the sky lines scaled to the
+fiber.  Alternatives: a plate-wide model of the airglow lines
+(``"airglow"``, :mod:`.airglow`), and the sky fibers nearest in detector
+row with a least-squares scale, optionally with an LSF-corrected line
+model (``"rows"`` and ``"hybrid"``, :mod:`.skyhybrid`).  The pipeline's
+choice is :func:`apogee_drp.skysub_method` (default ``"nearest"``).
+``BADMASK`` (16639 = 0x40FF) are the PIXMASK bits treated as bad.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from ...utils import numerics
 from ...utils.bitmask import PixelBitMask
 from .output import BADERR
 from ...datamodel.frame import Frame
+from . import skyhybrid
 from .airglow import (
     AirglowModel,
     build_airglow_model,
@@ -33,6 +37,13 @@ from .airglow import (
 
 BADMASK = 16639
 BITS = PixelBitMask()
+
+#: Methods of :func:`sky_subtract`; ``suboption`` 1 and 2 are the first two.
+METHODS = ("nearest", "airglow", "rows", "hybrid")
+
+#: ``rows``/``hybrid`` need this many sky fibers, else the production
+#: method is used (1-m and single-fiber plans).
+MIN_ROW_SKIES = 3
 
 
 @dataclass
@@ -252,6 +263,95 @@ def _metrics(chips: list[Any], sky_rows: np.ndarray) -> SkyMetrics:
     )
 
 
+def _subtract_row_neighbours(
+    chips: list[Any],
+    source_chips: list[Any],
+    plugmap: Any,
+    sky_indices: np.ndarray,
+    fiberid: np.ndarray,
+    spectrograph: np.ndarray,
+    magnitude: np.ndarray,
+    objtype: np.ndarray,
+    nfibers: int,
+    *,
+    telescope: str,
+    correction: str | tuple,
+    method: str,
+    airglow: Any | None,
+) -> bool:
+    """``method="rows"``/``"hybrid"`` of :func:`sky_subtract` (in place).
+
+    Returns False, changing nothing, if there are fewer than
+    :data:`MIN_ROW_SKIES` usable sky fibers; the caller then uses the
+    production method.
+    """
+    fps = int(plugmap["mjd"]) >= 59556
+    fpi_rows = (87, 218) if telescope == "lco25m" else (75, 225)
+    # Skies: no bright neighbour (light leaking in), unless that leaves <2.
+    faint = np.asarray([
+        _adjacent_is_faint(int(i), 9.5, fiberid, spectrograph, magnitude)
+        for i in sky_indices], dtype=bool)
+    skies = sky_indices[faint] if faint.sum() >= 2 else sky_indices
+    sky_rows = 300 - fiberid[skies]
+    if fps:
+        sky_rows = sky_rows[~np.isin(sky_rows, fpi_rows)]
+    sky_rows = sky_rows[(sky_rows >= 0) & (sky_rows < nfibers)]
+    if sky_rows.size < MIN_ROW_SKIES:
+        return False
+    lookup = {
+        int(fid): int(index)
+        for index, fid in enumerate(fiberid)
+        if spectrograph[index] == 2
+    }
+    targets = [row for row in range(nfibers)
+               if lookup.get(300 - row) is not None and not (fps and row in fpi_rows)]
+    skies_by_chip = skyhybrid.row_neighbour_sky(
+        source_chips, sky_rows, targets, correction=correction,
+        telescope=telescope, airglow=airglow)
+    nosky_bit = np.int16(BITS.getval("NOSKY"))
+    skyline_bit = np.int16(BITS.getval("SIG_SKYLINE"))
+    for chip, source_chip, result in zip(chips, source_chips, skies_by_chip):
+        header = chip.header
+        header["SKYMETH"] = (method, "sky subtraction method")
+        header["SKYCORR"] = (result.correction, "sky line-shape correction")
+        header["SKYNSKY"] = (int(len(sky_rows)), "sky fibers used")
+        if result.correction != "none":
+            header["SKYWSCL"] = (float(result.width_scale), "sky LSF width scale")
+        if result.note:
+            header["SKYNOTE"] = result.note[:60]
+        exptime = float(header.get("EXPTIME", 373))
+        for row in targets:
+            if row not in result.rows:
+                continue      # fewer than two usable sky fibers: left alone
+            fiber = np.asarray(source_chip.flux)[row].astype(np.float64)
+            fiber_error = np.asarray(source_chip.err)[row].astype(np.float64)
+            mask = np.asarray(chip.mask)[row]
+            sky_spectrum = np.array(result.sky[row], dtype=np.float64)
+            sky_error = np.array(result.skyerr[row], dtype=np.float64)
+            valid = np.isfinite(sky_spectrum) & np.isfinite(sky_error)
+            subtracted = fiber - np.where(valid, sky_spectrum, 0.0)
+            combined_error = np.sqrt(fiber_error**2 + np.where(valid, sky_error, 0.0) ** 2)
+            subtracted[~valid] = 0
+            sky_spectrum[~valid] = 0
+            combined_error[~valid] = BADERR
+            sky_error[~valid] = BADERR
+            mask[~valid] |= nosky_bit
+            chip.flux[row] = subtracted
+            chip.err[row] = combined_error
+            chip.sky[row] = sky_spectrum
+            chip.skyerr[row] = sky_error
+            chip.skyscale = np.float32(result.scale[row])
+            if objtype[lookup[300 - row]] != "SKY":
+                high = _skyline_pixels(
+                    np.asarray(chip.flux)[row],
+                    np.asarray(chip.sky)[row],
+                    threshold=1.5,
+                    minimum=100 * exptime / 373,
+                )
+                mask[high] |= skyline_bit
+    return True
+
+
 def sky_subtract(
     frame: Frame,
     plugmap: Any,
@@ -263,6 +363,8 @@ def sky_subtract(
     airglow: Any | None = None,
     copy_frame: bool = True,
     return_metrics: bool = False,
+    method: str | None = None,
+    correction: str | tuple = "auto",
 ) -> Any | tuple[Any, SkyMetrics] | tuple[Any, SkyMetrics, AirglowModel]:
     """Subtract the sky from every fiber of an exposure (IDL ``apskysub``).
 
@@ -288,7 +390,20 @@ def sky_subtract(
        star fibers, pixels where the smoothed sky lines exceed 1.5x the
        star's continuum (and 100 counts x EXPTIME/373 s) get SIG_SKYLINE.
 
-    ``suboption=2``: the airglow lines (``airglow`` list) are fit in the
+    ``method="rows"`` / ``"hybrid"`` (:mod:`.skyhybrid`): sky fibers whose
+    neighbours are fainter than H = 9.5 (all sky fibers if fewer than two
+    are) are the skies; FPS FPI fibers are neither skies nor targets.  With
+    fewer than three skies the production method is used instead (SKYNOTE
+    says so).  Each
+    fiber gets the clipped mean of the 10 sky fibers nearest in detector
+    row (never itself), resampled to its wavelengths, scaled as a whole by
+    a least-squares fit to its own sky lines.  ``"hybrid"`` adds the
+    line-shape correction ``correction`` (``"auto"``, per chip a/b/c: APO
+    LSF/LSF/resampling, LCO none/resampling/resampling;
+    :data:`.skyhybrid.AUTO_CORRECTION`).  Errors, NOSKY and
+    SIG_SKYLINE as above; SKYMETH and SKYCORR go in the headers.
+
+    ``suboption=2`` (``method="airglow"``): the airglow lines (``airglow`` list) are fit in the
     sky fibers with the Gauss-Hermite LSF, their strength is modeled as a
     2-D polynomial over the focal plane (zeta, eta), and a model sky is
     made and subtracted for each fiber.  The model coefficients go in the
@@ -324,6 +439,12 @@ def sky_subtract(
     return_metrics : bool, optional, keyword-only
         Also return the metrics (and for ``suboption=2`` the airglow
         model).  Default False.
+    method : {'nearest', 'airglow', 'rows', 'hybrid'}, optional, keyword-only
+        Method; overrides ``suboption`` when given.  Default: from
+        ``suboption`` (1 nearest, 2 airglow).
+    correction : {'auto', 'lsf', 'resample', 'none'} or tuple, optional, keyword-only
+        Line-shape correction of ``method="hybrid"``, for all chips or one
+        per chip.  Default ``"auto"``.
 
     Returns
     -------
@@ -344,8 +465,14 @@ def sky_subtract(
     """
 
     # suboption 1: nearest sky fibers (APSKYSUB default); 2: plate-wide airglow
-    # line model.
-    if suboption not in (1, 2):
+    # line model.  ``method`` names these and the row-neighbour methods.
+    if method is not None:
+        method = str(method).strip().lower()
+        if method not in METHODS:
+            raise ValueError(f"method must be one of {METHODS}")
+        # rows/hybrid run after the shared sky-fiber selection below.
+        suboption = METHODS.index(method) + 1 if method in ("nearest", "airglow") else 1
+    if method not in ("rows", "hybrid") and suboption not in (1, 2):
         raise ValueError("suboption must be 1 (nearest) or 2 (line model)")
     if suboption == 2 and airglow is None:
         candidates = []
@@ -462,6 +589,19 @@ def sky_subtract(
         if return_metrics:
             return output, metrics, airglow_model
         return output
+
+    if method in ("rows", "hybrid"):
+        if _subtract_row_neighbours(
+            chips, source_chips, plugmap, sky_indices, fiberid, spectrograph,
+            magnitude, objtype, nfibers, telescope=telescope,
+            correction=correction if method == "hybrid" else "none",
+            method=method, airglow=airglow):
+            metrics = _metrics(chips, sky_rows)
+            _add_header_metrics(chips, metrics)
+            return (output, metrics) if return_metrics else output
+        for chip in chips:
+            chip.header["SKYMETH"] = ("nearest", "sky subtraction method")
+            chip.header["SKYNOTE"] = f"{method}: <{MIN_ROW_SKIES} sky fibers, used nearest"
 
     # Nearest-sky branch (APSKYSUB): for each fiber, average up to 5 nearby sky
     # fibers on its wavelength grid and scale the sky lines to the fiber's own.
