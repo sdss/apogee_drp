@@ -178,3 +178,28 @@ def test_apfield_cached(monkeypatch):
     apload.apfield(28907, telescope='apo25m', fps=True)
     assert calls == [28888, 28907]
 
+
+def _exprows(cartid):
+    """A minimal <mjd>exp table (two exposures) with the given CARTID column."""
+    t = Table()
+    t['MJD'] = [61403, 61403]
+    t['DATEOBS'] = ['2026-12-29T01:00:00', '2026-12-29T01:10:00']
+    for c in ['JD', 'RA', 'DEC', 'SEEING', 'ALT', 'LN2LEVEL', 'DITHPIX', 'TRACEDIST']:
+        t[c] = np.zeros(2)
+    for c in ['NUM', 'NFRAMES', 'PLATEID', 'QRTZ', 'THAR', 'UNE']:
+        t[c] = np.zeros(2, int)
+    t['IMAGETYP'] = ['Object', 'DomeFlat']
+    t['FFS'] = ['0 0 0 0 0 0 0 0', '1 1 1 1 1 1 1 1']
+    t['CARTID'] = cartid
+    t['MED'] = np.zeros((2, 3, 300))
+    return fits.BinTableHDU(t).data
+
+
+@pytest.mark.parametrize('cartid, expect', [(['FPS', '7'], ['FPS', '7']), ([0, 12], ['0', '12'])])
+def test_getexpstruct_cartid(cartid, expect):
+    # CARTID used to be str() of the whole column, the same junk fragment in every row
+    out = monitor.getExpStruct(_exprows(cartid))
+    assert list(np.char.strip(out['CARTID'].astype(str))) == expect
+    # the monitor rebuilds the whole master through getExpStruct each night: must be stable
+    again = monitor.getExpStruct(fits.BinTableHDU(Table(out)).data)
+    assert list(np.char.strip(again['CARTID'].astype(str))) == expect

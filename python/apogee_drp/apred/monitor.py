@@ -3368,7 +3368,9 @@ def getExpStruct(data=None):
     outstr['NFRAMES'] =   data['NFRAMES']
     outstr['IMAGETYP'] =  data['IMAGETYP']
     outstr['PLATEID'] =   data['PLATEID']
-    outstr['CARTID'] =    str(data['CARTID'])
+    # one value per row: str() of the whole column put a fragment of the column's string
+    # form into every row, and rebuilt every old row that way each night
+    outstr['CARTID'] =    np.array(data['CARTID']).astype(str)
     outstr['RA'] =        data['RA']
     outstr['DEC'] =       data['DEC']
     outstr['SEEING'] =    data['SEEING']
