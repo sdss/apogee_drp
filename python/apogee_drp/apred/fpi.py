@@ -688,6 +688,12 @@ def physical_fpiwave(mjd5,observatory,fpilines,fpilinestr,arclinesfile,linewcoef
                      maxdev=3000.0,verbose=True):
     """Replace the line-by-line FPI solution with the physical FPI model where it can be used.
 
+    The line-by-line solution keeps the zero point: one pixel shift, common
+    to all fibers and chips, is taken out of the physical solution.  The
+    model's own zero point (D from the arcs) moves by 10-45 m/s from night to
+    night, and nothing later in the pipeline takes that out (fpishift only
+    measures the drift since the FPI exposure), so it would go into the RVs.
+
     Parameters
     ----------
     mjd5 : int
@@ -737,24 +743,33 @@ def physical_fpiwave(mjd5,observatory,fpilines,fpilinestr,arclinesfile,linewcoef
     pwcoef,pwaves,ok,info = out
     wcoef = linewcoef.copy()
     waves = linewaves.copy()
-    nused = 0
+    used = []
     ndev = 0
     for r in np.where(ok)[0]:
         dev = 299792458.0*np.abs(pwaves[:,r,:]-linewaves[:,r,:])/linewaves[:,r,:]
         if not np.all(np.isfinite(pwaves[:,r,:])) or np.nanmax(dev)>maxdev:
             ndev += 1
             continue
-        wcoef[:,:,r] = pwcoef[:,:,r]
-        waves[:,r,:] = pwaves[:,r,:]
-        nused += 1
+        used.append(r)
+    nused = len(used)
     if nused==0:
         header['PHYSNOTE'] = ('no fiber passed the checks','why the physical model was not used')
         return linewcoef,linewaves,header
+    # Keep the line-by-line zero point: remove the common pixel shift
+    shift,shift_ms = fpiphys.common_shift(pwaves[:,used,:],linewaves[:,used,:])
+    pix = np.arange(waves.shape[2],dtype=float)
+    for r in used:
+        for ichip in range(3):
+            w = pwaves[ichip,r,:]-shift*np.gradient(linewaves[ichip,r,:])
+            waves[ichip,r,:] = w
+            wcoef[ichip,:,r] = np.polyfit(pix,w,wcoef.shape[1]-1)
     print('  Physical FPI model used for %d fibers (%d kept line-by-line: departure > %.0f m/s)' % (nused,ndev,maxdev))
+    print('  Common shift from the line-by-line solution removed: %.4f pixels (%.1f m/s)' % (shift,shift_ms))
     header['WAVEMETH'] = ('physical','FPI wavelength method (lines/physical)')
     header['PHYSERA'] = (info['era'],'physical FPI model era')
     header['PHYSD'] = (info['D'],'FPI cavity size D (Angstrom), set by the arcs')
     header['PHYSEPS'] = (info['eps'],'FPI order offset eps (fixed per era)')
+    header['PHYSZERO'] = (shift_ms,'common shift from line-by-line removed (m/s)')
     header['PHYSNFIB'] = (nused,'fibers with the physical solution')
     header['PHYSNARC'] = (info['narc'],'arc lines used to set D')
     header['PHYSARMS'] = (info['arc_rms_ms'],'arc line rms about the model (m/s)')

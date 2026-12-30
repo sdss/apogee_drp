@@ -290,3 +290,51 @@ def test_physical_fpiwave_merges_fibers(tmp_path, monkeypatch):
     assert np.array_equal(wv2[:, 60], linewaves[:, 60])     # too far from line-by-line: kept
     assert np.array_equal(wv2[:, 0], linewaves[:, 0])       # no FPI peaks: kept
     assert np.array_equal(w2[:, :, 0], linewcoef[:, :, 0])
+
+
+def test_common_shift():
+    pix = np.arange(2048.)
+    ref = np.array([[_true_wave(c, pix)] * 4 for c in range(3)])
+    s, ms = fpiphys.common_shift(ref + 0.03 * np.gradient(ref, axis=2), ref)
+    assert abs(s - 0.03) < 1e-6
+    disp = np.median(C * np.gradient(ref, axis=2) / ref)
+    assert abs(ms - 0.03 * disp) < 1.0
+    # a fiber that is off does not pull it
+    bad = ref + 0.03 * np.gradient(ref, axis=2)
+    bad = np.repeat(bad, 10, axis=1)
+    bad[:, 0] *= 1 + 2000. / C
+    s, ms = fpiphys.common_shift(bad, np.repeat(ref, 10, axis=1))
+    assert abs(s - 0.03) < 1e-4
+
+
+def test_physical_fpiwave_keeps_line_zero_point(tmp_path, monkeypatch):
+    """The zero point is the line-by-line one; the fiber pattern is the physical one."""
+    from apogee_drp.apred import fpi
+    era = _era()
+    rows = list(range(50, 61))
+    fpilines, fpilinestr = _peaks(rows, era)
+    arcs = _arcs(rows, n=6000)
+    n = len(arcs['row'])
+    lf = str(tmp_path / 'apWave-60000_lines.fits')
+    Table(dict(row=arcs['row'], chip=arcs['chip'] + 1, pixel=arcs['pixel'], pixelerr=arcs['pixelerr'],
+               wave=arcs['wave'], group=arcs['group'], frameid=np.full(n, (60000 - 55562) * 10000 + 5),
+               failed=np.zeros(n, int), bad=np.zeros(n, int), peak=np.full(n, 500.),
+               used=np.ones(n, int))).write(lf)
+    monkeypatch.setattr(fpiphys, 'load_eras', lambda obs, filename=None: [era])
+    pix = np.arange(2048.)
+    truth = np.array([_true_wave(c, pix) for c in range(3)])
+    linewaves = np.zeros((3, 300, 2048))
+    offsets = {}
+    for r in rows:
+        offsets[r] = 40.0 * (-1) ** r if r > 50 else 0.0     # line-by-line fiber errors, m/s
+        linewaves[:, r] = truth * (1 + offsets[r] / C) + 0.05 * np.gradient(truth, axis=1)
+    w2, wv2, hdr = fpi.physical_fpiwave(60000, 'apo', fpilines, fpilinestr, lf,
+                                        np.ones((3, 5, 300)), linewaves)
+    assert hdr['PHYSNFIB'][0] == len(rows)
+    disp = np.median(C * np.gradient(truth, axis=1) / truth)
+    assert abs(hdr['PHYSZERO'][0] + 0.05 * disp) < 15          # model minus line-by-line
+    want = truth + 0.05 * np.gradient(truth, axis=1)           # line-by-line zero, no fiber errors
+    for r in rows:
+        assert np.max(np.abs(C * (wv2[:, r] - want) / want)[:, 10:-10]) < 15
+        for c in range(3):
+            assert np.max(np.abs(np.polyval(w2[c, :, r], pix) - wv2[c, r])) < 1e-3
