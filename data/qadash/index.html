@@ -162,10 +162,12 @@ async function viewNight(p) {
   ['vtab', 'etab'].forEach(id => sortable(document.getElementById(id)));
   document.querySelectorAll('#vtab tr.click, #ctab tr.click').forEach(r => r.addEventListener('click', () =>
     go({ tel: p.tel, mjd: p.mjd, plate: r.dataset.plate, fiber: r.dataset.fiber || undefined })));
+  // configurations with no APOGEE targets have S/N and zero point 0: plot a gap, not 0
+  const pos = x => (x != null && x > 0) ? x : null;
   const t = n.visits.map(v => v.dateobs);
   Plotly.newPlot('tplot', [
-    { x: t, y: n.visits.map(v => v.sn?.[1]), text: n.visits.map(v => 'plate ' + v.plate), name: 'visit S/N (green)', mode: 'markers+lines', marker: { size: 8 } },
-    { x: t, y: n.visits.map(v => v.zero), text: n.visits.map(v => 'plate ' + v.plate), name: 'zeropoint', yaxis: 'y2', mode: 'markers+lines', marker: { size: 8, symbol: 'diamond' } },
+    { x: t, y: n.visits.map(v => pos(v.sn?.[1])), text: n.visits.map(v => 'plate ' + v.plate), name: 'visit S/N (green)', mode: 'markers+lines', marker: { size: 8 } },
+    { x: t, y: n.visits.map(v => pos(v.zero)), text: n.visits.map(v => 'plate ' + v.plate), name: 'zeropoint', yaxis: 'y2', mode: 'markers+lines', marker: { size: 8, symbol: 'diamond' } },
   ], LAY({ yaxis: { title: 'S/N', gridcolor: '#eee' }, yaxis2: { title: 'zeropoint', overlaying: 'y', side: 'right' }, legend: { orientation: 'h', y: 1.15 }, margin: { l: 50, r: 50, t: 30, b: 40 } }), PL);
   document.getElementById('tplot').on('plotly_click', (e) => go({ tel: p.tel, mjd: p.mjd, plate: n.visits[e.points[0].pointIndex].plate }));
 }
@@ -202,7 +204,7 @@ async function viewVisit(p) {
     <div class="grid">
       <div class="card"><h3>S/N vs H</h3><div class="controls"><label>S/N from</label><select id="snsrc">
         <option value="visit">apVisit (combined)</option>${E.im.map((im, k) => `<option value="${k}">exposure ${im}</option>`).join('')}</select></div><div id="snplot" class="plot"></div></div>
-      <div class="card"><h3>Focal plane</h3><div class="controls"><label>colour by</label><select id="fpcol">
+      <div class="card"><h3>Focal plane</h3><div class="controls"><label>color by</label><select id="fpcol">
         <option value="relsnr">S/N / fit</option><option value="hmag">H mag</option>${F.throughput ? '<option value="tput">dome-flat throughput</option>' : ''}
         ${E.im.map((im, k) => `<option value="dmag${k}">mag deviation, exp ${im}</option>`).join('')}</select></div><div id="fpplot" class="plot"></div></div>
     </div>

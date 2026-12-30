@@ -169,7 +169,7 @@ def export_visit(load, plate, mjd, fluxid=None, spectra=True):
         out['snfit'] = {'slope': float(p[0]), 'intercept': float(p[1])}
     fib['relsnr'] = _clean(rel)
 
-    # throughput from the dome flat (median over pixels, normalised), per chip
+    # throughput from the dome flat (median over pixels, normalized), per chip
     if fluxid is not None and str(fluxid) not in ['0', 'None', '']:
         try:
             flux = load.apFlux(int(fluxid))
