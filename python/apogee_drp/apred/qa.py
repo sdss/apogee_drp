@@ -33,7 +33,7 @@ import matplotlib.colors as mplcolors
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
 from mpl_toolkits.axes_grid1.colorbar import colorbar
 from scipy.signal import medfilt2d as ScipyMedfilt2D
-from scipy.signal import medfilt, convolve, argrelextrema, find_peaks
+from scipy.signal import medfilt, argrelextrema, find_peaks
 from scipy.signal.windows import boxcar
 from scipy.optimize import curve_fit
 from scipy import interpolate
@@ -75,6 +75,13 @@ sort_table_link = 'https://www.kryogenix.org/code/browser/sorttable/sorttable.js
 #--------------------------------------------------------------------------------------------------
 
 ###################################################################################################
+def isfps(mjd, telescope='apo25m'):
+    """ True if this night is FPS (robotic) data.  APO switched at 59556, LCO at 59808. """
+    if telescope == 'lco25m':
+        return int(mjd) > 59808
+    return int(mjd) > 59556
+
+
 def loadVisitSum(load, plate, mjd):
     """ Read the apVisitSum table.  Returns (data, filename); data is None when the
     file is missing or has no rows (a configuration with no APOGEE targets has an
@@ -204,7 +211,9 @@ def cal_dark_exposures(load, mjd):
 def apqaMJD(mjd='59146', observatory='apo', apred='daily', makeplatesum=True, makeobshtml=True,
             makeobsplots=True, makevishtml=True, makestarhtml=False, makevisplots=True, 
             makestarplots=False, makemasterqa=True, makenightqa=True, makeqafits=True, 
-            makemonitor=True, calonly=False, clobber=True):
+            makemonitor=True, calonly=False, clobber=True, telescope=None):
+    if telescope is not None:
+        observatory = telescope[0:3]
 
     # Establish telescope and instrument
     telescope = observatory + '25m'
@@ -245,11 +254,13 @@ def apqaMJD(mjd='59146', observatory='apo', apred='daily', makeplatesum=True, ma
     ndarkplans = len(darkplans)
 
     # Get an FPI exposure number
-    plate = sciplans[0].split('-')[1]
-    planfile = load.filename('Plan', plate=int(plate), mjd=mjd, fps=fps)
-    planstr = plan.load(planfile, np=True)
-    try: fpinum = int(planstr['fpi'])
-    except: fpinum = 0
+    fpinum = 0
+    if nsciplans > 0:
+        plate = sciplans[0].split('-')[1]
+        planfile = load.filename('Plan', plate=int(plate), mjd=mjd, fps=fps)
+        planstr = plan.load(planfile, np=True)
+        try: fpinum = int(planstr['fpi'])
+        except: fpinum = 0
 
     # No cal or dark plans (the new driver, design decision 19): the same
     #   exposure lists from the night's recipe record
@@ -315,7 +326,7 @@ def apqaMJD(mjd='59146', observatory='apo', apred='daily', makeplatesum=True, ma
 
             # Make the monitor page
             if makemonitor == True:
-                q = monitor.monitor()
+                q = monitor.monitor(instrument=instrument, apred=apred)
 
     # Exit if calonly keyword is True
     if calonly:
@@ -398,10 +409,7 @@ def apqa(plate='15000', mjd='59146', telescope='apo25m', apred='daily', makeplat
     instrument = 'apogee-n'
     if telescope == 'lco25m': instrument = 'apogee-s'
 
-    if int(mjd)>59556:
-        fps = True
-    else:
-        fps = False
+    fps = isfps(mjd, telescope)
 
     # Use telescope, plate, mjd, and apred to load planfile into structure.
     load = apload.ApLoad(apred=apred, telescope=telescope)
@@ -475,12 +483,13 @@ def apqa(plate='15000', mjd='59146', telescope='apo25m', apred='daily', makeplat
                              clobber=clobber)
 
             tmpims = np.array([0,ims[0]])
-            qcheck = makePlateSum(load=load, plate=plate, mjd=mjd, telescope=telescope, field=field,
+            if qcheck != 'bad':
+                qcheck = makePlateSum(load=load, plate=plate, mjd=mjd, telescope=telescope, field=field,
                              instrument=instrument, ims=tmpims, imsReduced=imsReduced,
                              plugmap=plugmap, survey=survey, mapper_data=mapper_data, 
                              apred=apred, onem=None, starfiber=None, starnames=None, 
                              starmag=None,flat=None, fixfiberid=fixfiberid, badfiberid=badfiberid,
-                             clobber=clobber)
+                                      clobber=clobber)
 
         if qcheck == 'bad': 
             print('plate ' + plate + ', mjd ' + mjd + ' failed to make platesum')
@@ -551,10 +560,7 @@ def makePlateSum(load=None, telescope=None, ims=None, imsReduced=None, plate=Non
     
     apodir = os.environ.get('APOGEE_REDUX')+'/'
 
-    if int(mjd)>59556:
-        fps = True
-    else:
-        fps = False
+    fps = isfps(mjd, telescope)
 
     platesumfile = load.filename('PlateSum', plate=int(plate), mjd=mjd, fps=fps)
     platesumbase = os.path.basename(platesumfile)
@@ -1087,7 +1093,8 @@ def makeObsHTML(load=None, ims=None, imsReduced=None, plate=None, mjd=None, fiel
     if os.path.exists(platesum) == False:
         err1 = "----> makeObsHTML: PROBLEM!!! " + os.path.basename(platesum) + " does not exist. Halting execution.\n"
         err2 = "----> makeObsHTML: You need to run MAKEPLATESUM first to make the file."
-        sys.exit(err1 + err2)
+        print(err1 + err2)
+        return
 
     # Read the plateSum file
     tab1 = fits.getdata(platesum,1)
@@ -1402,7 +1409,8 @@ def makeObsPlots(load=None, ims=None, imsReduced=None, plate=None, mjd=None, ins
     if os.path.exists(platesum) == False:
         err1 = "----> makeObsPlots: PROBLEM!!! " + os.path.basename(platesum) + " does not exist. Halting execution.\n"
         err2 = "----> makeObsPlots: You need to run MAKEPLATESUM first to make the file."
-        sys.exit(err1 + err2)
+        print(err1 + err2)
+        return
 
     # Read the plateSum file
     plSum1 = fits.getdata(platesum,1)
@@ -2354,10 +2362,10 @@ def makeVisHTML(load=None, plate=None, mjd=None, survey=None, apred=None, telesc
     colorteffarr['RPMAG_ERR'] = vcat['gaia_rperr'][stars][uind]
     colorteffarr['JMAG'] = vcat['jmag'][stars][uind]
     colorteffarr['JMAG_ERR'] = vcat['jerr'][stars][uind]
-    colorteffarr['HMAG'] = vcat['kmag'][stars][uind]
-    colorteffarr['HMAG_ERR'] = vcat['kerr'][stars][uind]
-    colorteffarr['KSMAG'] = vcat['hmag'][stars][uind]
-    colorteffarr['KSMAG_ERR'] = vcat['herr'][stars][uind]
+    colorteffarr['HMAG'] = vcat['hmag'][stars][uind]
+    colorteffarr['HMAG_ERR'] = vcat['herr'][stars][uind]
+    colorteffarr['KSMAG'] = vcat['kmag'][stars][uind]
+    colorteffarr['KSMAG_ERR'] = vcat['kerr'][stars][uind]
     tab = Table(colorteffarr)
     teff = np.zeros(nustars)
     av = np.zeros(nustars)
@@ -2471,7 +2479,9 @@ def makeVisHTML(load=None, plate=None, mjd=None, survey=None, apred=None, telesc
                 if fps and (jdata['ASSIGNED'] == 0 or jdata['ON_TARGET'] == 0 or jdata['VALID'] == 0): continue
                 assigned = 1
                 vcatind, = np.where(fiber == vcat['fiberid'])
-                if len(vcatind) < 1: pdb.set_trace()
+                if len(vcatind) < 1:
+                    print("----> makeVisHTML: fiber " + str(fiber) + " (" + str(objid) + ") not in the visit table. Skipping.")
+                    continue
                 jvcat = vcat[vcatind][0]
                 if fps and jvcat['assigned'] == 0: continue
                 jmag = jvcat['jmag']
@@ -2701,11 +2711,27 @@ def makeStarHTML(objid=None, apred=None, telescope=None, makeplot=False, load=No
         if mjd is not None:
             sql += " and v.mjd="+str(mjd)+" and rv.starver='"+str(mjd)+"'"
     allv = db.query(sql=sql)
-    db.close()
 
     if len(allv) < 1: 
+        db.close()
         print("----> makeStarHTML: no entries found")
         return
+
+    # The query above has one row per star for this plate/MJD.  The star pages list all
+    # of a star's visits, so get every visit in each star's apStar version (they used to
+    # show only tonight's visit: "1 visits" and a zero RV scatter).
+    allvis = allv
+    if objid is None and mjd is not None:
+        ids = np.unique(np.char.strip(np.array(allv['apogee_id']).astype(str)))
+        ids = [i for i in ids if i not in ['', '2M', '2MNone', 'None']]
+        if len(ids) > 0:
+            sql2 = "select "+cols+" from apogee_drp.rv_visit as rv join apogee_drp.visit as v on rv.visit_pk=v.pk "
+            sql2 += "where rv.apred_vers='"+apred+"' and rv.telescope='"+telescope+"'"
+            sql2 += " and rv.starver='"+str(mjd)+"' and v.apogee_id in (" + ",".join(["'"+i+"'" for i in ids]) + ")"
+            allvis2 = db.query(sql=sql2)
+            if len(allvis2) > 0:
+                allvis = allvis2
+    db.close()
     
     # Only keep the starver that we want
     if mjd is None:
@@ -2715,7 +2741,10 @@ def makeStarHTML(objid=None, apred=None, telescope=None, makeplot=False, load=No
         
     # Sometimes "field" has leading spaces          
     allv['field'] = np.char.array(allv['field']).strip()
+    if allvis is not allv:
+        allvis['field'] = np.char.array(allvis['field']).strip()
     nfiber = len(allv)
+    platecart = {}   # apPlateSum CART values, read once per plate
     cnfiber = str(nfiber)
 
     if objid is not None:
@@ -2813,8 +2842,8 @@ def makeStarHTML(objid=None, apred=None, telescope=None, makeplot=False, load=No
         txt2 = '&CooDefinedFrames=none&Radius=10&Radius.unit=arcsec&submit=submit+query&CoordList=" target="_blank">SIMBAD Link</A>'
         simbadlink = txt1 + txt2
 
-        visind, = np.where(allv['apogee_id'] == obj)
-        allvstar = allv[visind]
+        visind, = np.where(allvis['apogee_id'] == obj)
+        allvstar = allvis[visind]
         nvis = len(visind)
         cvrad = '----';  cvscatter = '----'
         gd, = np.where(np.absolute(allvstar['vrad']) < 400)
@@ -2887,9 +2916,11 @@ def makeStarHTML(objid=None, apred=None, telescope=None, makeplot=False, load=No
             cblock = str(11-np.ceil(allvstar['fiberid'][k]/30).astype(int))
             ccart = '?'
             platefile = load.filename('PlateSum', plate=int(allvstar['plate'][k]), mjd=cmjd, fps=fps)
-            if os.path.exists(platefile):
-                platetab = fits.getdata(platefile,1)
-                ccart = str(platetab['CART'][0])
+            if platefile not in platecart:
+                platecart[platefile] = '?'
+                if os.path.exists(platefile):
+                    platecart[platefile] = str(fits.getdata(platefile,1)['CART'][0])
+            ccart = platecart[platefile]
             
             csnr = str("%.1f" % round(allvstar['snr'][k],1))
             cvrad = str("%.2f" % round(allvstar['vrad'][k],2))
@@ -2947,10 +2978,7 @@ def apVisitPlots(load=None, plate=None, mjd=None, telescope=None):
     prefix = 'ap'
     if telescope == 'lco25m': prefix = 'as'
 
-    if int(mjd)>59556:
-        fps = True
-    else:
-        fps = False
+    fps = isfps(mjd, telescope)
 
     # Set up some basic plotting parameters
     #plt.ioff()
@@ -3103,7 +3131,7 @@ def apVisitPlots(load=None, plate=None, mjd=None, telescope=None):
                                     badfixrange1 = [badpixel-10, badpixel-1]
                                     badfixrange2 = [badpixel+1, badpixel+10]
                                     g, = np.where((FluxR[badfixrange1[0]:badfixrange1[1]] > med/3) | (FluxR[badfixrange2[0]:badfixrange2[1]] > med/3))
-                                    if len(g) > 2: FluxR[badpixel] = np.mean([FluxB[badfixrange1[0]:badfixrange1[1]], FluxR[badfixrange2[0]:badfixrange2[1]]])
+                                    if len(g) > 2: FluxR[badpixel] = np.mean([FluxR[badfixrange1[0]:badfixrange1[1]], FluxR[badfixrange2[0]:badfixrange2[1]]])
 
                     ax1.plot(WaveB[np.argsort(WaveB)], FluxB[np.argsort(WaveB)], color='white', linewidth=10)
                     ax1.plot(WaveG[np.argsort(WaveG)], FluxG[np.argsort(WaveG)], color='white', linewidth=10)
@@ -3115,7 +3143,8 @@ def apVisitPlots(load=None, plate=None, mjd=None, telescope=None):
                     ax1.text(0.02, 0.05, objid + ',  H = ' + chmag, transform=ax1.transAxes, bbox=bboxpar)
 
                 fig.subplots_adjust(left=0.06, right=0.995, bottom=0.12, top=0.98, hspace=0.2, wspace=0.0)
-                plt.savefig(plotsdir + plotfile)
+                # fig.savefig, not plt.savefig: pyplot redraws the whole figure after saving
+                fig.savefig(plotsdir + plotfile)
                 plt.close('all')
                 
     print("----> apVisitPlots: Done with plate " + plate + ", MJD " + mjd + ".\n")
@@ -3158,8 +3187,15 @@ def apStarPlots(objid=None, load=None, plate=None, mjd=None, apred=None, telesco
             allv = db.query('visit',cols='*',where="apogee_id='"+objid+"' and telescope='"+telescope+"' and apred_vers='"+apred+"' and mjd<="+str(mjd))
     db.close()
     # Sometimes "field" has leading spaces                                                                                     
+    if allv is None or len(allv) == 0:
+        print("----> apStarPlots: no visits in the database. Skipping.")
+        return
     allv['field'] = np.char.array(allv['field']).strip()
     if objid is None:
+        # One plot per star: the plate query returns every visit of the configuration
+        # (other MJDs, reruns), and the plot only depends on the star's newest apStar.
+        _, uind = np.unique(np.char.array(allv['apogee_id']).strip(), return_index=True)
+        allv = allv[np.sort(uind)]
         nfiber = len(allv)
     else:
         nfiber = 1
@@ -3331,7 +3367,7 @@ def apStarPlots(objid=None, load=None, plate=None, mjd=None, apred=None, telesco
             #ax2.legend(loc='upper left', edgecolor='k', ncol=2, fontsize=fontsize*1.25, framealpha=0.8)
 
             fig.subplots_adjust(left=0.06,right=0.99,bottom=0.04,top=0.96,hspace=0.01,wspace=0.0)
-            plt.savefig(starPlotFilePath)
+            fig.savefig(starPlotFilePath)   # plt.savefig redraws the figure after saving
             plt.close('all')
         except:
             print('----> apStarPlots:    problem with ' + obj + ' apStar file!!! Skipping.')
@@ -4013,7 +4049,7 @@ def makeMasterQApages(mjdmin=None, mjdmax=None, apred='daily', mjdfilebase=None,
         mjdtab['pindex'][ind1] = ind2
         
         print(nmjd,' nights')
-        fivepercent = int(np.round(nmjd/20))
+        fivepercent = max(int(np.round(nmjd/20)), 1)
         t0 = time.time()
         for i in range(nmjd):
             # print % status, in 5% increments
@@ -4707,6 +4743,7 @@ def makeCalFits(load=None, ims=None, types=None, mjd=None, instrument=None, clob
                             print("----> makeCalFits: ERROR!!! Desired line not found for " + tp + " exposure " + str(ims[i]))
 
 
+        struct = struct[np.char.strip(struct['NAME'].astype(str)) != '']
         Table(struct).write(outfile, overwrite=True)
 
         print("Done with MAKECALFITS for MJD " + mjd)
@@ -4759,7 +4796,6 @@ def makeDarkFits(load=None, ims=None, mjd=None, instrument=None, clobber=None):
 
             print("----> makeDarkFits: running exposure " + str(ims[i]) + " (" + str(i+1) + "/" + str(n_exposures) + ")")
 
-            twoD = load.apread('2D', num=ims[i])
             twoDflux = np.array([twoD[0].flux, twoD[1].flux, twoD[2].flux])
             twoDhdr = twoD[0].header
 
@@ -4779,6 +4815,8 @@ def makeDarkFits(load=None, ims=None, mjd=None, instrument=None, clobber=None):
 
             # Get the mean and stddev of flux in each quadrant of each detector
             for ichip in range(nchips):
+                # apread returns the chips transposed (flux.T): axis 0 here is the FITS column
+                # axis, so the 512-wide slices on axis 0 are the amplifier strips.
                 i1 = 10
                 i2 = 500
                 for iquad in range(nquad):
@@ -4788,6 +4826,7 @@ def makeDarkFits(load=None, ims=None, mjd=None, instrument=None, clobber=None):
                     i1 += 512
                     i2 += 512
 
+        struct = struct[np.char.strip(struct['NAME'].astype(str)) != '']
         Table(struct).write(outfile, overwrite=True)
 
         print("Done with MAKEDARKFITS for MJD " + mjd)

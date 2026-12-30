@@ -1407,9 +1407,19 @@ class ApLoad:
 
 plans=None
 
+_apfield_cache = {}
+
 def apfield(plateid,loc=0,addloc=False,telescope='apo25m',fps=False):
-    """ Get field name given plateid and plateplans
+    """ Get field name given plateid and plateplans.  Results are cached: a plate's or
+    configuration's field does not change, and parsing a confSummary file takes ~0.7 s
+    (the QA star pages built filenames ~1000 times per plate).
     """
+    key = (str(plateid),loc,addloc,telescope,fps)
+    if key not in _apfield_cache:
+        _apfield_cache[key] = _apfield(plateid,loc=loc,addloc=addloc,telescope=telescope,fps=fps)
+    return _apfield_cache[key]
+
+def _apfield(plateid,loc=0,addloc=False,telescope='apo25m',fps=False):
     global plans
 
     if plateid==0:
