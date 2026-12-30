@@ -93,18 +93,34 @@ fiber      55600 55761 01970078 0.0
 fiber      55797 56860 02410024 0.0
 fiber      56861 60880 13400051 0.0
 fiber      60900 99999 53920003 [1.6,2.4,2.4]
-# bad fibers
+# bad fibers (fiberID = 300 - row).  Only the LAST matching row is used, so each
+# row lists every fiber that is dead in its MJD range.  Dates measured 2026-12-30
+# from quartz, FPI, dome flats and star S/N of every night (BROKEN_FIBERS.md).
 badfiber   55600 57008   0
 badfiber   57009 57177   195
 badfiber   57178 57183   195,1-30
 badfiber   57184 57230   195,1-30,271-300
-badfiber   57231 57008   0
-badfiber   57970 58012   121-150
-badfiber   58037 58037   31-60
-badfiber   59146 59559   211,273
-badfiber   59560 59743   25
+badfiber   57231 57792   0
+badfiber   57793 57969   277
+badfiber   57970 58015   277,121-150
+badfiber   58016 58036   273
+badfiber   58037 58037   273,31-60
+badfiber   58038 58065   273
+badfiber   58066 59442   211,273
+# new fiber link for the FPS: 25 dead from the start, 165 until 59962
+badfiber   59443 59554   25
+badfiber   59555 59743   25,165
 # fiber 21 dead since 59744 (S/N=0 in all visits)
-badfiber   59744 99999   21,25
+badfiber   59744 59964   21,25,165
+badfiber   59965 60416   21,25
+# dark in the dome flats and on stars but fine in quartz/FPI: 8,32,41,42,88,189
+badfiber   60417 60693   21,25,32
+badfiber   60694 60696   8,21,25,32
+badfiber   60697 60804   8,21,25,32,41
+badfiber   60805 60932   8,21,25,32,41,189
+badfiber   60933 61022   21,25
+badfiber   61023 61175   21,25,88
+badfiber   61176 99999   21,25,42,88
 # special fiber mapping
 fixfiber   56764 56773   1     # but only for plates _plugged_ in these dates
 fixfiber   58038 58046   2

@@ -33,7 +33,15 @@ fiber      57802 57802 22400203  0.0
 fiber      57803 57803 22400214  0.0
 fiber      57820 60682 22600030  0.0
 fiber      60702 99999 51480002 -2.5
-# bad fibers
+# bad fibers (fiberID = 300 - row).  Only the LAST matching row is used, so each
+# row lists every fiber that is dead in its MJD range.  All are dark in the dome
+# flats and on stars but fine in quartz/FPI (BROKEN_FIBERS.md, 2026-12-30).
+badfiber   57802 59813   0
+badfiber   59814 59852   71,142,153
+badfiber   59853 60537   131
+badfiber   60538 60709   131,277
+badfiber   60710 61219   119,131
+badfiber   61220 99999   77,119,131
 #
 # littrow ghost mask
 #littrow  57800 99999  22690119 22690119

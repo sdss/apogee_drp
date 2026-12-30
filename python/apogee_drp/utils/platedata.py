@@ -679,7 +679,9 @@ def getdata(plate,mjd,apred,telescope,plugid=None,asdaf=None,mapa=False,obj1m=No
                           (plugmap['fiberdata']['fiberId'] == 300-i))
         nm = len(m)
         if badfiberid is not None:
-            j, = np.where(badfiberid == 300-i)
+            # badfiberid is an int for one fiber but a list for several, and
+            # "list == int" is always False, so make it an array first
+            j, = np.where(np.atleast_1d(badfiberid) == 300-i)
             if len(j)>0:
                 logger.info('fiber index '+str(i)+' declared as bad')
                 nm = 0
