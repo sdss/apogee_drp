@@ -72,8 +72,9 @@ CHIPS = ("a", "b", "c")
 # Columns of chip b (ap1D pixel index, inclusive) where the Littrow ghost
 #  lands in the dome-flat spectra, for each telescope.  The ghost adds light
 #  at the same columns in every fiber, so without a repair the apFlux of every
-#  fiber carries a bump there and every science spectrum gets a dip (APO
-#  median 0.37%, up to ~10%; LCO up to ~18%, Dec 2026 survey).  Measured from
+#  fiber carries a bump there and every science spectrum gets a dip (peak of
+#  the bump in production apFlux, Dec 2026 survey of all files: APO median
+#  0.37%, up to 18%; LCO median 0.09%, up to 47%).  Measured from
 #  sparse flats: ghost center APO 1403, LCO 1351; ghost extent center -50..+70
 #  (APO) and -30..+60 (LCO) columns.  Each window adds 30 columns on both
 #  sides to allow for drift of the ghost over the years (~+-30 columns seen
