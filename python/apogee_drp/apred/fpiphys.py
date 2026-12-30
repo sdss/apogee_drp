@@ -288,6 +288,41 @@ def anchor(arcs, fibers):
                 arc_rms_ms=float(np.std(res)), narc=int(good.sum()))
 
 
+def common_shift(waves, refwaves, step=40, nclip=3):
+    """The one pixel shift that takes a wavelength solution onto a reference one.
+
+    Least squares of waves - refwaves = s * d(refwaves)/dx over all the
+    fibers and chips given, with 5 sigma clipping.
+
+    Parameters
+    ----------
+    waves, refwaves : (3, nfiber, 2048) arrays
+        Wavelengths of the same fibers.
+    step : int, optional
+        Use every ``step``-th pixel.
+    nclip : int, optional
+        Clipping iterations.
+
+    Returns
+    -------
+    shift : float
+        Pixels.
+    shift_ms : float
+        The same as a velocity (m/s), at the median dispersion.
+    """
+    disp = np.gradient(refwaves, axis=2)[:, :, step // 2::step]
+    ref = refwaves[:, :, step // 2::step]
+    dv = (C * (waves[:, :, step // 2::step] - ref) / ref).ravel()
+    dl = (C * disp / ref).ravel()
+    shift = np.median(dv / dl)
+    for _ in range(nclip):
+        res = dv - shift * dl
+        sig = 1.4826 * np.median(np.abs(res))
+        good = np.abs(res) <= 5 * sig + 1e-6
+        shift = np.sum(dv[good] * dl[good]) / np.sum(dl[good] ** 2)
+    return float(shift), float(shift * np.median(dl))
+
+
 def physical_wavesol(fpilines, fpilinestr, arcs, era, norder=4, verbose=True):
     """Physical FPI wavelength solution for one FPI exposure.
 
