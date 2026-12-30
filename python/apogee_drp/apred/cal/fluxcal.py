@@ -18,8 +18,9 @@ What :func:`build_flux` does
    otherwise the median over fibers of the median-filtered spectra,
    smoothed with a 4th-order polynomial across the three chips.
 3. Makes the flux calibration (:func:`make_flux_calibrations`): each
-   fiber divided by the reference, with dead, FPI and Littrow-affected
-   pixels repaired, filtered and smoothed; and each fiber's throughput,
+   fiber divided by the reference, with dead and FPI fibers repaired and
+   the Littrow ghost columns of chip b interpolated in every fiber, then
+   filtered and smoothed; and each fiber's throughput,
    the median of its ratio relative to the median fiber.
 4. Writes apFlux-<chip>-<id> (the correction, the throughput and the
    reference spectra).
@@ -67,6 +68,26 @@ from .extraction import BuilderSpectra, read_spectrum
 from .utils import product_build_lock
 
 CHIPS = ("a", "b", "c")
+
+# Columns of chip b (ap1D pixel index, inclusive) where the Littrow ghost
+#  lands in the dome-flat spectra, for each telescope.  The ghost adds light
+#  at the same columns in every fiber, so without a repair the apFlux of every
+#  fiber carries a bump there and every science spectrum gets a dip (peak of
+#  the bump in production apFlux, Dec 2026 survey of all files: APO median
+#  0.37%, up to 18%; LCO median 0.09%, up to 47%).  Measured from
+#  sparse flats: ghost center APO 1403, LCO 1351; ghost extent center -50..+70
+#  (APO) and -30..+60 (LCO) columns.  Each window adds 30 columns on both
+#  sides to allow for drift of the ghost over the years (~+-30 columns seen
+#  in production apFlux files).  Every fiber is replaced there by a robust
+#  quadratic fit to LITTROW_FIT_WIDTH columns on each side
+#  (:func:`_repair_littrow_window`), with or without an apLittrow mask.
+LITTROW_FLUX_WINDOW = {"apo25m": (1323, 1503), "lco25m": (1291, 1441)}
+# The APO 1-m feeds the same APOGEE-N spectrograph
+LITTROW_FLUX_WINDOW["apo1m"] = LITTROW_FLUX_WINDOW["apo25m"]
+# Columns used on each side of the window for the quadratic fit
+LITTROW_FIT_WIDTH = 150
+# Chip (index into CHIPS) that the Littrow ghost falls on
+LITTROW_CHIP = 1
 __all__ = [
     "build_flux", "build_response", "make_flux_calibrations",
     "make_reference_spectra"
@@ -239,10 +260,61 @@ def _repair_fibers(ratio, *, mjd, telescope):
             ratio[:, target] = global_ratio
 
 
+def _repair_littrow_window(ratio, window, fit_width=LITTROW_FIT_WIDTH):
+    """Replace a fixed column window of every fiber by a quadratic fit.
+
+    The Littrow ghost puts extra light at the same columns of chip b in all
+    fibers of a dome flat.  For each fiber, the ratio inside ``window`` is
+    replaced by a robust quadratic fitted to the finite values in the
+    ``fit_width`` columns on each side.  This does not depend on the
+    LITTROW_GHOST mask bits, which at APO come from a 2013 mask that misses
+    the red part of the ghost and flag only scattered columns, and which do
+    not exist at LCO.
+
+    Parameters
+    ----------
+    ratio : ndarray, shape (npix, nfiber)
+        Flux ratio (fiber / reference), modified in place.  NaN marks bad
+        pixels; they are left out of the fit.
+    window : tuple of int
+        First and last column (inclusive) to replace.  Clipped to the array;
+        nothing is done if it lies outside.
+    fit_width : int, optional
+        Number of columns on each side of the window used in the fit.
+        Default ``LITTROW_FIT_WIDTH`` (150).
+
+    Returns
+    -------
+    None
+        ``ratio`` is changed in place.  A fiber with fewer than 4 finite
+        values around the window is left as it was.
+    """
+    npix = ratio.shape[0]
+    lo, hi = max(0, int(window[0])), min(npix - 1, int(window[1]))
+    if hi < lo:
+        return
+    inside = np.arange(lo, hi + 1)
+    start, stop = max(0, lo - int(fit_width)), min(npix, hi + 1 + int(fit_width))
+    # Pixel coordinate centered on the window, for a well-conditioned fit
+    center = 0.5 * (lo + hi)
+    pixel = np.arange(start, stop, dtype=float) - center
+    around = np.ones(stop - start, bool)
+    around[lo - start:hi + 1 - start] = False
+    for fiber in range(ratio.shape[1]):
+        values = ratio[start:stop, fiber]
+        good = around & np.isfinite(values)
+        if good.sum() < 4:
+            continue
+        coefficients = idl_robust_poly_fit(pixel[good], values[good], 2)
+        ratio[inside, fiber] = np.polynomial.polynomial.polyval(
+            inside - center, coefficients)
+
+
 def make_flux_calibrations(fluxes, masks, reference, *, mjd,
                            telescope="apo25m", bad_pixel_bits=None,
-                           littrow_bit=None, median_width=51,
-                           fill_width=201, smooth_width=100):
+                           littrow_bit=None, littrow_window=None,
+                           median_width=51, fill_width=201,
+                           smooth_width=100):
     """Make the relative-flux correction of every fiber and pixel.
 
     Python version of the main part of IDL ``apmkfluxcal.pro``.  For each
@@ -256,8 +328,16 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
        within 10 rows), otherwise by the median over all fibers.  Unlike
        IDL the fiber itself is not counted as its own neighbor; IDL does,
        which halves the response of the FPI fibers.
-    3. Pixels hit by the Littrow ghost are replaced by a robust quadratic
-       fit to the 50 pixels on each side.
+    3. The Littrow ghost: on chip b, every fiber's ratio in the fixed column
+       window ``LITTROW_FLUX_WINDOW[telescope]`` is replaced by a robust
+       quadratic fit to the ``LITTROW_FIT_WIDTH`` (150) columns on each side,
+       whether or not the LITTROW_GHOST mask bit is set.  This is done
+       before the filtering so the ghost is not smoothed into neighboring
+       columns.  On chips a and c, pixels with the LITTROW_GHOST bit (if
+       any) are replaced by a robust quadratic fit to the 50 pixels on each
+       side, as in IDL.  (IDL repaired chip b the same way, but the APO
+       mask misses the red part of the ghost and flags only scattered
+       columns, and LCO has no mask, so the ghost stayed in apFlux.)
     4. Median filter each fiber (``median_width``), fill remaining gaps
        with a wider median (``fill_width``) and then by interpolation, and
        boxcar smooth (``smooth_width``).
@@ -281,7 +361,12 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
         Mask bits that mark a pixel bad.  Default
         ``PixelBitMask().badval()``.
     littrow_bit : int, optional, keyword-only
-        Mask bit of the Littrow ghost.  Default: the LITTROW_GHOST bit.
+        Mask bit of the Littrow ghost, used on chips a and c.  Default: the
+        LITTROW_GHOST bit.
+    littrow_window : tuple of int or False, optional, keyword-only
+        First and last chip-b column (inclusive) of the Littrow repair.
+        Default ``LITTROW_FLUX_WINDOW[telescope]``.  ``False`` turns the
+        chip-b repair off.
     median_width : int, optional, keyword-only
         Median filter width in pixels.  Default 51.
     fill_width : int, optional, keyword-only
@@ -308,6 +393,14 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
     bits = PixelBitMask().badval() if bad_pixel_bits is None else int(bad_pixel_bits)
     ghost = (PixelBitMask().getval("LITTROW_GHOST") if littrow_bit is None
              else int(littrow_bit))
+    if littrow_window is None:
+        if telescope not in LITTROW_FLUX_WINDOW:
+            raise ValueError(f"no Littrow window for telescope {telescope!r}")
+        window = LITTROW_FLUX_WINDOW[telescope]
+    elif littrow_window is not False:
+        window = tuple(int(value) for value in littrow_window)
+        if len(window) != 2:
+            raise ValueError("littrow_window must be (first, last) columns")
     results, throughputs = [], []
     for chip, (flux, mask) in enumerate(zip(fluxes, masks)):
         flux, mask = np.asarray(flux, float), np.asarray(mask)
@@ -322,8 +415,15 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
         ratio[-4:] = np.nan
         ratio[(mask.astype(np.uint64) & bits) != 0] = np.nan
         _repair_fibers(ratio, mjd=mjd, telescope=telescope)
+        if chip == LITTROW_CHIP:
+            # Fixed window in every fiber, before the median and boxcar
+            if littrow_window is not False:
+                _repair_littrow_window(ratio, window)
+            ghost_fibers = ()
+        else:
+            ghost_fibers = range(flux.shape[1])
         pixel = np.arange(flux.shape[0], dtype=float)
-        for fiber in range(flux.shape[1]):
+        for fiber in ghost_fibers:
             affected = np.flatnonzero((mask[:, fiber].astype(np.uint64) & ghost) != 0)
             if affected.size:
                 ratio[affected, fiber] = np.nan

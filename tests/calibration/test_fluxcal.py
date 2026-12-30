@@ -198,6 +198,88 @@ def test_littrow_region_is_interpolated():
     np.testing.assert_allclose(products[0][28:34, 3], 1, atol=1e-5)
 
 
+def _littrow_frames(bump=0.0, telescope="apo25m"):
+    """Full-size synthetic dome flat: smooth fiber responses, optional ghost bump on chip b.
+
+    Parameters
+    ----------
+    bump : float
+        Peak fractional height of a Gaussian ghost bump (sigma 25 columns)
+        added to every fiber of chip b, centered in the Littrow window.
+    telescope : str
+        Telescope whose Littrow window sets the bump position.
+
+    Returns
+    -------
+    fluxes, masks : list of 3 ndarray, shape (2048, 6)
+        Flux and all-zero masks (no LITTROW_GHOST bits at all).
+    reference : ndarray, shape (2048, 3)
+        Reference spectra.
+    """
+    npix, nfiber = 2048, 6
+    x = np.arange(npix) / npix
+    reference = np.column_stack([1000 * (1 + 0.1 * x) for _ in range(3)])
+    throughput = np.linspace(0.8, 1.2, nfiber)
+    # Each fiber's response is a gentle quadratic in column (exact for the fit)
+    shape = 1 + 0.05 * x[:, None] * throughput[None, :] - 0.03 * x[:, None] ** 2
+    fluxes = [reference[:, [c]] * throughput[None, :] * shape for c in range(3)]
+    lo, hi = fluxcal.LITTROW_FLUX_WINDOW[telescope]
+    center = 0.5 * (lo + hi)
+    ghost = bump * np.exp(-0.5 * ((np.arange(npix) - center) / 25.0) ** 2)
+    fluxes[fluxcal.LITTROW_CHIP] = fluxes[fluxcal.LITTROW_CHIP] * (1 + ghost[:, None])
+    masks = [np.zeros((npix, nfiber), np.int64) for _ in range(3)]
+    return fluxes, masks, reference
+
+
+@pytest.mark.parametrize("telescope", ["apo25m", "lco25m"])
+def test_littrow_window_removes_bump_without_mask(telescope):
+    """A 1% ghost bump on chip b is removed with no LITTROW_GHOST mask bits."""
+    clean, masks, reference = _littrow_frames(0.0, telescope)
+    ghosted, _, _ = _littrow_frames(0.01, telescope)
+    kwargs = dict(mjd=59000, telescope=telescope)
+    want, want_thru = fluxcal.make_flux_calibrations(clean, masks, reference, **kwargs)
+    got, got_thru = fluxcal.make_flux_calibrations(ghosted, masks, reference, **kwargs)
+    off, _ = fluxcal.make_flux_calibrations(ghosted, masks, reference,
+                                            littrow_window=False, **kwargs)
+    lo, hi = fluxcal.LITTROW_FLUX_WINDOW[telescope]
+    b = fluxcal.LITTROW_CHIP
+    # Without the repair the bump is there (the test is sensitive) ...
+    rel_off = off[b][lo:hi + 1] / want[b][lo:hi + 1] - 1
+    assert rel_off.max() > 0.005
+    # ... and with it the chip-b calibration matches the ghost-free one
+    np.testing.assert_allclose(got[b], want[b], rtol=2e-4)
+    np.testing.assert_allclose(got_thru[b], want_thru[b], rtol=1e-5)
+
+
+def test_littrow_window_changes_nothing_outside_window_and_other_chips():
+    """Columns beyond the window plus the filter half-widths are untouched; chips a and c are identical."""
+    fluxes, masks, reference = _littrow_frames(0.01)
+    kwargs = dict(mjd=59000, telescope="apo25m")
+    fixed, thru_fixed = fluxcal.make_flux_calibrations(fluxes, masks, reference, **kwargs)
+    plain, thru_plain = fluxcal.make_flux_calibrations(
+        fluxes, masks, reference, littrow_window=False, **kwargs)
+    lo, hi = fluxcal.LITTROW_FLUX_WINDOW["apo25m"]
+    # Median (51) and boxcar (101) half-widths: how far a change can spread
+    reach = 51 // 2 + 101 // 2 + 1
+    outside = np.ones(2048, bool)
+    outside[lo - reach:hi + reach + 1] = False
+    b = fluxcal.LITTROW_CHIP
+    np.testing.assert_array_equal(fixed[b][outside], plain[b][outside])
+    for chip in (0, 2):
+        np.testing.assert_array_equal(fixed[chip], plain[chip])
+        np.testing.assert_array_equal(thru_fixed[chip], thru_plain[chip])
+
+
+def test_littrow_window_validates_inputs():
+    fluxes, masks, reference = _littrow_frames()
+    with pytest.raises(ValueError, match="telescope"):
+        fluxcal.make_flux_calibrations(fluxes, masks, reference, mjd=59000,
+                                       telescope="lco99m")
+    with pytest.raises(ValueError, match="littrow_window"):
+        fluxcal.make_flux_calibrations(fluxes, masks, reference, mjd=59000,
+                                       littrow_window=(1, 2, 3))
+
+
 def test_flux_calibration_does_not_modify_inputs():
     fluxes, masks = simple_frames()
     original = [array.copy() for array in fluxes + masks]
