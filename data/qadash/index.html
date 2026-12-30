@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>APOGEE QA</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  :root { --fg:#1d2433; --muted:#667085; --line:#e4e7ec; --bg:#fff; --soft:#f6f7f9;
+          --err:#b42318; --warn:#b54708; --info:#175cd3; --ok:#067647; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--fg); background:var(--bg); }
+  header { display:flex; gap:16px; align-items:baseline; padding:12px 20px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:5; }
+  header h1 { font-size:17px; margin:0; }
+  header nav a { color:var(--info); text-decoration:none; margin-right:6px; }
+  header nav span { color:var(--muted); margin-right:6px; }
+  header select { font:inherit; padding:2px 4px; }
+  main { padding:16px 20px 60px; max-width:1500px; }
+  h2 { font-size:16px; margin:22px 0 8px; }
+  .muted { color:var(--muted); }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap:16px; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:10px 12px; background:var(--bg); }
+  .card h3 { font-size:14px; margin:0 0 6px; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric: tabular-nums; }
+  th, td { padding:4px 8px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }
+  th { background:var(--soft); position:sticky; top:0; cursor:pointer; font-weight:600; }
+  td.l, th.l { text-align:left; }
+  td.msg { white-space:normal; min-width:24em; }
+  tr.click:hover td { background:#eef4ff; cursor:pointer; }
+  .scroll { max-height:420px; overflow:auto; }
+  .lvl { display:inline-block; min-width:44px; padding:0 6px; border-radius:10px; font-size:12px; text-align:center; color:#fff; }
+  .lvl.error { background:var(--err); } .lvl.warn { background:var(--warn); } .lvl.info { background:var(--info); }
+  .pill { display:inline-block; padding:0 6px; border-radius:10px; font-size:12px; margin-right:4px; border:1px solid var(--line); }
+  .pill.error { color:var(--err); border-color:var(--err); } .pill.warn { color:var(--warn); border-color:var(--warn); }
+  .pill.info { color:var(--info); border-color:var(--info); }
+  .controls { display:flex; gap:10px; align-items:center; margin:4px 0 6px; flex-wrap:wrap; }
+  .controls label { color:var(--muted); }
+  .plot { width:100%; height:380px; }
+  .plot.tall { height:460px; } .plot.short { height:300px; }
+  #msg { color:var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <h1>APOGEE QA</h1>
+  <select id="tel"><option>apo25m</option><option>lco25m</option></select>
+  <nav id="crumbs"></nav>
+  <span class="muted" id="msg"></span>
+</header>
+<main id="main"></main>
+<!--BUNDLE-->
+<script>
+"use strict";
+// ------------------------------------------------------------------------------------------
+// Data layout (written by apogee_drp.apred.qadash):
+//   <tel>/nights.json, <tel>/<mjd>.json             next to this page (qa/dash/)
+//   ../../visit/.../html/<prefix>QAdata-<plate>-<mjd>.json and ...QAspec-...bin
+// ------------------------------------------------------------------------------------------
+const REDUX = '../../';
+const cache = {};
+// A bundle (qadash.bundle) inlines the files: window.QADASH_BUNDLE = {path: json | base64 string}
+const BUNDLE = window.QADASH_BUNDLE || null;
+// No plotly.js (offline, CDN blocked): keep the tables and findings, put a note where each plot goes
+if (typeof Plotly === 'undefined') {
+  const stub = (id) => { const el = typeof id === 'string' ? document.getElementById(id) : id;
+    if (el) { el.innerHTML = '<p class="muted" style="padding:1em">plot needs plotly.js (cdn.plot.ly could not be reached)</p>'; el.on = () => {}; }
+    return Promise.resolve(el); };
+  window.Plotly = { newPlot: stub, react: stub, restyle: () => {}, relayout: () => {}, purge: () => {} };
+}
+const norm = (u) => { const a = []; u.split('/').forEach(x => { if (x === '..') a.pop(); else if (x && x !== '.') a.push(x); }); return a.join('/'); };
+const BASE = 'qa/dash/';   // where this page sits below redux/<apred>/
+async function getJSON(url) {
+  if (BUNDLE) { const v = BUNDLE[norm(BASE + url)]; if (v === undefined) throw new Error(url + ' not in this bundle'); return v; }
+  if (!cache[url]) cache[url] = fetch(url).then(r => { if (!r.ok) throw new Error(url + ': ' + r.status); return r.json(); });
+  return cache[url];
+}
+const $ = (h) => { const d = document.createElement('div'); d.innerHTML = h.trim(); return d.firstChild; };
+const fmt = (x, n = 1) => (x === null || x === undefined || Number.isNaN(x)) ? '–' : (typeof x === 'number' ? x.toFixed(n) : x);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function params() { return Object.fromEntries(new URLSearchParams(location.hash.slice(1))); }
+function go(p) { location.hash = new URLSearchParams(Object.entries(p).filter(([k, v]) => v !== undefined && v !== null)).toString(); }
+const PL = { displaylogo: false, responsive: true, modeBarButtonsToRemove: ['lasso2d', 'select2d'] };
+const LAY = (o) => Object.assign({ margin: { l: 55, r: 15, t: 10, b: 45 }, font: { size: 12 }, hovermode: 'closest',
+  paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', xaxis: { gridcolor: '#eee' }, yaxis: { gridcolor: '#eee' } }, o);
+const SNCHIP = 1; // green chip
+
+function sortable(tbl) {
+  tbl.querySelectorAll('th').forEach((th, i) => th.addEventListener('click', () => {
+    const rows = [...tbl.querySelectorAll('tbody tr')];
+    const dir = th.dataset.dir === 'a' ? -1 : 1; th.dataset.dir = dir === 1 ? 'a' : 'd';
+    rows.sort((a, b) => { const x = a.children[i].dataset.v ?? a.children[i].textContent, y = b.children[i].dataset.v ?? b.children[i].textContent;
+      const nx = parseFloat(x), ny = parseFloat(y);
+      return (Number.isFinite(nx) && Number.isFinite(ny) ? nx - ny : String(x).localeCompare(String(y))) * dir; });
+    rows.forEach(r => tbl.tBodies[0].appendChild(r));
+  }));
+}
+function flagPills(flags) {
+  return ['error', 'warn', 'info'].filter(k => flags && flags[k]).map(k => `<span class="pill ${k}">${flags[k]} ${k}</span>`).join('');
+}
+function checksTable(checks, plate) {
+  const rows = (checks || []).filter(c => plate === undefined || String(c.plate) === String(plate));
+  if (!rows.length) return '<p class="muted">No findings.</p>';
+  const ord = { error: 0, warn: 1, info: 2 };
+  rows.sort((a, b) => ord[a.level] - ord[b.level]);
+  return `<div class="scroll"><table><thead><tr><th class="l">level</th><th class="l">check</th><th>plate</th><th>exposure</th><th>fiber</th><th class="l">message</th></tr></thead><tbody>` +
+    rows.map(c => `<tr class="${c.plate ? 'click' : ''}" data-plate="${c.plate ?? ''}" data-fiber="${c.fiber ?? ''}">
+      <td class="l" data-v="${ord[c.level]}"><span class="lvl ${c.level}">${c.level}</span></td><td class="l">${esc(c.check)}</td>
+      <td>${c.plate ?? ''}</td><td>${c.im ?? ''}</td><td>${c.fiber ?? ''}</td><td class="l msg">${esc(c.message)}</td></tr>`).join('') + '</tbody></table></div>';
+}
+
+// ------------------------------------------------------------------------------------------
+// Nights
+// ------------------------------------------------------------------------------------------
+async function viewNights(p) {
+  const main = document.getElementById('main');
+  const nights = await getJSON(`${p.tel}/nights.json`);
+  main.innerHTML = `<h2>Nights <span class="muted">(${nights.length})</span></h2>
+    <div class="card"><div id="nplot" class="plot short"></div></div>
+    <h2>All nights</h2><div class="card scroll"><table id="ntab"><thead><tr>
+      <th>MJD</th><th>visits</th><th>exposures</th><th>median visit S/N</th><th>median zeropoint</th><th class="l">findings</th></tr></thead><tbody>
+      ${nights.slice().reverse().map(n => `<tr class="click" data-mjd="${n.mjd}"><td>${n.mjd}</td><td>${n.nvisits}</td><td>${n.nexp}</td>
+        <td>${fmt(n.medsn)}</td><td>${fmt(n.medzero, 2)}</td><td class="l" data-v="${(n.flags.error||0)*1000+(n.flags.warn||0)}">${flagPills(n.flags)}</td></tr>`).join('')}
+    </tbody></table></div>`;
+  const tab = document.getElementById('ntab'); sortable(tab);
+  tab.querySelectorAll('tr.click').forEach(r => r.addEventListener('click', () => go({ tel: p.tel, mjd: r.dataset.mjd })));
+  const x = nights.map(n => n.mjd);
+  Plotly.newPlot('nplot', [
+    { x, y: nights.map(n => n.medsn), name: 'median visit S/N', mode: 'markers', marker: { size: 6, color: '#175cd3' } },
+    { x, y: nights.map(n => n.medzero), name: 'median zeropoint', yaxis: 'y2', mode: 'markers', marker: { size: 6, color: '#b54708', symbol: 'diamond' } },
+    { x: nights.filter(n => n.flags.error).map(n => n.mjd), y: nights.filter(n => n.flags.error).map(n => n.medsn),
+      name: 'nights with errors', mode: 'markers', marker: { size: 13, color: 'rgba(0,0,0,0)', line: { color: '#b42318', width: 2 } } },
+  ], LAY({ xaxis: { title: 'MJD', gridcolor: '#eee' }, yaxis: { title: 'S/N (green)', gridcolor: '#eee' },
+          yaxis2: { title: 'zeropoint', overlaying: 'y', side: 'right' }, legend: { orientation: 'h', y: 1.12 }, margin: { l: 55, r: 55, t: 30, b: 45 } }), PL);
+  document.getElementById('nplot').on('plotly_click', (e) => go({ tel: p.tel, mjd: e.points[0].x }));
+}
+
+// ------------------------------------------------------------------------------------------
+// Night
+// ------------------------------------------------------------------------------------------
+async function viewNight(p) {
+  const main = document.getElementById('main');
+  const n = await getJSON(`${p.tel}/${p.mjd}.json`);
+  const checks = n.checks || [];
+  const cnt = {}; checks.forEach(c => cnt[c.level] = (cnt[c.level] || 0) + 1);
+  const ex = n.exposures || {};
+  const types = {}; (ex.imagetyp || []).forEach(t => types[t] = (types[t] || 0) + 1);
+  main.innerHTML = `<h2>${p.tel} MJD ${p.mjd} <span class="muted">${n.visits.length} visits · ${Object.entries(types).map(([k, v]) => v + ' ' + k).join(', ')}</span></h2>
+    <div class="grid">
+      <div class="card"><h3>Visits</h3><div class="scroll"><table id="vtab"><thead><tr><th>plate</th><th class="l">field</th><th class="l">start (UT)</th>
+        <th>exp</th><th>exptime</th><th>S/N r</th><th>S/N g</th><th>S/N b</th><th>zero</th><th>seeing</th><th>apVisits</th><th>median rel. S/N</th><th class="l">findings</th></tr></thead><tbody>
+        ${n.visits.map(v => { const f = {}; checks.filter(c => String(c.plate) === String(v.plate)).forEach(c => f[c.level] = (f[c.level] || 0) + 1);
+          return `<tr class="click" data-plate="${v.plate}"><td>${v.plate}</td><td class="l">${esc(v.field)}</td><td class="l">${(v.dateobs || '').slice(11, 19)}</td>
+          <td>${v.nexp}</td><td>${fmt(v.exptime, 0)}</td><td>${fmt(v.sn?.[0])}</td><td>${fmt(v.sn?.[1])}</td><td>${fmt(v.sn?.[2])}</td>
+          <td>${fmt(v.zero, 2)}</td><td>${fmt(v.seeing, 2)}</td><td>${v.nvisits}</td><td>${fmt(v.medrelsnr, 2)}</td>
+          <td class="l" data-v="${(f.error||0)*1000+(f.warn||0)}">${flagPills(f)}</td></tr>`; }).join('')}</tbody></table></div></div>
+      <div class="card"><h3>Visit S/N and zeropoint through the night</h3><div id="tplot" class="plot short"></div></div>
+    </div>
+    <h2>Findings ${flagPills(cnt)}</h2><div class="card" id="ctab">${checksTable(checks)}</div>
+    <h2>Exposures</h2><div class="card scroll"><table id="etab"><thead><tr><th>number</th><th class="l">type</th><th class="l">date-obs</th><th>plate</th><th>reads</th><th>seeing</th><th>alt</th><th>dither</th></tr></thead><tbody>
+      ${(ex.num || []).map((num, i) => `<tr><td>${num}</td><td class="l">${esc(ex.imagetyp[i])}</td><td class="l">${esc(ex.dateobs[i])}</td><td>${ex.plateid?.[i] ?? ''}</td>
+        <td>${ex.nframes?.[i] ?? ''}</td><td>${fmt(ex.seeing?.[i], 2)}</td><td>${fmt(ex.alt?.[i], 1)}</td><td>${fmt(ex.dithpix?.[i], 2)}</td></tr>`).join('')}</tbody></table></div>`;
+  ['vtab', 'etab'].forEach(id => sortable(document.getElementById(id)));
+  document.querySelectorAll('#vtab tr.click, #ctab tr.click').forEach(r => r.addEventListener('click', () =>
+    go({ tel: p.tel, mjd: p.mjd, plate: r.dataset.plate, fiber: r.dataset.fiber || undefined })));
+  const t = n.visits.map(v => v.dateobs);
+  Plotly.newPlot('tplot', [
+    { x: t, y: n.visits.map(v => v.sn?.[1]), text: n.visits.map(v => 'plate ' + v.plate), name: 'visit S/N (green)', mode: 'markers+lines', marker: { size: 8 } },
+    { x: t, y: n.visits.map(v => v.zero), text: n.visits.map(v => 'plate ' + v.plate), name: 'zeropoint', yaxis: 'y2', mode: 'markers+lines', marker: { size: 8, symbol: 'diamond' } },
+  ], LAY({ yaxis: { title: 'S/N', gridcolor: '#eee' }, yaxis2: { title: 'zeropoint', overlaying: 'y', side: 'right' }, legend: { orientation: 'h', y: 1.15 }, margin: { l: 50, r: 50, t: 30, b: 40 } }), PL);
+  document.getElementById('tplot').on('plotly_click', (e) => go({ tel: p.tel, mjd: p.mjd, plate: n.visits[e.points[0].pointIndex].plate }));
+}
+
+// ------------------------------------------------------------------------------------------
+// Visit
+// ------------------------------------------------------------------------------------------
+function half2float(h) {
+  const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+  if (e === 0) return s * Math.pow(2, -14) * (f / 1024);
+  if (e === 31) return f ? NaN : s * Infinity;
+  return s * Math.pow(2, e - 15) * (1 + f / 1024);
+}
+async function getSpec(url) {
+  if (BUNDLE) { const v = BUNDLE[norm(BASE + url)]; if (v === undefined) throw new Error(url + ' not in this bundle');
+    if (!cache[url]) { const b = atob(v), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); cache[url] = new Uint16Array(u.buffer); }
+    return cache[url]; }
+  if (!cache[url]) cache[url] = fetch(url).then(r => { if (!r.ok) throw new Error(url + ': ' + r.status); return r.arrayBuffer(); }).then(b => new Uint16Array(b));
+  return cache[url];
+}
+async function viewVisit(p) {
+  const main = document.getElementById('main');
+  const night = await getJSON(`${p.tel}/${p.mjd}.json`);
+  const vrow = night.visits.find(v => String(v.plate) === String(p.plate));
+  if (!vrow) throw new Error('plate ' + p.plate + ' not in night ' + p.mjd);
+  const d = await getJSON(REDUX + vrow.data);
+  const F = d.fibers, nf = d.nfibers, E = d.exposures;
+  const checks = (night.checks || []).filter(c => String(c.plate) === String(p.plate));
+  const star = F.objtype.map(o => ['STAR', 'OBJECT'].includes(o)), tell = F.objtype.map(o => ['HOT_STD', 'SPECTROPHOTO_STD'].includes(o));
+  const label = (i) => `fiber ${F.fiberid[i]} ${F.object?.[i] || ''}<br>${F.objtype[i]} H=${fmt(F.hmag[i], 2)}<br>visit S/N ${fmt(F.visit_snr[i])}, rel ${fmt(F.relsnr[i], 2)}` + (F.carton?.[i] ? `<br>${esc(F.carton[i])}` : '') + (F.visitflags?.[i] ? `<br>${esc(F.visitflags[i])}` : '');
+  const qa = `${REDUX}${vrow.data.replace(/[^/]*$/, '')}${d.prefix}QA-${d.plate}-${d.mjd}.html`;
+  main.innerHTML = `<h2>Plate ${d.plate} · field ${esc(d.field)} · MJD ${d.mjd} <span class="muted">${d.nexp} exposures · ${d.nvisits} apVisits · <a href="${qa}">old QA page</a></span></h2>
+    <div class="card" style="margin-bottom:16px"><h3>Findings</h3>${checksTable(checks)}</div>
+    <div class="grid">
+      <div class="card"><h3>S/N vs H</h3><div class="controls"><label>S/N from</label><select id="snsrc">
+        <option value="visit">apVisit (combined)</option>${E.im.map((im, k) => `<option value="${k}">exposure ${im}</option>`).join('')}</select></div><div id="snplot" class="plot"></div></div>
+      <div class="card"><h3>Focal plane</h3><div class="controls"><label>colour by</label><select id="fpcol">
+        <option value="relsnr">S/N / fit</option><option value="hmag">H mag</option>${F.throughput ? '<option value="tput">dome-flat throughput</option>' : ''}
+        ${E.im.map((im, k) => `<option value="dmag${k}">mag deviation, exp ${im}</option>`).join('')}</select></div><div id="fpplot" class="plot"></div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><h3>Spectrum <span id="spectitle" class="muted">— click a fiber in either plot</span></h3><div id="specplot" class="plot tall"></div></div>
+    <h2>Exposures</h2><div class="card scroll"><table id="xtab"><thead><tr><th>exposure</th><th class="l">date-obs</th><th>exptime</th><th>reads</th><th>sec z</th><th>seeing</th><th>FWHM</th>
+      <th>dither</th><th>zero</th><th>zero rms</th><th>sky r/g/b</th><th>S/N r/g/b</th><th>S/N cframe g</th><th>moon dist</th><th>moon phase</th></tr></thead><tbody>
+      ${E.im.map((im, k) => `<tr><td>${im}</td><td class="l">${esc(E.dateobs[k])}</td><td>${fmt(E.exptime[k], 0)}</td><td>${E.nreads[k]}</td><td>${fmt(E.secz?.[k], 2)}</td>
+        <td>${fmt(E.seeing?.[k], 2)}</td><td>${fmt(E.fwhm?.[k], 2)}</td><td>${fmt(E.dither?.[k], 2)}</td><td>${fmt(E.zero[k], 2)}</td><td>${fmt(E.zerorms[k], 2)}</td>
+        <td>${E.sky[k].map(x => fmt(x, 1)).join(' / ')}</td><td>${E.sn[k].map(x => fmt(x, 1)).join(' / ')}</td><td>${fmt(E.snc?.[k]?.[1])}</td>
+        <td>${fmt(E.moondist?.[k], 0)}</td><td>${fmt(E.moonphase?.[k], 2)}</td></tr>`).join('')}</tbody></table></div>
+    <h2>Fibers</h2><div class="card scroll"><table id="ftab"><thead><tr><th>fiber</th><th class="l">object</th><th class="l">type</th><th>H</th><th>visit S/N</th><th>rel. S/N</th>
+      ${F.throughput ? '<th>throughput g</th>' : ''}${E.im.map(im => `<th>S/N ${im}</th>`).join('')}<th class="l">carton</th><th class="l">visit flags</th></tr></thead><tbody>
+      ${F.fiberid.map((fid, i) => `<tr class="click" data-i="${i}"><td>${fid}</td><td class="l">${esc(F.object?.[i])}</td><td class="l">${esc(F.objtype[i])}</td><td>${fmt(F.hmag[i], 2)}</td>
+        <td>${fmt(F.visit_snr[i])}</td><td>${fmt(F.relsnr[i], 2)}</td>${F.throughput ? `<td>${fmt(F.throughput[i]?.[1], 2)}</td>` : ''}
+        ${E.im.map((im, k) => `<td>${fmt(F.sn?.[i]?.[k]?.[SNCHIP])}</td>`).join('')}<td class="l">${esc(F.carton?.[i])}</td><td class="l">${esc(F.visitflags?.[i])}</td></tr>`).join('')}</tbody></table></div>`;
+  ['xtab', 'ftab'].forEach(id => sortable(document.getElementById(id)));
+  document.querySelectorAll('#ftab tr.click').forEach(r => r.addEventListener('click', () => showSpec(+r.dataset.i)));
+
+  const idx = [...Array(nf).keys()];
+  function snPlot() {
+    const src = document.getElementById('snsrc').value;
+    const sn = (i) => src === 'visit' ? F.visit_snr[i] : F.sn?.[i]?.[+src]?.[SNCHIP];
+    const tr = (sel, name, sym, size, color) => { const ii = idx.filter(i => sel[i] && sn(i) > 0 && F.hmag[i] > 0 && F.hmag[i] < 20);
+      return { x: ii.map(i => F.hmag[i]), y: ii.map(i => sn(i)), customdata: ii, text: ii.map(label), hoverinfo: 'text', name, mode: 'markers',
+               marker: { symbol: sym, size, color, line: { width: 0.5, color: '#fff' } } }; };
+    const traces = [tr(star, 'science', 'star', 11, '#c4320a'), tr(tell, 'telluric', 'circle', 9, '#175cd3')];
+    if (d.snfit && src === 'visit') { const hs = [Math.min(...F.hmag.filter(h => h > 0 && h < 20)), Math.max(...F.hmag.filter(h => h > 0 && h < 20))];
+      traces.push({ x: hs, y: hs.map(h => Math.pow(10, d.snfit.intercept + d.snfit.slope * h)), name: 'fit', mode: 'lines', line: { color: '#667085', dash: 'dash' }, hoverinfo: 'skip' }); }
+    Plotly.react('snplot', traces, LAY({ xaxis: { title: 'H (2MASS)', gridcolor: '#eee' }, yaxis: { title: 'S/N per pixel', type: 'log', gridcolor: '#eee' }, legend: { orientation: 'h', y: 1.1 } }), PL);
+  }
+  function fpPlot() {
+    const c = document.getElementById('fpcol').value;
+    let val, cs = 'RdBu', rng = null, title = '';
+    if (c === 'relsnr') { val = (i) => F.relsnr[i]; cs = 'Viridis'; rng = [0.3, 1.3]; title = 'S/N / fit'; }
+    else if (c === 'hmag') { val = (i) => F.hmag[i] < 30 ? F.hmag[i] : null; cs = 'Viridis'; title = 'H'; }
+    else if (c === 'tput') { val = (i) => F.throughput[i]?.[1]; cs = 'Hot'; rng = [0, 1]; title = 'throughput'; }
+    else { const k = +c.slice(4); val = (i) => (F.obsmag && F.hmag[i] < 30) ? F.hmag[i] - F.obsmag[i][k][SNCHIP] : null; rng = [-0.5, 0.5]; title = 'H − obs. mag'; }
+    const ii = idx.filter(i => F.zeta?.[i] !== null && F.eta?.[i] !== null && F.objtype[i] !== 'SKY' && F.objtype[i] !== '');
+    const sky = idx.filter(i => F.objtype[i] === 'SKY');
+    Plotly.react('fpplot', [
+      { x: sky.map(i => F.zeta[i]), y: sky.map(i => F.eta[i]), customdata: sky, text: sky.map(label), hoverinfo: 'text', name: 'sky', mode: 'markers', marker: { size: 6, color: '#d0d5dd' } },
+      { x: ii.map(i => F.zeta[i]), y: ii.map(i => F.eta[i]), customdata: ii, text: ii.map(label), hoverinfo: 'text', name: 'targets', mode: 'markers',
+        marker: { size: 10, color: ii.map(val), colorscale: cs, cmin: rng?.[0], cmax: rng?.[1], colorbar: { title: title, thickness: 12 }, line: { width: 0.5, color: '#344054' } } },
+    ], LAY({ xaxis: { title: 'zeta (deg)', gridcolor: '#eee', scaleanchor: 'y' }, yaxis: { title: 'eta (deg)', gridcolor: '#eee' }, showlegend: false }), PL);
+  }
+  async function showSpec(i) {
+    document.getElementById('spectitle').innerHTML = '— ' + label(i).replace(/<br>/g, ' · ');
+    if (!d.spec) { document.getElementById('specplot').innerHTML = '<p class="muted">No spectra exported for this visit.</p>'; return; }
+    const raw = await getSpec(REDUX + vrow.data.replace(/[^/]*$/, '') + d.spec.file);
+    const [nfs, nc, np] = d.spec.shape, traces = [];
+    for (let c = 0; c < nc; c++) {
+      const off = (i * nc + c) * np, y = new Array(np);
+      for (let k = 0; k < np; k++) y[k] = half2float(raw[off + k]);
+      traces.push({ x: d.spec.wave[c], y, mode: 'lines', line: { width: 1, color: '#1d2433' }, name: d.chips[c], hoverinfo: 'x+y' });
+    }
+    Plotly.react('specplot', traces, LAY({ xaxis: { title: 'wavelength (Å)', gridcolor: '#eee' }, yaxis: { title: 'flux', gridcolor: '#eee' }, showlegend: false }), PL);
+    go({ tel: p.tel, mjd: p.mjd, plate: p.plate, fiber: F.fiberid[i] });
+  }
+  document.getElementById('snsrc').addEventListener('change', snPlot);
+  document.getElementById('fpcol').addEventListener('change', fpPlot);
+  snPlot(); fpPlot();
+  ['snplot', 'fpplot'].forEach(id => document.getElementById(id).on('plotly_click', (e) => { const i = e.points[0].customdata; if (i !== undefined) showSpec(i); }));
+  if (p.fiber) { const i = F.fiberid.indexOf(+p.fiber); if (i >= 0) showSpec(i); }
+}
+
+// ------------------------------------------------------------------------------------------
+async function route() {
+  const p = params(); p.tel = p.tel || 'apo25m';
+  document.getElementById('tel').value = p.tel;
+  const c = [`<a href="#tel=${p.tel}">nights</a>`];
+  if (p.mjd) c.push(`<span>›</span><a href="#tel=${p.tel}&mjd=${p.mjd}">${p.mjd}</a>`);
+  if (p.plate) c.push(`<span>›</span><span>plate ${p.plate}</span>`);
+  document.getElementById('crumbs').innerHTML = c.join('');
+  document.getElementById('msg').textContent = '';
+  try {
+    if (p.plate) { if (!document.getElementById('specplot') || window._shown !== p.mjd + '/' + p.plate) { window._shown = p.mjd + '/' + p.plate; await viewVisit(p); } }
+    else { window._shown = null; if (p.mjd) await viewNight(p); else await viewNights(p); }
+  } catch (e) { document.getElementById('msg').textContent = e.message; console.error(e); }
+}
+document.getElementById('tel').addEventListener('change', (e) => go({ tel: e.target.value }));
+window.addEventListener('hashchange', route);
+route();
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+#!/usr/bin/env python
+#
+# @Filename: apqadash
+#
+# Export a night to the interactive QA dashboard and run the post-processing checks.
+#   apqadash 61386 apo [--apred daily] [--nospectra] [--nochecks]
+
+import os
+import sys
+import argparse
+from apogee_drp.utils import apload
+from apogee_drp.apred import qadash
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(prog=os.path.basename(sys.argv[0]), description='QA dashboard export and checks')
+    parser.add_argument('mjd', type=str, nargs='+', help='Night MJD5(s)')
+    parser.add_argument('observatory', type=str, help='apo or lco')
+    parser.add_argument('--apred', type=str, default='daily', help='APOGEE reduction version')
+    parser.add_argument('--nospectra', action='store_true', help='Do not export the spectra')
+    parser.add_argument('--nochecks', action='store_true', help='Do not run the checks')
+    parser.add_argument('--scifile', type=str, default=None, help='Monitor Sci table for the zeropoint history')
+    args = parser.parse_args()
+    telescope = {'apo': 'apo25m', 'lco': 'lco25m'}[args.observatory]
+    load = apload.ApLoad(apred=args.apred, telescope=telescope)
+    for m in args.mjd:
+        qadash.run_night(load, m, checks=not args.nochecks, spectra=not args.nospectra, scifile=args.scifile)
