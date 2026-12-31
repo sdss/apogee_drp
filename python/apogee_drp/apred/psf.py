@@ -1116,7 +1116,7 @@ def _wing_basis(d, knots):
 
 
 def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
-                    corehalf=3, monofrom=12.0):
+                    corehalf=3, monofrom=12.0, sides=False):
     """Fit the wing all the lit fibers of a sparse column profile share.
 
     The rows away from every fiber core are fit as
@@ -1142,11 +1142,17 @@ def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
     monofrom : float, optional
         The wing is non-negative everywhere and does not rise beyond this
         distance (px).  Needed when the lit fibers are evenly spaced.
+    sides : bool, optional
+        Fit separate wings below (rows y < y_k) and above (y > y_k) each
+        fiber.  The PSF of chip a is lopsided at low columns at APO (twice
+        as much light 6-10 px below the trace as above at column ~100).
+        Default False.
 
     Returns
     -------
     wing : ndarray
-        W at ``knots``, per row per unit core flux.
+        W at ``knots``, per row per unit core flux: shape (nknot,), or with
+        ``sides`` (2, nknot), the wing below then the wing above.
     amp : ndarray
         Core flux A_k of each fiber.
     bg : ndarray, shape (2048,)
@@ -1176,6 +1182,9 @@ def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
     use = (dmin >= coremin) & (rows > 4) & (rows < len(sflux)-4) & np.isfinite(sflux)
     y = rows[use]
     basis = [_wing_basis(np.abs(y-y1), knots) for y1 in ycen]
+    if sides:
+        # one basis set for the rows below the fiber, one for the rows above
+        basis = [np.hstack([b*(y < y1)[:,None], b*(y > y1)[:,None]]) for b, y1 in zip(basis, ycen)]
     t = (y-1024.)/1024.
     tt = (rows-1024.)/1024.
     nk = len(knots)
@@ -1190,30 +1199,38 @@ def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
             trans[j, j:] = 1.0
         else:
             trans[j, j] = 1.0
-    wing = np.zeros(nk)
+    nw = 2 if sides else 1
+    if sides:
+        trans = np.block([[trans, np.zeros((nk, nk))], [np.zeros((nk, nk)), trans]])
+    wing = np.zeros((2, nk)) if sides else np.zeros(nk)
     bg = np.zeros(len(sflux))
     # The core sums hold some background and neighbour light too: iterate
     for it in range(3):
         amp = np.array([np.nansum(sflux[r]-bg[r]-sparse_neighbour_light(r,ycen,amp,wing,k,knots))
                         if it > 0 else np.nansum(sflux[r]) for k, r in enumerate(corerows)])
-        design = np.zeros((len(y), nk))
+        design = np.zeros((len(y), nw*nk))
         for b, a1 in zip(basis, amp):
             design += a1*b
         design = np.column_stack([design @ trans, np.ones_like(t), t, t*t])
         scale = np.sqrt(np.sum(design**2, axis=0))
         scale[scale == 0] = 1.0
-        lb = np.r_[np.zeros(nk), -np.inf*np.ones(3)]
+        nc = nw*nk
+        lb = np.r_[np.zeros(nc), -np.inf*np.ones(3)]
         res = lsq_linear(design/scale, sflux[use], bounds=(lb, np.inf))
         coef = res.x/scale
-        wing = trans @ coef[:nk]
-        bg = coef[nk] + coef[nk+1]*tt + coef[nk+2]*tt*tt
+        wing = trans @ coef[:nc]
+        if sides:
+            wing = wing.reshape(2, nk)
+        bg = coef[nc] + coef[nc+1]*tt + coef[nc+2]*tt*tt
     return wing, amp, bg
 
 
 def sparse_neighbour_light(rows, ycen, amp, wing, skip, knots=SPARSE_WING_KNOTS):
     """Light the lit fibers other than ``skip`` put in ``rows``
-    (``sum_{k != skip} A_k W(|y - y_k|)``), with the wing of ``sparse_wing_fit``.
+    (``sum_{k != skip} A_k W(|y - y_k|)``), with the wing of ``sparse_wing_fit``
+    (one wing (nknot,), or (2, nknot): below, above).
     """
+    wing = np.asarray(wing, float)
     rows = np.asarray(rows, float)
     out = np.zeros(rows.size)
     if rows.size == 0:
@@ -1224,7 +1241,11 @@ def sparse_neighbour_light(rows, ycen, amp, wing, skip, knots=SPARSE_WING_KNOTS)
         d = np.abs(rows-y1)
         if np.min(d) > knots[-1]:
             continue
-        out += a1*np.interp(d, knots, wing, right=0.0)
+        if wing.ndim == 2:
+            out += a1*np.where(rows < y1, np.interp(d, knots, wing[0], right=0.0),
+                               np.interp(d, knots, wing[1], right=0.0))
+        else:
+            out += a1*np.interp(d, knots, wing, right=0.0)
     return out
 
 
@@ -1239,14 +1260,15 @@ def sparse_neighbour_light(rows, ycen, amp, wing, skip, knots=SPARSE_WING_KNOTS)
 #  (sparse_wing_fit) is the halo's profile across the slit; it is stored in the
 #  apPSFModel file (HALO table; header cards HALOSIG and HALOAMP).  extractwing subtracts
 #  the halo of all fibers and extracts again when HALO_SUBTRACT is on and the model PSF
-#  has a HALO table.  At LCO the sparse fibers are evenly spaced (39.6 px), so only
+#  has a HALO table.  The table holds the wing below and above the trace separately
+#  (wing_below, wing_above), since the chip-a PSF is lopsided at low columns.  At LCO the sparse fibers are evenly spaced (39.6 px), so only
 #  W(d) + W(39.6 - d) is measured there and the LCO halo profile is not reliable yet.
 HALO_SUBTRACT = False     # switch, read when extractwing runs
 HALO_SIGMA = 10.0         # Gaussian blur along wavelength (columns) for new model PSFs
 HALO_AMP = 1.0            # scale of the sparse wing for new model PSFs
 
 
-def halo_table(columns, wings, knots=SPARSE_WING_KNOTS):
+def halo_table(columns, wings, knots=SPARSE_WING_KNOTS, below=None, above=None):
     """
     The halo profile of a model PSF as a table, one row per column bin.
 
@@ -1259,11 +1281,21 @@ def halo_table(columns, wings, knots=SPARSE_WING_KNOTS):
        per unit core flux, (ncbin, nknot).
     knots : array_like, optional
        Distances (px) of the wing values.  Default SPARSE_WING_KNOTS.
+    below, above : array_like, optional
+       The wing below (rows y < trace) and above the trace, fit separately
+       (sparse_wing_fit with sides=True), (ncbin, nknot) each.  Both or neither.
 
     Returns
     -------
     tab : astropy Table
-       Columns ``column`` (float), ``knots`` (nknot) and ``wing`` (nknot).
+       Columns ``column`` (float), ``knots`` (nknot) and ``wing`` (nknot), and
+       ``wing_below``, ``wing_above`` (nknot) when given.
+
+    Raises
+    ------
+    ValueError
+       If an array does not have the shape (ncolumns, nknots), or only one of
+       ``below``, ``above`` is given.
 
     Example
     -------
@@ -1281,10 +1313,19 @@ def halo_table(columns, wings, knots=SPARSE_WING_KNOTS):
     tab['column'] = columns
     tab['knots'] = np.tile(knots, (columns.size, 1))
     tab['wing'] = wings
+    if (below is None) != (above is None):
+        raise ValueError('give both below and above, or neither')
+    if below is not None:
+        for name, w in (('wing_below', below), ('wing_above', above)):
+            w = np.atleast_2d(np.asarray(w, float))
+            if w.shape != wings.shape:
+                raise ValueError('{:s} must be (ncolumns, nknots) = {}, not {}'.format(
+                    name, wings.shape, w.shape))
+            tab[name] = w
     return tab
 
 
-def halo_wing_at_columns(halo, ncol=2048):
+def halo_wing_at_columns(halo, ncol=2048, side=None):
     """
     The halo wing interpolated (linearly, held at the ends) to every column.
 
@@ -1294,6 +1335,10 @@ def halo_wing_at_columns(halo, ncol=2048):
        Halo table (halo_table).
     ncol : int, optional
        Number of columns.  Default 2048.
+    side : str, optional
+       'below' or 'above': that side's wing (``wing_below``/``wing_above``)
+       if the table has it, otherwise the symmetric ``wing``.  Default None,
+       the symmetric wing.
 
     Returns
     -------
@@ -1305,7 +1350,13 @@ def halo_wing_at_columns(halo, ncol=2048):
     """
     knots = np.asarray(halo['knots'][0], float)
     cen = np.asarray(halo['column'], float)
-    w = np.maximum(np.asarray(halo['wing'], float), 0.0)
+    name = 'wing'
+    if side is not None:
+        if side not in ('below', 'above'):
+            raise ValueError("side must be 'below' or 'above'")
+        if 'wing_'+side in halo.colnames:
+            name = 'wing_'+side
+    w = np.maximum(np.asarray(halo[name], float), 0.0)
     order = np.argsort(cen)
     cen, w = cen[order], w[order]
     cols = np.arange(ncol)
@@ -1324,6 +1375,8 @@ def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
     ``sigma`` columns and spread across the slit with the profile
     ``amp * W(d, column) * (1 - wing_taper(d, radius, width))``, d the distance from
     the fiber's trace: the part of the sparse-frame wing beyond the trimmed core.
+    The wings below and above the trace are used on their sides when the table
+    has them.
 
     Parameters
     ----------
@@ -1359,7 +1412,8 @@ def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
     """
     from scipy.ndimage import gaussian_filter1d
     nrow, ncol = shape
-    knots, wing = halo_wing_at_columns(halo, ncol)
+    knots, wingb = halo_wing_at_columns(halo, ncol, side='below')
+    _, winga = halo_wing_at_columns(halo, ncol, side='above')
     dmax = knots[-1]
     cols = np.arange(ncol)
     image = np.zeros(shape)
@@ -1381,6 +1435,9 @@ def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
                 continue
             c = cols[ok]
             d = np.abs(r[ok] - y[ok])
+            # rows above the trace (k >= 1) or below (k <= 0; the row y0 itself is at or
+            #  below y, where the taper takes the wing out anyway)
+            wing = winga if k >= 1 else wingb
             # piecewise-linear wing in d, per column; 0 beyond the last knot and
             # held at the first knot's value inside it (the taper removes it there)
             j = np.clip(np.searchsorted(knots, d), 1, knots.size-1)
@@ -1415,7 +1472,8 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
       sparse cut first (``sparse_wing_fit``).  Default ``SPARSE_DEBLEND``.
     return_halo : boolean, optional
       Also return the smooth-halo table (``halo_table``): the deblended sparse
-      wing of every column bin.  Default False.
+      wing of every column bin, symmetric and below/above the trace
+      separately.  Default False.
 
     Returns
     -------
@@ -1501,6 +1559,8 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
     binsize = 0.1
     xx = np.arange(300)*binsize-14.95
     halowings = np.zeros((len(columns),len(SPARSE_WING_KNOTS)),float)
+    halobelow = np.zeros_like(halowings)
+    haloabove = np.zeros_like(halowings)
     
     # Column loop
     for i,c in enumerate(columns):
@@ -1525,6 +1585,9 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
             ycenall = linestr0['pars'][:,1]
             wing, wamp, wbg = sparse_wing_fit(sflux, ycenall)
             halowings[i,:] = wing
+            if return_halo:
+                wside, _, _ = sparse_wing_fit(sflux, ycenall, sides=True)
+                halobelow[i,:], haloabove[i,:] = wside
             if verbose:
                 print('column {:d}: sparse wing at 6.5/10/14 px = {:.1e} {:.1e} {:.1e}'.format(
                     c, *np.interp([6.5,10,14], SPARSE_WING_KNOTS, wing)))
@@ -1691,7 +1754,7 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
             #import pdb; pdb.set_trace()
             
     if return_halo:
-        halo = halo_table(columns+0.5*ncbin, halowings)
+        halo = halo_table(columns+0.5*ncbin, halowings, below=halobelow, above=haloabove)
         return data,mnx,mny,profiles,xx,fsparse,halo
     return data,mnx,mny,profiles,xx,fsparse
 

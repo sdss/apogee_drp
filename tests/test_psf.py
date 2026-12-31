@@ -920,3 +920,47 @@ class TestHalo:
         monkeypatch.setattr(psf, "HALO_SUBTRACT", True)
         assert ap2d.extraction_key(50, "40-50", 5) == on
         assert ap2d.extraction_key(50, "40-50", 5, wingtaper=0) == ap2d.extraction_key(50, "40-50", 5, 0, False)
+
+
+class TestHaloSides:
+    """Lopsided halos: separate wings below and above the trace."""
+
+    def test_sparse_fit_finds_lopsided_wing(self):
+        rows = np.arange(2048.)
+        ycen = np.cumsum(np.r_[40., np.tile([26., 34., 41.], 19)])
+        wdn = lambda d: 6e-4*np.exp(-d/8.)
+        wup = lambda d: 3e-4*np.exp(-d/8.)
+        sflux = np.full(2048, 5.)
+        for y in ycen:
+            d = np.abs(rows-y)
+            sflux += 1000*np.where(d < 3.5, np.exp(-0.5*d**2)/2.5066, np.where(rows < y, wdn(d), wup(d)))
+        w, amp, bg = psf.sparse_wing_fit(sflux, ycen, sides=True)
+        assert w.shape == (2, psf.SPARSE_WING_KNOTS.size)
+        k = list(psf.SPARSE_WING_KNOTS).index(10)
+        assert w[0, k] == pytest.approx(wdn(10.), rel=0.05)
+        assert w[1, k] == pytest.approx(wup(10.), rel=0.05)
+        clean = psf.sparse_neighbour_light(rows[500:520], ycen, amp, w, 0)
+        assert np.all(np.isfinite(clean))
+
+    def test_halo_table_sides_checked(self):
+        knots = psf.SPARSE_WING_KNOTS
+        w = np.ones((2, knots.size))
+        tab = psf.halo_table([1.0, 2.0], w, below=2*w, above=0.5*w)
+        assert "wing_below" in tab.colnames and "wing_above" in tab.colnames
+        _, b = psf.halo_wing_at_columns(tab, side="below")
+        _, s = psf.halo_wing_at_columns(flat_halo(), side="below")   # no sides: symmetric
+        assert b[0, 0] == 2.0 and s.shape == (2048, knots.size)
+        with pytest.raises(ValueError, match="both"):
+            psf.halo_table([1.0, 2.0], w, below=w)
+        with pytest.raises(ValueError, match="wing_above"):
+            psf.halo_table([1.0, 2.0], w, below=w, above=np.ones((3, knots.size)))
+
+    def test_halo_image_uses_each_side(self):
+        knots = psf.SPARSE_WING_KNOTS
+        base = 4e-4*np.exp(-knots/20.0)
+        tab = psf.halo_table([100.0, 1900.0], np.tile(base, (2, 1)),
+                             below=np.tile(2*base, (2, 1)), above=np.tile(0.5*base, (2, 1)))
+        epsf = make_wing_psf().buildepsf(np.full((1, 2048), 1000.0), [0])
+        flux = np.full((2048, 1), 1000.0)
+        img = psf.halo_image(flux, epsf, tab, sigma=0)
+        assert img[990, 1000] == pytest.approx(4*img[1010, 1000], rel=1e-6)

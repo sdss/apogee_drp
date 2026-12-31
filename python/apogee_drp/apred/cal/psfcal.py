@@ -1478,7 +1478,7 @@ def _write_model_grid(filename, profiles, labels, offsets, *, apred,
     header["NCBIN"] = int(ncbin)
     if halo is not None:
         if not all(np.all(np.isfinite(np.asarray(halo[c], float)))
-                   for c in ("column", "knots", "wing")):
+                   for c in halo.colnames):
             raise ValueError("ModelPSF halo table contains nonfinite values")
         header["HALOSIG"] = (float(psfmod.HALO_SIGMA if halo_sigma is None else halo_sigma),
                              "halo blur along wavelength (columns)")
