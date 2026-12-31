@@ -3272,16 +3272,19 @@ def _merge_ap3d_status(expinfo,gathered,pbskey,apred,telescope,logger=None):
 
 def runhist(load,mjds,slurmpars,clobber=False,logger=None):
     """
-    Make the persistence histories (apHist, apTrapState) of a list of MJDs.
+    Make the nightly histories of a list of MJDs: the persistence history
+    (apHist, apTrapState) and the quick per-fiber extraction (apHist1D).
 
     This must run after the master calibrations and before ap3d: ap3d
-    reads each exposure's apTrapState for the chips with a trap model.
-    Only nights whose calibration index entry has a trap-model
-    apPersistModel need it (chip c of APOGEE-1, chip b of SDSS-V APO once
-    its model is in the index); the other nights are skipped.
+    reads each exposure's apTrapState for the chips with a trap model, and
+    the apHist1D of all three chips for corrections that need every fiber's
+    light in the same exposure.  Persistence histories are only made for
+    nights whose calibration index entry has a trap-model apPersistModel
+    (chip c of APOGEE-1, chip b of SDSS-V APO once its model is in the
+    index); apHist1D is made for every night and chip.
 
-    1. Find the nights that need a history (a trap model in the index, and
-       no apHist yet unless clobber).
+    1. Find the nights that need work: a trap-model chip without its
+       apHist, or a chip without its apHist1D (all of them with clobber).
     2. Split them into runs of consecutive nights.  Each night is seeded by
        the night before, so the nights of a run are done in order by one
        makehist command; separate runs go to separate Slurm tasks (the first
@@ -3329,16 +3332,15 @@ def runhist(load,mjds,slurmpars,clobber=False,logger=None):
         if pmodel not in chipcache:
             chipcache[pmodel] = trap_chips(load,pmodel)
         chips = chipcache[pmodel]
-        if not chips:
-            continue
-        if not clobber and all(os.path.exists(load.filename('Hist',mjd=mjd,chip=c)) for c in chips):
-            logger.info(str(mjd)+' apHist already exists and clobber==False')
+        if not clobber and all(os.path.exists(load.filename('Hist',mjd=mjd,chip=c)) for c in chips) \
+           and all(os.path.exists(load.filename('Hist1D',mjd=mjd,chip=c)) for c in 'abc'):
+            logger.info(str(mjd)+' apHist and apHist1D already exist and clobber==False')
             continue
         todo.append(mjd)
     if len(todo)==0:
-        logger.info('No nights need a persistence history')
+        logger.info('No nights need a history')
         return []
-    logger.info(str(len(todo))+' nights to make persistence histories for')
+    logger.info(str(len(todo))+' nights to make histories for')
 
     # 2. Runs of consecutive nights, about one per Slurm task slot
     runs = split_runs(todo,max(int(slurmpars.get('ppn',1)),1))
@@ -3368,6 +3370,9 @@ def runhist(load,mjds,slurmpars,clobber=False,logger=None):
         for c in chipcache[night_calibrations(load,m)[0]]:
             if not os.path.exists(load.filename('Hist',mjd=m,chip=c)):
                 logger.info('makehist did not make '+load.filename('Hist',mjd=m,chip=c))
+        for c in 'abc':
+            if not os.path.exists(load.filename('Hist1D',mjd=m,chip=c)):
+                logger.info('makehist did not make '+load.filename('Hist1D',mjd=m,chip=c))
     return todo
 
 
@@ -5152,13 +5157,13 @@ def run(observatory,apred,mjd=None,steps=None,caltypes=None,rvlimited=False,
         rootLogger.info('')
         chkmaster = mkmastercals(load,mjds,caltypes=caltypes,linkvers=linkvers,dryrun=dryrun,**kws)
 
-    # 2b) Persistence histories (apHist, apTrapState), needed by ap3d
-    #----------------------------------------------------------------
+    # 2b) Nightly histories (apHist, apTrapState, apHist1D), needed by ap3d
+    #----------------------------------------------------------------------
     if 'hist' in steps:
         rootLogger.info('')
-        rootLogger.info('------------------------------------------')
-        rootLogger.info('2b) Making persistence histories (makehist)')
-        rootLogger.info('==========================================')
+        rootLogger.info('-----------------------------------------------------------')
+        rootLogger.info('2b) Making histories and quick extractions (makehist)')
+        rootLogger.info('===========================================================')
         rootLogger.info('')
         runhist(load,mjds,**kws)
 
