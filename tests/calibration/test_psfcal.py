@@ -282,6 +282,46 @@ def test_written_grid_is_readable_by_psf_class(tmp_path):
     assert np.all(np.isfinite(model.model([1000, 1000])))
 
 
+def model_halo():
+    from apogee_drp.apred import psf
+    knots = psf.SPARSE_WING_KNOTS
+    return psf.halo_table([110.0, 1910.0], np.tile(3e-4*np.exp(-knots/20.0), (2, 1)))
+
+
+def test_write_model_grid_with_halo(tmp_path):
+    from apogee_drp.apred.psf import PSF
+    from apogee_drp import datamodel as dm
+    filename = tmp_path / "model.fits"
+    halo = model_halo()
+    psfcal._write_model_grid(
+        filename, *model_grid(), apred="daily", sparseid=12, psfid=34,
+        nfbin=5, ncbin=200, halo=halo, halo_sigma=9.0)
+    with fits.open(filename) as hdus:
+        assert [h.name for h in hdus] == ["DATA", "LABELS", "X", "HALO"]
+        assert hdus[0].header["HALOSIG"] == 9.0
+        assert hdus[0].header["HALOAMP"] == 1.0
+    model = PSF.read(str(filename))
+    np.testing.assert_allclose(model.halo["wing"], halo["wing"])
+    assert model.halo_sigma == 9.0
+    data = dm.read_files("PSFModel", str(filename))
+    np.testing.assert_allclose(np.asarray(data.halo["wing"]), halo["wing"])
+    bad = model_halo()
+    bad["wing"][0, 0] = np.nan
+    with pytest.raises(ValueError, match="halo table"):
+        psfcal._write_model_grid(
+            filename, *model_grid(), apred="daily", sparseid=12, psfid=34,
+            nfbin=5, ncbin=200, halo=bad)
+
+
+def test_model_grid_without_halo_reads(tmp_path):
+    from apogee_drp import datamodel as dm
+    filename = tmp_path / "model.fits"
+    psfcal._write_model_grid(
+        filename, *model_grid(), apred="daily", sparseid=12, psfid=34,
+        nfbin=5, ncbin=200)
+    assert dm.read_files("PSFModel", str(filename)).halo is None
+
+
 def patch_builder(monkeypatch, tmp_path):
     load = FakeLoad(tmp_path)
     monkeypatch.setattr(psfcal.apload, "ApLoad", lambda **kwargs: load)
@@ -300,7 +340,10 @@ def patch_builder(monkeypatch, tmp_path):
     def make_grid(epsf, sparse, **kwargs):
         grid_calls.append((epsf, sparse, kwargs))
         profiles, labels, offsets = model_grid()
-        return None, labels[0], labels[1], profiles, offsets, None
+        out = (None, labels[0], labels[1], profiles, offsets, None)
+        if kwargs.get("return_halo"):
+            out = out + (model_halo(),)
+        return out
 
     monkeypatch.setattr(psfcal, "makeprofilegrid", make_grid)
     return load, locks, grid_calls
@@ -317,6 +360,9 @@ def test_build_modelpsf_writes_all_chips(monkeypatch, tmp_path, capsys):
     assert all(Path(filename).stat().st_size > 0 for filename in outputs)
     assert "writing ModelPSF chip c" in capsys.readouterr().out
     assert locks[-1][1] == {"clear": True}
+    assert all(call[2]["return_halo"] for call in grid_calls)
+    with fits.open(outputs[0]) as hdus:
+        assert "HALO" in [h.name for h in hdus]
 
 
 def test_build_modelpsf_existing_short_circuit(monkeypatch, tmp_path, capsys):

@@ -403,7 +403,7 @@ class TestAP2DProcPerChip:
         chipload.twod_dir = load.twod_dir   # the ap2D is read through load.ap2D
         seen = []
 
-        def fake_extractwing(chstr, modelpsffile, epsffile, tracefile, trace2dfile, wingtaper=None):
+        def fake_extractwing(chstr, modelpsffile, epsffile, tracefile, trace2dfile, wingtaper=None, halo=None):
             seen.append((modelpsffile, epsffile, tracefile, trace2dfile))
             npix = chstr["flux"].shape[1]
             out = {"flux": np.zeros((2, npix)), "err": np.ones((2, npix)),

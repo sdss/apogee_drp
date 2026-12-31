@@ -1427,7 +1427,8 @@ def _validate_model_grid(profiles, labels, offsets):
 
 
 def _write_model_grid(filename, profiles, labels, offsets, *, apred,
-                      sparseid, psfid, nfbin, ncbin):
+                      sparseid, psfid, nfbin, ncbin, halo=None,
+                      halo_sigma=None, halo_amp=None):
     """Write an apPSFModel file through the datamodel.
 
     Parameters
@@ -1445,6 +1446,13 @@ def _write_model_grid(filename, profiles, labels, offsets, *, apred,
         The calibrations the grid was made from.
     nfbin, ncbin : int, keyword-only
         Number of fiber and column bins.
+    halo : astropy Table, optional, keyword-only
+        The smooth-halo table (``psf.halo_table``), written as the HALO
+        extension.  None writes none.
+    halo_sigma, halo_amp : float, optional, keyword-only
+        The halo's blur along wavelength (columns) and scale, written as the
+        HALOSIG and HALOAMP cards.  Defaults ``psf.HALO_SIGMA`` and
+        ``psf.HALO_AMP``.
 
     Returns
     -------
@@ -1453,8 +1461,10 @@ def _write_model_grid(filename, profiles, labels, offsets, *, apred,
     Raises
     ------
     ValueError
-        If the profiles, labels and offsets don't agree in shape.
+        If the profiles, labels and offsets don't agree in shape, or the
+        halo table has nonfinite values.
     """
+    from .. import psf as psfmod
     profiles, labels, offsets = _validate_model_grid(
         profiles, labels, offsets)
     header = fits.Header({"EXTEND": True})
@@ -1466,8 +1476,16 @@ def _write_model_grid(filename, profiles, labels, offsets, *, apred,
     header["PSFID"] = str(psfid)
     header["NFBIN"] = int(nfbin)
     header["NCBIN"] = int(ncbin)
+    if halo is not None:
+        if not all(np.all(np.isfinite(np.asarray(halo[c], float)))
+                   for c in ("column", "knots", "wing")):
+            raise ValueError("ModelPSF halo table contains nonfinite values")
+        header["HALOSIG"] = (float(psfmod.HALO_SIGMA if halo_sigma is None else halo_sigma),
+                             "halo blur along wavelength (columns)")
+        header["HALOAMP"] = (float(psfmod.HALO_AMP if halo_amp is None else halo_amp),
+                             "halo scale of the sparse wing")
     dm.write_files(PSFModel(profiles=profiles, labels=labels, offsets=offsets,
-                            header=header), "PSFModel", filename)
+                            halo=halo, header=header), "PSFModel", filename)
 
 
 def build_modelpsf(name, *, sparseid, psfid, apred="daily",
@@ -1533,7 +1551,10 @@ def build_modelpsf(name, *, sparseid, psfid, apred="daily",
     nxbin, noffset), each normalized to unit area; header cards TYPE,
     LOG, APRED, SPARSEID, PSFID, NFBIN and NCBIN.  ``LABELS`` holds the
     mean x and y of each grid cell, shape (2, nybin, nxbin), and ``X`` the
-    row offsets of the profile samples.
+    row offsets of the profile samples.  ``HALO`` is a table of the smooth
+    halo (see ``psf.HALO_SUBTRACT``): the deblended sparse wing of each
+    column bin (columns ``column``, ``knots``, ``wing``), with its blur and
+    scale in the HALOSIG and HALOAMP cards of the primary header.
 
     Examples
     --------
@@ -1569,13 +1590,14 @@ def build_modelpsf(name, *, sparseid, psfid, apred="daily",
 
         # Average the profiles in bins of nfbin fibers by ncbin columns
         for chip, epsf_file, output in zip(CHIPS, epsf_files, outputs):
-            _, mean_x, mean_y, profiles, offsets, _ = makeprofilegrid(
+            _, mean_x, mean_y, profiles, offsets, _, halo = makeprofilegrid(
                 epsf_file, sparse_file, nfbin=nfbin, ncbin=ncbin,
-                verbose=verbose)
+                verbose=verbose, return_halo=True)
             labels = np.stack((mean_x, mean_y))
             _write_model_grid(
                 output, profiles, labels, offsets, apred=apred,
-                sparseid=sparseid, psfid=psfid, nfbin=nfbin, ncbin=ncbin)
+                sparseid=sparseid, psfid=psfid, nfbin=nfbin, ncbin=ncbin,
+                halo=halo)
             if verbose:
                 print(f" writing ModelPSF chip {chip}: {output}")
         if not all(Path(filename).is_file() and Path(filename).stat().st_size > 0

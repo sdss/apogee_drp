@@ -237,7 +237,8 @@ _add(Layout("PSFModel", PSFModel, (
     HDU("profiles", "DATA", dtype="f8"),
     HDU("labels", "LABELS", dtype="f4"),
     HDU("offsets", "X", dtype="f4"),
-), description="model PSF profiles"))
+    HDU("halo", "HALO", kind="table", optional=True, case="lower"),
+), description="model PSF profiles and the smooth-halo wing"))
 _add(Layout("Sparse", Sparse, (HDU("images", "SPARSE", dtype="f4"),),
             chips=None, description="sparse-pack images, chips a, b, c"))
 

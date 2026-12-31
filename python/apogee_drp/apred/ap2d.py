@@ -70,7 +70,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
              refpixzero=False,outlong=False,nowrite=False,npolyback=0,
              chips=[0,1,2],fibers=None,compress=False,verbose=False,
              silent=False,unlock=False,outtype='1D',header_cards=None,
-             wingtaper=None):
+             wingtaper=None,halo=None):
     """
     This program extracts a 2D APOGEE image.
     This is called from AP2D
@@ -107,6 +107,10 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
         Extraction type 5 only: radius (pixels) of the taper on the
           model PSF's wing (psf.extractwing).  None (default) uses
           psf.WING_TAPER_RADIUS at call time; 0 keeps the untapered model.
+    halo : bool, optional
+        Extraction type 5 only: subtract the smooth halo of all fibers and
+          extract again (psf.extractwing step 5).  None (default) uses
+          psf.HALO_SUBTRACT at call time.
     outdir : str, optional
         The output directory.  By default the 1D extracted
           files are written to the same directory that
@@ -661,7 +665,7 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
             trace2dfile = load.filename('2D',num=int(psfframeid),chip=chiptag[ichip])
             # Created the 2D EPSF
             outstr,back,ymodel,epsf = psf.extractwing(chstr,modelpsffile1,epsffile1,tracefile,trace2dfile,
-                                                      wingtaper=wingtaper)
+                                                      wingtaper=wingtaper,halo=halo)
             head = outstr['header']
             # Save the EPSF file
             outepsffile = outdir+load.prefix+'EPSFmodel-'+chiptag[ichip]+'-'+baseframeid+'.fits'  # output file
@@ -894,13 +898,15 @@ def ap2dproc(inpfile,psffile,extract_type=1,apred=None,telescope=None,load=None,
     return frame_wave,outmodel
 
 
-def extraction_key(psfid,modelpsf,exttype,wingtaper=None):
+def extraction_key(psfid,modelpsf,exttype,wingtaper=None,halo=None):
     """ A short hash of the extraction part of a recipe (R2DXKEY card).
 
     The 2d step re-extracts an exposure only when this changes.  For
     exttype 5 the key includes the model PSF's wing taper radius
     (psf.WING_TAPER_RADIUS unless given), so ap1X files extracted before
-    the taper was added are out of date.
+    the taper was added are out of date, and ';halo=1' when the smooth
+    halo is subtracted (psf.HALO_SUBTRACT unless given); with it off the
+    key is unchanged.
     """
     text = 'psfid={:d};modelpsf={:s};exttype={:d}'.format(
         int(psfid),'' if modelpsf in (None,0,'0','') else str(modelpsf),int(exttype))
@@ -909,6 +915,10 @@ def extraction_key(psfid,modelpsf,exttype,wingtaper=None):
             wingtaper = psf.WING_TAPER_RADIUS
         if wingtaper:
             text += ';wingtaper={:g}'.format(float(wingtaper))
+        if halo is None:
+            halo = psf.HALO_SUBTRACT
+        if halo and wingtaper:
+            text += ';halo=1'
     import hashlib
     return hashlib.sha1(text.encode()).hexdigest()[:16]
 

@@ -264,12 +264,17 @@ class PSFModel(FileData):
 
     ``profiles``: (nybin, nxbin, noffset), each normalized to unit area;
     ``labels``: mean x and y of each grid cell, (2, nybin, nxbin);
-    ``offsets``: row offsets of the profile samples.
+    ``offsets``: row offsets of the profile samples;
+    ``halo``: optional table of the smooth halo, one row per column bin
+    (``column``, ``knots``, ``wing``: the deblended sparse wing per row per
+    unit core flux); its blur and scale are the HALOSIG and HALOAMP cards
+    of the primary header.  Files made before 2026-12-30 have none.
     """
 
     profiles: np.ndarray | None = None
     labels: np.ndarray | None = None
     offsets: np.ndarray | None = None
+    halo: Table | None = None
     header: fits.Header = _header()
     filename: str = ""
     extra: dict[str, Any] = _extra()
