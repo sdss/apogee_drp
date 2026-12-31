@@ -20,6 +20,8 @@ import re
 import numpy as np
 from astropy.io import fits
 
+from apogee_drp.apred import badfibers
+
 LIMITS = {
     'zero_drop': 0.3,          # mag: exposure zeropoint fainter than the night median by more than this
     'zero_hist_nsig': 4.0,     # robust sigmas from the recent nights' zeropoints
@@ -29,15 +31,11 @@ LIMITS = {
     'relsnr_frac': 0.10,       # ... in more than this fraction of the stars
     'fiber_exp_drop': 0.5,     # fiber S/N in one exposure below this x its median over the visit
     'fiber_exp_nmax': 10,      # report at most this many fibers per visit
-    'tput_dead': 0.05,         # dome-flat throughput below this: dead fiber
+    'tput_dead': 0.05,         # flat-field throughput below this x the median fiber: dead fiber
+    'tput_alive': 0.2,         # throughput above this: a fiber on the badfiber list works again
     'nan_frac': 0.2,           # fraction of NaN/zero pixels in an apPlate spectrum
     'visit_frac': 0.8,         # apVisit files / assigned star fibers below this
 }
-
-
-# fibers known to be low-throughput or dead (same lists as monitor.py); findings on these are info only
-KNOWN_BAD_FIBERS = {'plate': {15, 34, 105, 111, 115, 182, 202, 227, 245, 250, 277, 278, 284, 289, 211, 273} | set(range(121, 152)),
-                    'fps': {18, 21, 109, 289, 25}}
 
 
 def _has(tab, name):
@@ -46,8 +44,8 @@ def _has(tab, name):
 
 
 def _known_bad(fiber, mjd, telescope):
-    from apogee_drp.apred.qa import isfps
-    return int(fiber) in KNOWN_BAD_FIBERS['fps' if isfps(mjd, telescope) else 'plate']
+    """ True if the fiber is listed as dead (badfiber rows) or weak on this night. """
+    return int(fiber) in badfibers.dead_fibers(mjd, telescope) | badfibers.weak_fibers(mjd, telescope)
 
 
 def _f(level, check, message, plate=None, im=None, fiber=None, value=None, expected=None):
@@ -248,23 +246,67 @@ def check_relsnr(plate, visitsum):
     return out
 
 
-def check_throughput(load, plate, fluxid, t2):
-    """ Dead fibers in the dome flat among fibers that had targets. """
+def _is_dome(header):
+    """ True if a flat was taken with the dome lamp.  Quartz light comes in after the robots, so
+    it can't show whether a fiber broken there works again. """
+    typ = str(header.get('EXPTYPE', '')) + ' ' + str(header.get('IMAGETYP', ''))
+    return 'DOME' in typ.upper()
+
+
+def check_throughput(load, fluxid):
+    """Compare the fibers without light in a flat with the ``badfiber`` list.
+
+    Uses the ap1D spectra of the flat, not apFlux: apFlux fills fibers that
+    have no light from their neighbors, so a fully dead fiber looks normal
+    there.
+
+    Parameters
+    ----------
+    load : ApLoad
+        Loader of the reduction; ``telescope`` and ``ap1D`` are used.
+    fluxid : int or str or None
+        Exposure number of the flat (``fluxid`` of the plan file).
+
+    Returns
+    -------
+    findings : list of dict
+        ``dead_fiber`` for fibers without light that are not listed and
+        ``listed_fiber_has_light`` for listed fibers that work (dome flats
+        only).  The list is that of the night the flat was taken.  The FPI
+        fibers are skipped.
+    """
     if fluxid is None or str(fluxid) in ['0', 'None', '']:
         return []
     try:
-        flux = load.apFlux(int(fluxid))
-        med = np.nanmedian(flux['b'][1].data, axis=1)
+        spec = load.ap1D(int(fluxid))
+        flux = np.array(spec['b'][1].data, float)
+        dome = _is_dome(spec['b'][0].header)
     except Exception:
-        return [_f('warn', 'missing_flux', 'cannot read apFlux %s' % fluxid, plate=plate)]
-    med = med / np.nanmax(med)
-    ot = _objtype(t2)
-    rows = 300 - np.array(t2['FIBERID'])
+        return [_f('warn', 'missing_flux', 'cannot read ap1D of flat %s' % fluxid)]
+    # Median light of each row relative to the median fiber; no good pixels = no light
+    light = np.zeros(len(flux))
+    for row in range(len(flux)):
+        good = np.isfinite(flux[row]) & (flux[row] != 0)
+        if good.any():
+            light[row] = np.median(flux[row][good])
+    norm = np.median(light)
+    if len(light) != 300 or not norm > 0:
+        return [_f('warn', 'missing_flux', 'flat %s has no usable light' % fluxid)]
+    light /= norm
+    mjd = int(fluxid) // 10000 + 55562          # night of the flat, can be before tonight
+    listed = badfibers.dead_fibers(mjd, load.telescope)
+    skip = badfibers.fpi_fibers(mjd, load.telescope)
     out = []
-    for j in np.where(np.isin(ot, ['STAR', 'OBJECT', 'HOT_STD', 'SPECTROPHOTO_STD']))[0]:
-        if 0 <= rows[j] < len(med) and med[rows[j]] < LIMITS['tput_dead']:
-            out.append(_f('warn', 'dead_fiber', 'fiber with a target has throughput %.2f' % med[rows[j]], plate=plate,
-                          fiber=int(t2['FIBERID'][j]), value=med[rows[j]]))
+    for fiber in range(1, 301):
+        val = light[300 - fiber]
+        if fiber in skip:
+            continue
+        if val < LIMITS['tput_dead'] and fiber not in listed:
+            out.append(_f('warn', 'dead_fiber', 'throughput %.2f in flat %s, not in the badfiber list' %
+                          (val, fluxid), fiber=fiber, value=val))
+        elif val > LIMITS['tput_alive'] and fiber in listed and dome:
+            out.append(_f('warn', 'listed_fiber_has_light', 'in the badfiber list but throughput %.2f in flat %s' %
+                          (val, fluxid), fiber=fiber, value=val))
     return out
 
 
@@ -328,7 +370,7 @@ def _tidy(out, mjd, telescope):
                 continue
             if o['check'] == 'no_visits':
                 o = dict(o, level='info', message='no APOGEE targets in this configuration')
-        if o['fiber'] is not None and o['level'] == 'warn' and _known_bad(o['fiber'], mjd, telescope):
+        if o['fiber'] is not None and o['level'] == 'warn' and o['check'] != 'listed_fiber_has_light' and _known_bad(o['fiber'], mjd, telescope):
             o = dict(o, level='info', message=o['message'] + ' (known bad fiber)')
         res.append(o)
     return _merge_fibers(res)
@@ -373,6 +415,7 @@ def run_night(load, mjd, scifile=None, verbose=True):
     out += check_products(load, mjd, visitdirs)
     out += check_exposures_reduced(load, mjd, redux + 'exposures/' + load.instrument + '/' + mjd + '/' + mjd + 'exp.fits')
     zeros = []
+    fluxids = set()
     for d in visitdirs:
         ps = glob.glob(d + load.prefix + 'PlateSum-*.fits')
         if not ps:
@@ -398,22 +441,26 @@ def run_night(load, mjd, scifile=None, verbose=True):
                 vs = vh[1].data
         except Exception:
             pass
-        fluxid = None
         pf = glob.glob(d + load.prefix + 'Plan-' + plate + '-' + mjd + '.yaml')
         if pf:
             try:
-                fluxid = planmod.load(pf[0], np=True).get('fluxid')
+                fluxids.add(str(planmod.load(pf[0], np=True).get('fluxid')))
             except Exception:
                 pass
         for fn in (lambda: check_platesum(plate, t1, t2, t3, npix),
                    lambda: check_relsnr(plate, vs),
-                   lambda: check_throughput(load, plate, fluxid, t2),
                    lambda: check_spectra(load, plate, mjd, t2),
                    lambda: check_new_apstars(load, mjd, vs, plate)):
             try:
                 out += fn()
             except Exception as e:
                 out.append(_f('error', 'check_failed', 'check failed: ' + repr(e)[:200], plate=plate))
+    seen = set()                 # the same fiber in two flats is one finding
+    for fluxid in sorted(fluxids):
+        for o in check_throughput(load, fluxid):
+            if o['fiber'] is None or (o['check'], o['fiber']) not in seen:
+                out.append(o)
+            seen.add((o['check'], o['fiber']))
     out += check_history(mjd, zeros, scifile, load.telescope)
     out = _tidy(out, mjd, load.telescope)
     if verbose:

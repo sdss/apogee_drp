@@ -17,7 +17,7 @@ from astropy.coordinates import SkyCoord
 from astropy import units as astropyUnits
 from scipy.signal import medfilt2d as ScipyMedfilt2D
 from apogee_drp.utils import plan,apload,yanny,plugmap,platedata,bitmask
-from apogee_drp.apred import wave
+from apogee_drp.apred import wave,badfibers
 from apogee_drp.database import apogeedb
 from dlnpyutils import utils as dln
 from sdss_access.path import path
@@ -770,29 +770,6 @@ def monitor(instrument='apogee-n', apred='daily', clobber=True, makesumfiles=Tru
     html.close()
 
     ###############################################################################################
-    # Lists of low throughput or broken fibers for each telescope
-    badfibersPlate = np.array(['015','034','105','111','115','121','122','123','124','125','126','127',
-                          '128','129','130','131','132','133','134','135','136','137','138','139',
-                          '140','141','142','143','144','145','146','147','148','149','150','151',
-                          '182','202','227','245','250','277','278','284','289'])
-    deadfibersPlate = np.array(['211','273'])
-
-    badfibersFPS = np.array([ '018','021','109','289'])
-    deadfibersFPS = np.array(['025'])
-
-    badfibersPlate_S = np.array(['031','034','039','061','067','069','083','084','091','129','136','140',
-                           '145','147','151','165','180','241','269'])
-    deadfibersPlate_S = None
-    badfibersFPS_S = None
-    deadfibersFPS_S = None
-
-    if instrument == 'apogee-s':
-        badfibersPlate = badfibersPlate_S
-        deadfibersPlate = deadfibersPlate_S
-        badfibersFPS = badfibersFPS_S
-        deadfibersFPS = deadfibersFPS_S
-
-    ###############################################################################################
     if exptable:
         # HTML for exposure info table
         exptit = instrument.upper() + ' Cal Exposure Info'
@@ -901,34 +878,21 @@ def monitor(instrument='apogee-n', apred='daily', clobber=True, makesumfiles=Tru
     fhtml.write('<P> The throughput plots show the median dome flat flux in each fiber divided by the maximum ')
     fhtml.write('across all fibers in a given observation.</P>\n')
     fhtml.write('<P><FONT color="#E53935">Red</FONT> highlighting indicates broken fibers.</P>\n')
-    fhtml.write('<P><FONT color="#FFA726">Orange</FONT> highlighting indicates fibers with long-term throughput deviations.</P>\n')
+    fhtml.write('<P><FONT color="#FFA726">Yellow</FONT> highlighting indicates weak fibers that are still used.</P>\n')
+    fhtml.write('<P>The dates (MJD) are the periods when the fiber was dead or weak.</P>\n')
     fhtml.write('<TABLE BORDER=2 CLASS="sortable">\n')
     fhtml.write('<TR bgcolor="#DCDCDC"> <TH>Fiber<BR>(MTP #) <TH>Fiber<BR>"Goodness" <TH>Median Dome Flat Flux <TH>Throughput\n')
+    fibtelescope = 'lco25m' if instrument == 'apogee-s' else 'apo25m'
     for ifiber in range(300):
         cfib = str(ifiber+1).zfill(3)
         cblock = str(np.ceil((ifiber+1)/30).astype(int))
         plotfile1 = 'fiber' + cfib + '.png'
         plotfile2 = 'fiber' + cfib + '_throughput.png'
 
-        fibqual = 'normal'
-        bgcolor = '#FFFFFF'
-
-        if deadfibersPlate is not None:
-            bd, = np.where(cfib == deadfibersPlate)
-            if len(bd) >= 1: fibqual = 'previously broken<BR>fixed 4 FPS'
-        if badfibersPlate is not None:
-            bd, = np.where(cfib == badfibersPlate)
-            if len(bd) >= 1: fibqual = 'previously low flux<BR>fixed 4 FPS'
-        if deadfibersFPS is not None:
-            bd, = np.where(cfib == deadfibersFPS)
-            if len(bd) >= 1: 
-                fibqual = 'dead/broken'
-                bgcolor = 'red'
-        if badfibersFPS is not None:
-            bd, = np.where(cfib == badfibersFPS)
-            if len(bd) >= 1: 
-                fibqual = 'low flux'
-                bgcolor = 'yellow'
+        # Dead fibers from the badfiber rows of the calibration files, weak ones from badfibers.py
+        state, history = badfibers.fiber_status(ifiber+1, fibtelescope)
+        fibqual = '<BR>'.join([state] + history)
+        bgcolor = {'dead':'red', 'weak':'yellow'}.get(state, '#FFFFFF')
 
         fhtml.write('<TR bgcolor="' + bgcolor + '">')
         fhtml.write('<TD ALIGN=center>' + cfib + '<BR>(' + cblock + ') <TD ALIGN=center>' + fibqual)
