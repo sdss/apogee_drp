@@ -489,6 +489,11 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
             :func:`~apogee_drp.apred.cal.lsf.build_lsf`).  ``"measure"`` uses
             the era's multiwave arcs and the sky fibers of OBJECT exposures on
             the arc nights.  Default ``"free"``.
+        lsffpi : bool
+            For ``"lsf"``: fit the FPI exposure of the calibration row
+            (``fpiid``) together with the airglow lines.  Default: only when
+            DailyLSF is switched on.  LCO references need it: the airglow
+            lines alone constrain only about 30 of the 300 fibers.
         nproc : int
             For ``"dailywave"`` and ``"multiwave"``: processes for the
             row fits of :func:`~apogee_drp.apred.wave.wavecal`.  Default 1.
@@ -1142,29 +1147,41 @@ def telluric(name: str, context: CalibrationContext) -> None:
     )
 
     
-def _lsf_fpiid(row) -> int:
+def _lsf_fpiid(row, lsffpi=None) -> int:
     """FPI exposure for the joint airglow+FPI LSF fit of an lsf row.
 
     The optional ``fpiid`` column is used only when DailyLSF is switched on
     (:func:`apogee_drp.dailylsf_enabled`). When it is off (the default) this
     returns 0, so LSF references are built from airglow lines only, as
-    before the joint fit existed.
+    before the joint fit existed. ``lsffpi`` overrides the switch, so a
+    joint-fit reference is built only when it is asked for.
 
     Parameters
     ----------
     row : numpy.void or mapping
         The lsf row from the calibration list.
+    lsffpi : bool, optional
+        True: use the row's FPI exposure; False: do not.  Default None:
+        follow the DailyLSF switch.
 
     Returns
     -------
     int
         The FPI exposure number, or 0 for an airglow-only fit.
+
+    Raises
+    ------
+    ValueError
+        If ``lsffpi`` is True and the row has no FPI exposure.
     """
     from .. import dailylsf_enabled
-    if not dailylsf_enabled():
+    if not (dailylsf_enabled() if lsffpi is None else lsffpi):
         return 0
     names = row.dtype.names if hasattr(row, "dtype") else tuple(row.keys())
-    return int(row["fpiid"]) if "fpiid" in names else 0
+    fpiid = int(row["fpiid"]) if "fpiid" in names else 0
+    if lsffpi and fpiid <= 0:
+        raise ValueError(f"lsffpi: the lsf row {row['name']} has no FPI exposure (fpiid)")
+    return fpiid
 
 
 @calibration_builder("lsf")
@@ -1185,8 +1202,9 @@ def lsf(name: str, context: CalibrationContext) -> None:
         multiwave(waveid, deps)
     if row["psfid"] and not context.load.product_exists("psf", int(row["psfid"])):
         psf(int(row["psfid"]), deps)
-    # The FPI exposure for a joint airglow+FPI fit (0 unless DailyLSF is on)
-    fpiid = _lsf_fpiid(row)
+    # The FPI exposure for a joint airglow+FPI fit (0 unless DailyLSF is on
+    # or lsffpi asks for it)
+    fpiid = _lsf_fpiid(row, context.option("lsffpi"))
     wing = context.option("wing", "free")
     wing_arcs = context.frames("multiwave", waveid) if wing == "measure" else None
     build_lsf(

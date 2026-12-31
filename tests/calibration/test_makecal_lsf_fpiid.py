@@ -1,4 +1,4 @@
-"""The lsf builder uses the fpiid column only when DailyLSF is switched on."""
+"""The lsf builder uses the fpiid column only when DailyLSF is on or lsffpi asks for it."""
 
 import numpy as np
 import pytest
@@ -25,7 +25,7 @@ LSF_TABLE = np.array(
 )
 
 
-def run_lsf_builder(monkeypatch, table, dailylsf):
+def run_lsf_builder(monkeypatch, table, dailylsf, extra=None):
     monkeypatch.delenv('APOGEE_DRP_DAILYLSF', raising=False)
     monkeypatch.setitem(apogee_drp.config, 'dailylsf', dailylsf)
     calls = []
@@ -34,7 +34,8 @@ def run_lsf_builder(monkeypatch, table, dailylsf):
     monkeypatch.setattr(makecal_module.CalibrationContext, 'calibrations',
                         lambda self, mjd: {'multiwaveid': 53780001})
     context = makecal_module.CalibrationContext(
-        load=FakeLoad(), calfile='unused.par', allcaldict={'lsf': table})
+        load=FakeLoad(), calfile='unused.par', allcaldict={'lsf': table},
+        extra=extra or {})
     makecal_module.BUILDERS['lsf'].function('53780015', context)
     assert len(calls) == 1
     return calls[0]['fpiid']
@@ -60,6 +61,20 @@ def test_lsf_fpiid_accepts_dict_rows(monkeypatch, dailylsf, expected):
     monkeypatch.setitem(apogee_drp.config, 'dailylsf', dailylsf)
     row = {'name': '53780015', 'psfid': 53780002, 'fpiid': 53780008}
     assert makecal_module._lsf_fpiid(row) == expected
+
+
+@pytest.mark.parametrize('dailylsf', [False, True])
+def test_lsffpi_overrides_the_dailylsf_switch(monkeypatch, dailylsf):
+    assert run_lsf_builder(monkeypatch, LSF_TABLE, dailylsf, {'lsffpi': True}) == 53780008
+    assert run_lsf_builder(monkeypatch, LSF_TABLE, dailylsf, {'lsffpi': False}) is None
+
+
+def test_lsffpi_without_an_fpi_exposure_is_an_error(monkeypatch):
+    table = LSF_TABLE.copy()
+    table['fpiid'] = 0
+    for rows in (table, LSF_TABLE[['mjd1', 'mjd2', 'name', 'frames', 'psfid']]):
+        with pytest.raises(ValueError, match='no FPI exposure'):
+            run_lsf_builder(monkeypatch, rows, False, {'lsffpi': True})
 
 
 MULTIWAVE_TABLE = np.array(

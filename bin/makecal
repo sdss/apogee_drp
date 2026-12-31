@@ -96,6 +96,8 @@ if __name__ == '__main__' :
     parser.add_argument('--full', type=str, nargs='*', help='Full LSF fit (lsf)')
     parser.add_argument('--wing', type=str, choices=['free','table','measure'],
                         help='LSF wing (lsf): free per fiber (default), the era table, or measured from the era\'s arcs and airglow')
+    parser.add_argument('--lsffpi', type=str, nargs='*',
+                        help='LSF (lsf): fit the FPI exposure of the calibration row together with the airglow lines, even with DailyLSF off (needed at LCO)')
     parser.add_argument('--clobber', type=str, nargs='*', help='Remake products that already exist')
     parser.add_argument('--unlock', type=str, nargs='*', help='Remove stale lock files before building')
     # Status checks
@@ -163,6 +165,8 @@ if __name__ == '__main__' :
                     unlock=flagset('unlock'),verbose=True,full=flagset('full'))
         if args.wing is not None:
             opts['wing'] = args.wing
+        if args.lsffpi is not None:
+            opts['lsffpi'] = flagset('lsffpi')
         if args.darkpersist: opts['darkpersist'] = True
         if calfile is not None:
             opts['calfile'] = calfile
