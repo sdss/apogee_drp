@@ -3,6 +3,10 @@
 ``BADMASK`` (16639 = 0x40FF) are the PIXMASK bits counted as bad.
 ``H_ZEROPOINT_FLAMBDA`` is the flux density (erg/s/cm^2/A) of an H = 0
 star, used to set the absolute level.
+``MIN_STANDARD_SNR`` is the lowest S/N per pixel of a hot standard used in
+the response fit, unless fewer than ``MIN_STANDARDS`` reach it.
+``STANDARD_FLOOR`` is the fractional error added in quadrature to 1/(S/N)
+for the weight of a standard, so that weights level off above S/N ~ 20.
 """
 
 from __future__ import annotations
@@ -19,6 +23,9 @@ from ...utils.numerics import idl_robust_poly_fit
 
 BADMASK = 16639
 H_ZEROPOINT_FLAMBDA = 1.133e-10
+MIN_STANDARD_SNR = 5.0
+MIN_STANDARDS = 3
+STANDARD_FLOOR = 0.05
 
 
 def _column(fiberdata: Any, name: str) -> np.ndarray:
@@ -70,11 +77,79 @@ def _add_header_metadata(
                 header[key] = float(coefficient)
 
 
+def _standard_snr(
+    chips: list[ChipFrame], rows: np.ndarray, badmask: int
+) -> np.ndarray:
+    """Typical S/N per pixel of each hot standard.
+
+    Parameters
+    ----------
+    chips : list of ChipFrame
+        The three chips, with ``flux``, ``err`` and ``mask``.
+    rows : numpy.ndarray of int
+        Row of each standard in the chip arrays.
+    badmask : int
+        PIXMASK bits counted as bad; such pixels are left out.
+
+    Returns
+    -------
+    snr : numpy.ndarray of float
+        Median over the chips of the median flux/err of the good pixels.
+        A chip without good pixels counts as 0.
+    """
+    snr = np.zeros((len(chips), len(rows)), dtype=np.float64)
+    for ichip, chip in enumerate(chips):
+        for istar, row in enumerate(rows):
+            flux = np.asarray(chip.flux[row], dtype=np.float64)
+            err = np.asarray(chip.err[row], dtype=np.float64)
+            mask = np.asarray(chip.mask[row]).astype(np.int64)
+            good = (
+                np.isfinite(flux) & np.isfinite(err) & (err > 0)
+                & ((mask & int(badmask)) == 0)
+            )
+            if np.any(good):
+                snr[ichip, istar] = np.median(flux[good] / err[good])
+    return np.median(snr, axis=0)
+
+
+def _select_standards(snr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Choose the hot standards for the response fit, and their weights.
+
+    A fiber with almost no light passes the AP1DFLUXING checks by chance,
+    and only its positive noise survives the logarithm, which gives the
+    response a false shape.  Standards below ``MIN_STANDARD_SNR`` are
+    dropped, unless fewer than ``MIN_STANDARDS`` would be left; then all
+    are kept and only the weights limit the faint ones.
+
+    Parameters
+    ----------
+    snr : numpy.ndarray of float
+        S/N per pixel of each standard.
+
+    Returns
+    -------
+    keep : numpy.ndarray of bool
+        True for the standards to use.
+    weights : numpy.ndarray of float
+        Weight of each standard's residuals (log flux minus model) in the
+        least-squares fit, 1/sqrt(1/snr**2 + STANDARD_FLOOR**2).  Same
+        length as ``snr``.
+    """
+    snr = np.asarray(snr, dtype=np.float64)
+    keep = snr >= MIN_STANDARD_SNR
+    if np.count_nonzero(keep) < MIN_STANDARDS:
+        keep = np.ones(snr.shape, dtype=bool)
+    # Zero or negative S/N would break the formula: treat it as 0.1
+    weights = 1.0 / np.sqrt(1.0 / np.maximum(snr, 0.1) ** 2 + STANDARD_FLOOR**2)
+    return keep, weights
+
+
 def _fit_relative_response(
     chips: list[ChipFrame],
     telluric_rows: np.ndarray,
     telluric_fibers: np.ndarray,
     npix: int,
+    weights: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fit the AP1DFLUXING relative response from the telluric stars.
 
@@ -82,8 +157,33 @@ def _fit_relative_response(
     polynomial in wavelength - 16000 A is first fit to the median spectrum
     (IDL ROBUST_POLY_FIT), outliers beyond 3 mad (at least 0.1 dex) are
     rejected per star, and the final fit solves for the shared polynomial
-    plus one log offset per star. Returns the polynomial coefficients.
+    plus one log offset per star.  All fibers are divided by the response.
+
+    Parameters
+    ----------
+    chips : list of ChipFrame
+        The three chips; flux, err, sky and skyerr are changed in place.
+    telluric_rows, telluric_fibers : numpy.ndarray of int
+        Rows and fiber IDs of the hot standards.
+    npix : int
+        Number of pixels per chip.
+    weights : numpy.ndarray of float, optional
+        Weight of each star's residuals in the final fit.  Default: equal.
+
+    Returns
+    -------
+    coefficients : numpy.ndarray of float
+        The coefficients of x**5, x**4, x**3, x**2 and x, with
+        x = wavelength - 16000 A, for log10 of the response.
+
+    Raises
+    ------
+    ValueError
+        If the spectra are too short, too few samples are valid, or the
+        response is not finite and positive.
     """
+    if weights is None:
+        weights = np.ones(telluric_rows.size, dtype=np.float64)
     xlo = 100
     xhi = (npix // 10) * 10 - 100
     sample_pixels = np.arange(xlo, xhi + 1, 10)
@@ -143,8 +243,8 @@ def _fit_relative_response(
             # IDL: thresh = 3*mad(flx-modelflx) > 0.1  (mad includes 1.4826)
             threshold = max(3.0 * numerics.mad(logflux - model), 0.1)
             logflux[np.abs(logflux - model) > threshold] = np.nan
-            design_parts.append(block)
-            value_parts.append(logflux)
+            design_parts.append(block * weights[star_index])
+            value_parts.append(logflux * weights[star_index])
 
     design = np.concatenate(design_parts)
     values = np.concatenate(value_parts)
@@ -210,7 +310,9 @@ def flux_calibrate(
        spectrum, proportional to lambda**-4.  Stars are used only if, on
        every chip, fewer than 500 pixels have a ``badmask`` bit, all
        wavelengths are within 15000-17100 A and at least half the pixels
-       have positive flux.  A 5th-order polynomial in (lambda - 16000 A)
+       have positive flux.  Stars with S/N per pixel below
+       ``MIN_STANDARD_SNR`` are dropped and the others weighted by S/N
+       (see ``_select_standards``); IDL used all, equally.  A 5th-order polynomial in (lambda - 16000 A)
        for log10 of the response, shared by all stars, plus one offset
        per star, is fit to every 10th pixel with outlier rejection.  All
        fibers are divided by the response.  Skipped if there are no good
@@ -295,8 +397,13 @@ def flux_calibrate(
     telluric_fibers = np.asarray(good_telluric_fibers, dtype=int)
     if telluric_fibers.size:
         telluric_rows = _fiber_rows(telluric_fibers, nfibers)
+        snr = _standard_snr(chips, telluric_rows, badmask)
+        keep, weights = _select_standards(snr)
+        for fiber, value in zip(telluric_fibers[~keep], snr[~keep]):
+            print(f"Skipping telluric star fiber {int(fiber)}: S/N {value:.1f}")
         _fit_relative_response(
-            chips, telluric_rows, telluric_fibers, npix
+            chips, telluric_rows[keep], telluric_fibers[keep], npix,
+            weights[keep],
         )
 
     # Median sky level on chip b, subtracted before the absolute normalization.
