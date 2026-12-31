@@ -1,5 +1,6 @@
 """Tests for the post-processing checks (apred/qachecks.py) and the dashboard export (apred/qadash.py)."""
 import json
+import os
 
 import numpy as np
 import pytest
@@ -7,6 +8,12 @@ from astropy.io import fits
 
 qachecks = pytest.importorskip('apogee_drp.apred.qachecks')
 qadash = pytest.importorskip('apogee_drp.apred.qadash')
+
+
+@pytest.fixture(autouse=True)
+def _calfiles(monkeypatch):
+    """ Read the badfiber rows of this checkout, not of an installed copy. """
+    monkeypatch.setenv('APOGEE_DRP_DIR', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _t1(sn, zero=(19.0, 19.0)):
@@ -69,8 +76,8 @@ def test_tidy_no_targets_and_known_fibers():
     assert lev[('bad_spectrum', '11', 21)] == 'info'
     assert lev[('bad_spectrum', '11', 22)] == 'warn'
     assert lev[('no_visits', '12', None)] == 'warn'
-    # plate era uses the plate list
-    assert qachecks._known_bad(273, 58000, 'apo25m') and not qachecks._known_bad(21, 58000, 'apo25m')
+    # the list depends on the date and the site
+    assert qachecks._known_bad(273, 58100, 'apo25m') and not qachecks._known_bad(21, 58000, 'apo25m')
 
 
 def test_tidy_merges_fiber_across_plates():
@@ -83,6 +90,40 @@ def test_tidy_merges_fiber_across_plates():
     assert len(d88) == 1 and d88[0]['plate'] is None and '3 plates: 1 2 3' in d88[0]['message']
     assert [o['plate'] for o in res if o['fiber'] == 99] == ['1']          # one plate: kept as is
     assert any(o['check'] == 'fiber_exposure_drop' for o in res)           # per-exposure: kept
+
+
+class _Load:
+    """ Stand-in for ApLoad with one flat: light=1 except where given. """
+    def __init__(self, telescope, light, exptype='DOMEFLAT'):
+        self.telescope = telescope
+        flux = np.full((300, 50), 100.)
+        for fiber, val in light.items():
+            flux[300 - fiber] *= val
+        header = fits.Header({'EXPTYPE': exptype})
+        self.hdus = {'b': [fits.PrimaryHDU(header=header), fits.ImageHDU(flux)]}
+
+    def ap1D(self, num):
+        return self.hdus
+
+
+def test_throughput_against_badfiber_list():
+    dark = {f: 0.0 for f in (21, 25, 42, 75, 88, 225)}
+    # all dark fibers are listed or FPI fibers
+    assert qachecks.check_throughput(_Load('apo25m', dark), 58240013) == []
+    # a new dead fiber, and a listed one that works again
+    light = dict(dark)
+    light.pop(42)
+    light[100] = 0.01
+    out = qachecks.check_throughput(_Load('apo25m', light), 58240013)
+    assert {(o['check'], o['fiber']) for o in out} == {('dead_fiber', 100), ('listed_fiber_has_light', 42)}
+    # _tidy must not lower the second one because the fiber is listed
+    assert {o['level'] for o in qachecks._tidy(out, 61386, 'apo25m')} == {'warn'}
+    # the quartz lamp can't show that a robot-side break is fixed
+    out = qachecks.check_throughput(_Load('apo25m', light, 'QUARTZFLAT'), 58240013)
+    assert [o['check'] for o in out] == ['dead_fiber']
+    # LCO has its own list
+    lco = {f: 0.0 for f in (77, 82, 119, 131, 213)}
+    assert qachecks.check_throughput(_Load('lco25m', lco), 58080010) == []
 
 
 def test_history_ignores_zero(tmp_path):
