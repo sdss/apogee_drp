@@ -209,6 +209,37 @@ class PersistHist(FileData):
 
 
 @dataclass
+class QuickSpectra(FileData):
+    """Quick per-fiber extraction of a night's lit exposures, one chip (apHist1D).
+
+    Made by the history step (:mod:`apogee_drp.apred.cal.history`,
+    :mod:`apogee_drp.apred.cal.hist1d`) from the same count-rate images as
+    apHist, before ap3d, so that ap3d can use every fiber's light in the
+    same exposure (the Littrow ghost correction needs chips a, b and c).
+
+    ``exposures``: one row per lit exposure, in time order: NUM, IMAGETYP,
+    TSTART (Unix s), NREAD, DY (trace shift in rows measured on this
+    exposure), DYOK (whether that shift was measured).  ``flux``,
+    ``fluxsat``: (nexp, 300) float32, each fiber's summed count rate in ADU
+    per read over columns 10-2037, with no flat field (rows in ap1D order,
+    trace row of the apFiber); ``fluxsat`` replaces saturated pixels by their rate before
+    saturation (read 2 - read 1).  ``nsat``, ``nbad``: (nexp, 300) int16,
+    saturated and non-finite pixels in each aperture.  ``spec``: optional,
+    one (300, 2048) float32 boxcar spectrum (ADU per read) per exposure.
+    """
+
+    exposures: Table | None = None
+    flux: np.ndarray | None = None
+    fluxsat: np.ndarray | None = None
+    nsat: np.ndarray | None = None
+    nbad: np.ndarray | None = None
+    spec: List[np.ndarray] = field(default_factory=list)
+    header: fits.Header = _header()
+    filename: str = ""
+    extra: dict[str, Any] = _extra()
+
+
+@dataclass
 class TrapState(FileData):
     """Trap state at the start of one exposure (apTrapState).
 

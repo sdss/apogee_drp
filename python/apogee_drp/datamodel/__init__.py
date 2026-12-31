@@ -14,7 +14,7 @@ calibration classes     apBPM, apDark, apDarkRate, apDetector, apFlat,
                         apFiber, apPSFModel, apSparse, apFlux, apLSF,
                         apWave, apWaveFPI, apTelluric, apLines,
                         apFPILines, and for persistence apPersistModel,
-                        apHist, apTrapState (see :mod:`.calibration`);
+                        apHist, apTrapState, and apHist1D (see :mod:`.calibration`);
                         three chip files make a :class:`ChipSet`
 ======================  ==================================================
 
@@ -46,7 +46,7 @@ from typing import Any, List, Sequence, Union
 from . import calibration
 from .calibration import (BPM, EPSF, DarkCal, DarkRate, Detector, FlatCal,
                           FluxCal, LineList, Littrow, LSFCal, LSFMonitor, Persist, PersistHist,
-                          PersistModel, PSFCal, TrapState,
+                          PersistModel, PSFCal, QuickSpectra, TrapState,
                           PSFModel, Sparse, TelluricGrid, Trace, WaveCal,
                           WaveFPI)
 from .fitsio import HDU, IOInfo, Layout, read_layout, write_layout
@@ -339,7 +339,7 @@ __all__ = [
     "layout", "LAYOUTS", "Layout", "HDU", "IOInfo", "read_layout", "write_layout",
     "ChipFrame", "Frame", "ChipSet", "StarSpectrum", "CHIPS", "calibration",
     "BPM", "DarkCal", "DarkRate", "Detector", "FlatCal", "Littrow", "Persist",
-    "PersistHist", "PersistModel", "TrapState",
+    "PersistHist", "PersistModel", "QuickSpectra", "TrapState",
     "PSFCal", "EPSF", "Trace", "PSFModel", "Sparse", "FluxCal", "LSFCal",
     "WaveCal", "WaveFPI", "TelluricGrid", "LineList", "LSFMonitor",
 ]

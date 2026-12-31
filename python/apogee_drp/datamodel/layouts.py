@@ -24,7 +24,7 @@ from typing import Dict
 
 from .calibration import (BPM, EPSF, DarkCal, DarkRate, Detector, FlatCal,
                           FluxCal, LineList, Littrow, LSFCal, LSFMonitor, Persist, PersistHist,
-                          PersistModel, PSFCal, TrapState,
+                          PersistModel, PSFCal, QuickSpectra, TrapState,
                           PSFModel, Sparse, TelluricGrid, Trace, WaveCal,
                           WaveFPI)
 from .fitsio import HDU, Layout
@@ -210,6 +210,17 @@ _add(Layout("Hist", PersistHist, (
     HDU("rates", "RATE", dtype="f4", repeat=True, optional=True, compress=("RICE_1", 0.1),
         cards=(("BUNIT", "ADU/read"),)),
 ), chips=("b", "c"), description="nightly exposure history for persistence"))
+_add(Layout("Hist1D", QuickSpectra, (
+    EMPTY,
+    HDU("exposures", "EXPOSURES", kind="table", case="upper"),
+    # A night with no lit exposures has none of the per-exposure arrays.
+    HDU("flux", "FLUX", dtype="f4", optional=True, cards=(("BUNIT", "ADU/read"),)),
+    HDU("fluxsat", "FLUXSAT", dtype="f4", optional=True, cards=(("BUNIT", "ADU/read"),)),
+    HDU("nsat", "NSAT", dtype="i2", optional=True),
+    HDU("nbad", "NBAD", dtype="i2", optional=True),
+    HDU("spec", "SPEC", dtype="f4", repeat=True, optional=True, compress=("RICE_1", 0.01),
+        cards=(("BUNIT", "ADU/read"),)),
+), chips=("a", "b", "c"), description="quick per-fiber extraction of a night's lit exposures"))
 _add(Layout("TrapState", TrapState, (
     EMPTY,
     HDU("amplitudes", "AMPLITUDES", dtype="f4", compress=("RICE_1", 0.01),

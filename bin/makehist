@@ -1,10 +1,18 @@
 #!/usr/bin/env python
-"""Make nights' persistence histories: apHist and the apTrapState files.
+"""Make nights' histories: the persistence history (apHist and the
+apTrapState files) and the quick per-fiber extraction (apHist1D).
 
 Run by the daily pipeline (apogeedrp "hist" step) after the master
-calibrations and before ap3d, and by hand to remake nights.  Only chips
-with a trap-model apPersistModel get a history; for the others, and for
-nights whose calibration index has no trap model, nothing is done.
+calibrations and before ap3d, and by hand to remake nights.  Two parts:
+
+  A. Persistence: only chips with a trap-model apPersistModel get a
+     history; for the others, and for nights whose calibration index has
+     no trap model, this part does nothing.
+  B. Quick extraction: every chip (a, b, c) at both sites gets an
+     apHist1D: each fiber's light in each lit exposure of the night, from
+     the same count-rate images, with the night's apFiber traces.  ap3d
+     uses it for corrections that need the light of every fiber in the
+     same exposure (the Littrow ghost).  See apogee_drp.apred.cal.hist1d.
 
 Steps, for each MJD in time order (each night is seeded by the one
 before; see apogee_drp.apred.cal.history for the details):
@@ -22,7 +30,11 @@ before; see apogee_drp.apred.cal.history for the details):
   5. Write apHist-<chip>-<mjd> in exposures/<instrument>/<mjd>/, with the
      end-of-night state.  It comes last, so a night with an apHist is complete.
 
-Nights whose apHist exists are skipped unless --clobber is given.
+  6. (Part B) For each chip a, b, c: list the lit exposures, measure each
+     one's trace shift against the night's apFiber, boxcar-extract every
+     fiber, and write apHist1D-<chip>-<mjd> beside apHist.
+
+Nights whose apHist (apHist1D) exists are skipped unless --clobber is given.
 
 Exit status: 0 on success, 1 if any night failed (the others still run).
 
@@ -31,6 +43,7 @@ Examples:
   makehist 60300 --apred daily --telescope apo25m
   makehist 60290 60291 60292 --apred daily --telescope apo25m --clobber
   makehist 56030 --apred dr17 --telescope apo25m --chips c --persistmodel 56000
+  makehist 60300 --apred daily --telescope lco25m --nopersist
 
 (This replaces the old makehist, which made the IDL-era history cube with
 apogee.apred.mjdcube.)
@@ -51,34 +64,58 @@ cals.add_argument("--persistmodel", type=int, default=None, help="apPersistModel
 cals.add_argument("--darkid", type=int, default=None,
                   help="apDark ID whose ramp is subtracted from the lit exposures")
 cals.add_argument("--chips", default=None,
-                  help="chips to make histories for, e.g. 'b' (default: those with the trap model)")
+                  help="chips to do, e.g. 'b' (default: those with the trap model for part A, "
+                       "all three for part B)")
+cals.add_argument("--fiberid", type=int, default=None,
+                  help="apFiber ID of the traces for the quick extraction")
+parts = parser.add_argument_group("parts")
+parts.add_argument("--nopersist", action="store_true", help="skip part A (persistence history)")
+parts.add_argument("--nohist1d", action="store_true", help="skip part B (quick extraction)")
+parts.add_argument("--spectra", action="store_true",
+                   help="also save each exposure's boxcar spectrum in apHist1D")
 run = parser.add_argument_group("running")
 run.add_argument("--clobber", action="store_true", help="remake nights whose apHist exists")
 run.add_argument("-v", "--verbose", action="store_true", help="print progress")
 args = parser.parse_args()
 
-from apogee_drp.apred.cal.history import build_history, night_calibrations, trap_chips
+from apogee_drp.apred.cal.hist1d import build_hist1d
+from apogee_drp.apred.cal.history import (build_history, night_calibrations, night_fiber,
+                                          trap_chips)
 from apogee_drp.utils.apload import ApLoad
 
 load = ApLoad(apred=args.apred, telescope=args.telescope)
 nfail = 0
 for mjd in sorted(set(args.mjd)):  # time order: each night seeds the next
-    try:
-        # 1. Trap model, dark and chips for this night.
-        pmodel, dark = night_calibrations(load, mjd)
-        pmodel = args.persistmodel if args.persistmodel is not None else pmodel
-        dark = args.darkid if args.darkid is not None else dark
-        chips = args.chips if args.chips is not None else trap_chips(load, pmodel)
-        if pmodel is None or not chips:
-            print(f"{mjd}: no trap-model apPersistModel; nothing to do")
-            continue
-        # 2-5. One history per chip.
-        for chip in chips:
-            written = build_history(mjd, chip, load, persistmodel=pmodel, dark=dark,
-                                    clobber=args.clobber, verbose=args.verbose)
-            print(f"{mjd} chip {chip}: {len(written)} files written")
-    except Exception:
-        nfail += 1
-        print(f"makehist {mjd} FAILED:", file=sys.stderr)
-        traceback.print_exc()
+    pmodel, dark = night_calibrations(load, mjd)
+    pmodel = args.persistmodel if args.persistmodel is not None else pmodel
+    dark = args.darkid if args.darkid is not None else dark
+    # A. Persistence history: 1-5, one per chip with the trap model.
+    if not args.nopersist:
+        try:
+            chips = args.chips if args.chips is not None else trap_chips(load, pmodel)
+            if pmodel is None or not chips:
+                print(f"{mjd}: no trap-model apPersistModel; no persistence history")
+            for chip in chips if pmodel is not None else "":
+                written = build_history(mjd, chip, load, persistmodel=pmodel, dark=dark,
+                                        clobber=args.clobber, verbose=args.verbose)
+                print(f"{mjd} chip {chip}: {len(written)} files written")
+        except Exception:
+            nfail += 1
+            print(f"makehist {mjd} FAILED (persistence):", file=sys.stderr)
+            traceback.print_exc()
+    # B. Quick extraction: 6, every chip.
+    if not args.nohist1d:
+        try:
+            fiberid = args.fiberid if args.fiberid is not None else night_fiber(load, mjd)
+            if fiberid is None:
+                raise ValueError(f"{mjd}: no apFiber in the calibration index")
+            for chip in (args.chips if args.chips is not None else "abc"):
+                written = build_hist1d(mjd, chip, load, fiberid=fiberid, dark=dark,
+                                       spectrum=args.spectra, clobber=args.clobber,
+                                       verbose=args.verbose)
+                print(f"{mjd} chip {chip}: apHist1D {'written' if written else 'exists'}")
+        except Exception:
+            nfail += 1
+            print(f"makehist {mjd} FAILED (quick extraction):", file=sys.stderr)
+            traceback.print_exc()
 sys.exit(1 if nfail else 0)

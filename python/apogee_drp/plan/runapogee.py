@@ -332,9 +332,10 @@ def run_daily(observatory,mjd5=None,apred=None,alloc='sdss-np',
             mjds = [mjd5,mjd5+1,mjd5+2,mjd5+3]
         else:
             mjds = [mjd5]
-        # The persistence histories (apHist, apTrapState) first: ap3d reads
-        #  each exposure's apTrapState for the chips with a trap model.
-        #  Nights without a trap model in the calibration index are skipped.
+        # The nightly histories first: ap3d reads each exposure's apTrapState
+        #  for the chips with a trap model (nights without one in the
+        #  calibration index get none), and the apHist1D quick extraction
+        #  that every night and chip gets.
         apogeedrp.runhist(load,mjds,slurm,clobber=clobber,logger=rootLogger)
         chk3d = apogeedrp.runap3d(load,mjds,slurm,clobber=clobber,logger=rootLogger)        
     else:

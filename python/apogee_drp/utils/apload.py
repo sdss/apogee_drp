@@ -159,6 +159,10 @@ _LOCAL_TEMPLATES = {
     # beside the exposure's ap2D.
     "apTrapState": "$APOGEE_REDUX/{apred}/exposures/{instrument}/{mjd}/"
                    "@apgprefix|TrapState-{chip}-{num:0>8}.fits",
+    # Quick per-fiber extraction of a night's lit exposures (apred/cal/hist1d.py),
+    # beside the night's apHist.
+    "apHist1D": "$APOGEE_REDUX/{apred}/exposures/{instrument}/{mjd}/"
+                "@apgprefix|Hist1D-{chip}-{mjd}.fits",
 }
 
 

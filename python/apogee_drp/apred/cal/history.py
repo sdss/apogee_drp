@@ -56,8 +56,8 @@ from astropy.table import Table
 from ... import datamodel as dm
 from . import persisttrap as pt
 
-__all__ = ["list_exposures", "exposure_rate", "run_night", "build_history",
-           "night_calibrations", "trap_chips", "split_runs"]
+__all__ = ["list_exposures", "exposure_rate", "apz_parts", "run_night", "build_history",
+           "night_calibrations", "night_fiber", "trap_chips", "split_runs"]
 
 READTIME = pt.READTIME  # s per read (APOGEE detectors, all eras)
 
@@ -126,12 +126,60 @@ def exposure_rate(filename, dark_cube=None):
     An exposure with fewer than 3 reads has no usable read difference
     (read 1 is corrupted); its rate is zero.
     """
+    parts = apz_parts(filename)
+    if parts is None:
+        return np.zeros((2048, 2048), np.float32)
+    return _rate_from_parts(parts, dark_cube)
+
+
+def apz_parts(filename, read1=False):
+    """The pieces of a raw .apz file that the rates are made from.
+
+    Parameters
+    ----------
+    filename : str
+        Raw exposure (apR/asR .apz).
+    read1 : bool, optional
+        Also return read 1 (HDU2), needed to find saturated pixels.
+        Default False (one image less to uncompress).
+
+    Returns
+    -------
+    dict or None
+        ``nread``; ``average``, (last - read 1) / (nread - 1) in ADU per
+        read; ``first``, read 2 - read 1 (ADU); and with ``read1`` the raw
+        read 1 (ADU), each (2048, 2048) float32 (reference columns
+        dropped).  None if the exposure has fewer than 3 reads (read 1 is
+        corrupted, so there is no usable read difference).
+    """
     with fits.open(filename, memmap=False) as hdul:
         nread = len(hdul) - 2  # HDU0 header, HDU1 average, then one per read
         if nread < 3:
-            return np.zeros((2048, 2048), np.float32)
+            return None
         average = hdul[1].data[:, :2048].astype(np.float32)
-        first = hdul[3].data[:, :2048].astype(np.float32) + average  # read 2 - read 1
+        out = dict(nread=nread, average=average,
+                   first=hdul[3].data[:, :2048].astype(np.float32) + average)  # read 2 - read 1
+        if read1:
+            out["read1"] = hdul[2].data[:, :2048].astype(np.float32)
+    return out
+
+
+def _rate_from_parts(parts, dark_cube=None):
+    """(last - read 2) / (nread - 2) from :func:`apz_parts`, minus the dark's.
+
+    Parameters
+    ----------
+    parts : dict
+        Output of :func:`apz_parts`.
+    dark_cube : (nread, 2048, 2048) array, optional
+        Dark ramp; its rate over the same reads is subtracted.
+
+    Returns
+    -------
+    (2048, 2048) float32
+        Count rate, ADU per read.
+    """
+    nread, average, first = parts["nread"], parts["average"], parts["first"]
     rate = (average * (nread - 1) - first) / (nread - 2)
     if dark_cube is not None:
         last = min(nread, dark_cube.shape[0]) - 1  # a longer exposure uses the whole dark
@@ -206,6 +254,24 @@ def night_calibrations(load, mjd):
             return None
         return value if value > 0 else None
     return ident(cal.get("persistmodel")), ident(cal.get("dark"))
+
+
+def night_fiber(load, mjd):
+    """The fiber trace calibration (apFiber ID) valid for a night, or None.
+
+    From the same master calibration index as :func:`night_calibrations`
+    (its ``fiber`` rows).  The quick extraction (:mod:`.hist1d`) uses its
+    traces, since the night's own apPSF is made after the history step.
+    """
+    from .index import getcal
+    calfile = os.path.join(os.environ["APOGEE_DRP_DIR"], "data", "cal",
+                           load.instrument + ".par")
+    value = getcal(calfile, int(mjd), verbose=False).get("fiber")
+    try:
+        value = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
 
 
 def trap_chips(load, persistmodel):
