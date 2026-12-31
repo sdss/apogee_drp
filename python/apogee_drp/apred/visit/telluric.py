@@ -679,6 +679,13 @@ def fit_spatial_scales(
     its error refit, so it always takes this branch).  ``npoints`` is the
     number of stars before rejection, as IDL stores it.
 
+    One difference from IDL: ``mad()`` measures the scatter about the median of
+    the residuals.  With only a few stars that can come out far smaller than
+    the residuals themselves, so that most or all stars count as outliers and
+    IDL gives up on the exposure.  When the rejection would fail like that, it
+    is repeated with the scatter about zero, where at most half of the stars
+    can be outliers.  Fits that pass the first test are not changed.
+
     Parameters
     ----------
     zeta, eta : array_like
@@ -698,8 +705,8 @@ def fit_spatial_scales(
     Raises
     ------
     ValueError
-        Too few stars, more than half of them outliers, or fewer than 4 left
-        after rejection (the cases where IDL returns an error).
+        Too few stars, or more than half of them outliers or fewer than 4 left
+        after rejection with both scatter estimates.
     """
 
     x = np.asarray(zeta, dtype=np.float64)
@@ -724,6 +731,12 @@ def fit_spatial_scales(
         sig = numerics.mad(residual[good])
         bad = good & (np.abs(residual) > reject_sigma * sig)
         nbad = int(bad.sum())
+        if nbad > nstar // 2 or (nstar - nbad < 4 and npars > 1):
+            # The scatter about the median can be tiny with few stars; use the
+            # scatter about zero rather than lose the exposure.
+            sig = numerics.mad(residual[good], zero=True)
+            bad = good & (np.abs(residual) > reject_sigma * sig)
+            nbad = int(bad.sum())
         if nbad > nstar // 2:
             raise ValueError("More than half the fits are outliers!")
         if nstar - nbad < 4 and npars > 1:
