@@ -5,6 +5,7 @@ import shutil
 from glob import glob
 import pdb
 import subprocess
+import threading
 import yaml
 try:
     from yaml import CLoader as Loader, CDumper as Dumper
@@ -47,9 +48,21 @@ def bitmask(mask):
     return bits,bset
 
 
+# Creating an ApLoad is not thread-safe.  Its sdss_access Path "replants" the
+# sdss tree, which overwrites os.environ (APOGEE_REDUX, APOGEE_DATA_N, ...) with
+# the tree's default directories and then puts the original values back.  A
+# filename built in another thread in between points to the wrong directory, and
+# the exposure looks as if its files were missing.  getinfo() holds this lock
+# while it creates ApLoads and builds filenames.
+_GETINFO_LOCK = threading.Lock()
+
+
 def getinfo(num,apred,telescope):
     """
     Get the info needed to check various things.
+
+    This can be called from several threads: the calls run one at a time
+    (see _GETINFO_LOCK).
 
     Parameters
     ----------
@@ -69,6 +82,30 @@ def getinfo(num,apred,telescope):
     -----
     
     expinfo = getinfo(40300010,'daily','apo25m')
+
+    """
+
+    with _GETINFO_LOCK:
+        return _getinfo(num,apred,telescope)
+
+
+def _getinfo(num,apred,telescope):
+    """
+    Do the work of getinfo(), without the lock.  Call getinfo() instead.
+
+    Parameters
+    ----------
+    num : int
+       APOGEE 8-digit exposure number.
+    apred : str
+       APOGEE reduction version, e.g. 'daily'.
+    telescope : str
+       Telescope name: 'apo25m' or 'lco25m'.
+
+    Returns
+    -------
+    expinfo : dict
+       Dictionary with information about an exposure.
 
     """
 
