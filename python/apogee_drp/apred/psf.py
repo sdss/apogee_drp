@@ -1092,6 +1092,15 @@ def sparse_column_profile(sim, column, ncbin):
 SPARSE_DEBLEND = True
 SPARSE_WING_KNOTS = np.array([3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 10, 12, 14, 17, 20,
                               25, 30, 40, 55, 75, 100, 140])
+# Shape of the far halo (beyond 10 px) on SPARSE_WING_KNOTS, for sparse frames whose
+#  lit fibers are evenly spaced (LCO: every 39.6 px), where only W(d) + W(gap - d) is
+#  measured and the far wing cannot be told apart from the near one.  There the wing
+#  within 10 px is fit freely and beyond it as one amplitude times this shape.  It is
+#  the deblended sparse wing of APO (apSparse-53550048, chips b and c, mean of the
+#  column-bin medians), normalized to 1 at 12 px.
+SPARSE_FAR_TEMPLATE = np.array([0, 0, 0, 0, 0, 0, 0, 1.0, 0.84, 0.75, 0.75,
+                                0.48, 0.46, 0.32, 0.20, 0.18, 0.12, 0.11])
+SPARSE_EVEN_TOL = 0.05    # gaps' std / median below this: evenly spaced sparse fibers
 
 
 def _wing_basis(d, knots):
@@ -1116,7 +1125,7 @@ def _wing_basis(d, knots):
 
 
 def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
-                    corehalf=3, monofrom=12.0, sides=False):
+                    corehalf=3, monofrom=12.0, sides=False, template=None):
     """Fit the wing all the lit fibers of a sparse column profile share.
 
     The rows away from every fiber core are fit as
@@ -1147,6 +1156,11 @@ def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
         fiber.  The PSF of chip a is lopsided at low columns at APO (twice
         as much light 6-10 px below the trace as above at column ~100).
         Default False.
+    template : ndarray, optional
+        Shape of the far wing at ``knots`` (``SPARSE_FAR_TEMPLATE``), zero at
+        the knots that are fit freely.  The wing at its nonzero knots is one
+        amplitude (one per side with ``sides``) times this shape, and
+        ``monofrom`` is not used.  For evenly spaced lit fibers.  Default None.
 
     Returns
     -------
@@ -1192,16 +1206,29 @@ def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
     #  the knots below it, W_j = sum_{i>=j} u_i for the rest, with v, u >= 0.
     #  Without this the fit is degenerate when the lit fibers are evenly
     #  spaced (LCO: every 39.6 px), since then only W(d) + W(gap-d) is seen.
-    mono = np.where(knots >= monofrom)[0]
-    trans = np.zeros((nk, nk))
-    for j in range(nk):
-        if j in mono:
-            trans[j, j:] = 1.0
-        else:
-            trans[j, j] = 1.0
     nw = 2 if sides else 1
-    if sides:
-        trans = np.block([[trans, np.zeros((nk, nk))], [np.zeros((nk, nk)), trans]])
+    if template is None:
+        mono = np.where(knots >= monofrom)[0]
+        trans = np.zeros((nk, nk))
+        for j in range(nk):
+            if j in mono:
+                trans[j, j:] = 1.0
+            else:
+                trans[j, j] = 1.0
+        if sides:
+            trans = np.block([[trans, np.zeros((nk, nk))], [np.zeros((nk, nk)), trans]])
+    else:
+        # free knots and one template amplitude per side.  With evenly spaced fibers
+        #  only W_above(d) + W_below(gap - d) is seen, but the template is not
+        #  symmetric about gap/2, so the two sides' amplitudes can be told apart.
+        template = np.asarray(template, float)
+        free = np.where(template == 0)[0]
+        nf = len(free)+1
+        trans = np.zeros((nw*nk, nw*nf))
+        for iw in range(nw):
+            for m, j in enumerate(free):
+                trans[iw*nk+j, iw*nf+m] = 1.0
+            trans[iw*nk:(iw+1)*nk, iw*nf+nf-1] = template
     wing = np.zeros((2, nk)) if sides else np.zeros(nk)
     bg = np.zeros(len(sflux))
     # The core sums hold some background and neighbour light too: iterate
@@ -1214,7 +1241,7 @@ def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
         design = np.column_stack([design @ trans, np.ones_like(t), t, t*t])
         scale = np.sqrt(np.sum(design**2, axis=0))
         scale[scale == 0] = 1.0
-        nc = nw*nk
+        nc = trans.shape[1]
         lb = np.r_[np.zeros(nc), -np.inf*np.ones(3)]
         res = lsq_linear(design/scale, sflux[use], bounds=(lb, np.inf))
         coef = res.x/scale
@@ -1223,6 +1250,45 @@ def sparse_wing_fit(sflux, ycen, knots=SPARSE_WING_KNOTS, coremin=3.5,
             wing = wing.reshape(2, nk)
         bg = coef[nc] + coef[nc+1]*tt + coef[nc+2]*tt*tt
     return wing, amp, bg
+
+
+def sparse_lit_fibers(sflux, frac=0.01, mindist=5):
+    """Centers of all the lit fibers in a sparse column profile.
+
+    ``makeprofilegrid`` keeps the peaks above 10% of the brightest one for
+    the profiles, but the wing fit (``sparse_wing_fit``) needs every lit
+    fiber: a faint one left out puts its core light into the fit as wing.
+    In the LCO sparse frame (asSparse-44820015) one lit fiber in some column
+    bins is only ~8% of the brightest, which ruined the wing fit there.
+
+    Parameters
+    ----------
+    sflux : ndarray, shape (2048,)
+        Sparse row profile (``sparse_column_profile``).
+    frac : float, optional
+        Smallest peak prominence kept, as a fraction of the highest peak.
+        Default 0.01.
+    mindist : int, optional
+        Smallest distance (rows) between two peaks.  Default 5.
+
+    Returns
+    -------
+    ycen : ndarray
+        Fiber centers (rows), from a Gaussian fit to each peak (``peakfit``).
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> rows = np.arange(2048.)
+    >>> sflux = 5 + sum(a*np.exp(-0.5*((rows-y)/1.2)**2) for a, y in [(1000, 300.3), (50, 340.), (900, 380.)])
+    >>> np.round(sparse_lit_fibers(sflux), 1).tolist()
+    [300.3, 340.0, 380.0]
+    """
+    from scipy.signal import find_peaks
+    s = np.nan_to_num(np.asarray(sflux, float))
+    pk, _ = find_peaks(s, prominence=frac*np.max(s), distance=mindist)
+    pk = pk[(pk > 4) & (pk < len(s)-5)]
+    return peakfit.peakfit(s, pix0=pk)['pars'][:, 1]
 
 
 def sparse_neighbour_light(rows, ycen, amp, wing, skip, knots=SPARSE_WING_KNOTS):
@@ -1261,8 +1327,9 @@ def sparse_neighbour_light(rows, ycen, amp, wing, skip, knots=SPARSE_WING_KNOTS)
 #  apPSFModel file (HALO table; header cards HALOSIG and HALOAMP).  extractwing subtracts
 #  the halo of all fibers and extracts again when HALO_SUBTRACT is on and the model PSF
 #  has a HALO table.  The table holds the wing below and above the trace separately
-#  (wing_below, wing_above), since the chip-a PSF is lopsided at low columns.  At LCO the sparse fibers are evenly spaced (39.6 px), so only
-#  W(d) + W(39.6 - d) is measured there and the LCO halo profile is not reliable yet.
+#  (wing_below, wing_above), since the chip-a PSF is lopsided at low columns (and
+#  the LCO PSF of chips a and b within ~10 px).  At LCO (evenly spaced sparse fibers)
+#  the wing beyond 10 px is SPARSE_FAR_TEMPLATE times a fitted amplitude.
 HALO_SUBTRACT = False     # switch, read when extractwing runs
 HALO_SIGMA = 10.0         # Gaussian blur along wavelength (columns) for new model PSFs
 HALO_AMP = 1.0            # scale of the sparse wing for new model PSFs
@@ -1367,7 +1434,8 @@ def halo_wing_at_columns(halo, ncol=2048, side=None):
 
 
 def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
-               radius=WING_TAPER_RADIUS, width=WING_TAPER_WIDTH, shape=(2048, 2048)):
+               radius=WING_TAPER_RADIUS, width=WING_TAPER_WIDTH, shape=(2048, 2048),
+               corehalf=3):
     """
     The smooth halo of every fiber, as a 2D image.
 
@@ -1378,6 +1446,12 @@ def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
     The wings below and above the trace are used on their sides when the table
     has them.
 
+    The sparse wing is per unit core flux, the sum of the rows within ``corehalf``
+    of the fiber center (sparse_wing_fit), while the extracted flux is that of the
+    whole (trimmed, normalized) profile.  So the spectrum is multiplied by the
+    fraction of the fiber's EPSF in those rows first: ~0.95 at APO, less at LCO,
+    whose core is broader.
+
     Parameters
     ----------
     flux : numpy array
@@ -1386,7 +1460,8 @@ def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
        finite are skipped.
     epsf : list of dict
        The exposure's EPSF (PSF.buildepsf): ``fiber`` (index into flux) and
-       ``ycen`` (trace row per column) are used.
+       ``ycen`` (trace row per column) are used, and ``img``, ``lo`` for the
+       core fraction.
     halo : astropy Table
        Halo table (halo_table, or PSF.halo of a model PSF).
     sigma : float, optional
@@ -1398,6 +1473,9 @@ def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
        Defaults WING_TAPER_RADIUS, WING_TAPER_WIDTH.
     shape : tuple, optional
        (nrow, ncol) of the image.  Default (2048, 2048).
+    corehalf : int or None, optional
+       Half width (rows) of the core sum the wing is normalized to, as in
+       sparse_wing_fit.  None: use the extracted flux as it is.  Default 3.
 
     Returns
     -------
@@ -1428,6 +1506,14 @@ def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
             s = gaussian_filter1d(s, sigma, mode='nearest')
         y = np.asarray(e['ycen'], float)
         y0 = np.floor(y).astype(int)
+        if corehalf is not None:
+            # fraction of the fiber's profile within corehalf rows of its center row
+            img = np.asarray(e['img'], float)
+            prow = int(e['lo']) + np.arange(img.shape[0])
+            incore = np.abs(prow[:, None] - np.round(y)[None, :]) <= corehalf
+            tot = np.nansum(img, axis=0)
+            frac = np.where(tot > 0, np.nansum(np.where(incore, img, 0.0), axis=0)/np.where(tot > 0, tot, 1.0), 1.0)
+            s = s*frac
         for k in range(-int(dmax)-1, int(dmax)+2):
             r = y0 + k
             ok = (r >= 0) & (r < nrow)
@@ -1447,6 +1533,40 @@ def halo_image(flux, epsf, halo, sigma=HALO_SIGMA, amp=HALO_AMP,
             h *= amp*(1.0 - wing_taper(d, radius, width))
             image[r[ok], c] += s[ok]*h
     return image
+
+
+def halo_subtracted_frame(frame, himg):
+    """
+    A copy of a 2D frame with the halo image subtracted from its good pixels.
+
+    ``extract`` treats pixels whose flux is 0 or not finite as bad (masked pixels
+    arrive as 0).  Those are left as they are: subtracting the halo there would
+    make them look good and put their meaningless variances into the fit (seen at
+    LCO: an extracted error of 3e-5 counts).
+
+    Parameters
+    ----------
+    frame : dict
+       2D frame (``flux``, ``err``, ``mask``, ``header``).
+    himg : numpy array
+       Halo image (halo_image), the shape of ``frame['flux']``.
+
+    Returns
+    -------
+    hframe : dict
+       Shallow copy of ``frame`` with the new ``flux``.
+
+    Example
+    -------
+
+    hframe = halo_subtracted_frame(frame, halo_image(out['flux'], epsf, psf.halo))
+
+    """
+    fl = np.asarray(frame['flux'], float)
+    badpix = ~np.isfinite(fl) | (fl == 0)
+    hframe = dict(frame)
+    hframe['flux'] = np.where(badpix, fl, fl - himg)
+    return hframe
 
 
 def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=None,
@@ -1582,11 +1702,20 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
         linestr = linestr0[gd]
         # The wing all lit fibers share, to take the neighbours' light out of each cut
         if deblend or return_halo:
-            ycenall = linestr0['pars'][:,1]
-            wing, wamp, wbg = sparse_wing_fit(sflux, ycenall)
+            # every lit fiber, also the faint ones below the 10% threshold above
+            ycenall = sparse_lit_fibers(sflux)
+            # evenly spaced lit fibers (LCO): the far wing is a template times an amplitude
+            gaps = np.diff(ycenall)
+            template = None
+            if len(gaps) > 2 and np.std(gaps) < SPARSE_EVEN_TOL*np.median(gaps):
+                template = SPARSE_FAR_TEMPLATE
+                if verbose and i == 0:
+                    print('evenly spaced sparse fibers (gap {:.1f} px): far wing from SPARSE_FAR_TEMPLATE'.format(
+                        np.median(gaps)))
+            wing, wamp, wbg = sparse_wing_fit(sflux, ycenall, template=template)
             halowings[i,:] = wing
             if return_halo:
-                wside, _, _ = sparse_wing_fit(sflux, ycenall, sides=True)
+                wside, _, _ = sparse_wing_fit(sflux, ycenall, sides=True, template=template)
                 halobelow[i,:], haloabove[i,:] = wside
             if verbose:
                 print('column {:d}: sparse wing at 6.5/10/14 px = {:.1e} {:.1e} {:.1e}'.format(
@@ -3451,8 +3580,7 @@ def extractwing(frame,modelpsffile,epsffile,tracefile,trace2dfile,wingtaper=None
     if dohalo:
         himg = halo_image(out['flux'],epsf,psf.halo,sigma=psf.halo_sigma,amp=psf.halo_amp,
                           radius=wingtaper,width=WING_TAPER_WIDTH,shape=np.shape(frame['flux']))
-        hframe = dict(frame)
-        hframe['flux'] = np.asarray(frame['flux'],float) - himg
+        hframe = halo_subtracted_frame(frame, himg)
         out1,back1,model1 = extract(hframe,epsf,guess=out['flux'])
         out,back,model = extract(hframe,epsf,guess=out1['flux'])
         model = model + himg

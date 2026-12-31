@@ -839,7 +839,7 @@ class TestHalo:
         epsf = make_wing_psf().buildepsf(trace, [0])
         flux = np.full((2048, 300), np.nan)
         flux[:, 0] = 1000.0
-        img = psf.halo_image(flux, epsf, tab, sigma=0)
+        img = psf.halo_image(flux, epsf, tab, sigma=0, corehalf=None)
         d = np.abs(np.arange(2048) - 1000.0)
         expected = 1000.0*np.interp(d, psf.SPARSE_WING_KNOTS, 4e-4*np.exp(-psf.SPARSE_WING_KNOTS/20.0), right=0) \
             * (1 - psf.wing_taper(d))
@@ -964,3 +964,65 @@ class TestHaloSides:
         flux = np.full((2048, 1), 1000.0)
         img = psf.halo_image(flux, epsf, tab, sigma=0)
         assert img[990, 1000] == pytest.approx(4*img[1010, 1000], rel=1e-6)
+
+    def test_halo_scaled_by_core_fraction(self):
+        # the wing is per unit +-3-row core sum: the image scales with that fraction
+        tab = flat_halo()
+        epsf = make_wing_psf().taper_wings().buildepsf(np.full((1, 2048), 1000.0), [0])
+        e = epsf[0]
+        rows = e["lo"] + np.arange(e["img"].shape[0])
+        frac = e["img"][np.abs(rows - 1000) <= 3, 1000].sum() / e["img"][:, 1000].sum()
+        assert 0.5 < frac < 1.0
+        flux = np.full((2048, 1), 1000.0)
+        full = psf.halo_image(flux, epsf, tab, sigma=0, corehalf=None)
+        core = psf.halo_image(flux, epsf, tab, sigma=0)
+        assert core[1012, 1000] == pytest.approx(frac*full[1012, 1000], rel=1e-6)
+
+
+class TestEvenSparse:
+    """Evenly spaced sparse fibers (LCO): far wing from a template."""
+
+    def make(self, faint=None):
+        rows = np.arange(2048.)
+        ycen = 40.0 + 39.6*np.arange(50)
+        knots = psf.SPARSE_WING_KNOTS
+        far = 2e-4*psf.SPARSE_FAR_TEMPLATE
+        wdn = np.where(knots <= 10, 6e-4*np.exp(-(knots-3.5)/4.), 0) + far
+        wup = np.where(knots <= 10, 12e-4*np.exp(-(knots-3.5)/4.), 0) + 1.5*far
+        amps = np.full(50, 1000.0)
+        if faint is not None:
+            amps[faint] = 70.0
+        sflux = np.full(2048, 5.)
+        for y, a in zip(ycen, amps):
+            d = np.abs(rows-y)
+            w = np.where(rows < y, np.interp(d, knots, wdn, right=0), np.interp(d, knots, wup, right=0))
+            sflux += a*np.where(d < 3.5, np.exp(-0.5*d**2)/2.5066, w)
+        return sflux, ycen, wdn, wup
+
+    def test_template_fit_recovers_near_and_far(self):
+        sflux, ycen, wdn, wup = self.make()
+        w, amp, bg = psf.sparse_wing_fit(sflux, ycen, sides=True, template=psf.SPARSE_FAR_TEMPLATE)
+        k = list(psf.SPARSE_WING_KNOTS)
+        for d in (5.5, 8.5, 20, 40):
+            assert w[0, k.index(d)] == pytest.approx(wdn[k.index(d)], rel=0.05)
+            assert w[1, k.index(d)] == pytest.approx(wup[k.index(d)], rel=0.05)
+        ws, _, _ = psf.sparse_wing_fit(sflux, ycen, template=psf.SPARSE_FAR_TEMPLATE)
+        assert ws.shape == (psf.SPARSE_WING_KNOTS.size,)
+        assert ws[k.index(20)] == pytest.approx(0.5*(wdn[k.index(20)]+wup[k.index(20)]), rel=0.1)
+
+    def test_faint_lit_fiber_is_found(self):
+        sflux, ycen, _, _ = self.make(faint=20)
+        found = psf.sparse_lit_fibers(sflux)
+        assert len(found) == 50
+        np.testing.assert_allclose(found, ycen, atol=0.05)
+
+
+def test_halo_subtraction_keeps_bad_pixels_bad():
+    """Masked pixels (flux 0, or NaN) are not changed by the halo subtraction, so
+    extract() still treats them as bad."""
+    fl = np.array([[0.0, 5.0], [np.nan, 7.0]])
+    frame = {"flux": fl, "err": np.ones_like(fl), "mask": np.zeros(fl.shape, int), "header": fits.Header()}
+    out = psf.halo_subtracted_frame(frame, np.ones_like(fl))
+    assert out["flux"][0, 0] == 0 and np.isnan(out["flux"][1, 0])
+    np.testing.assert_allclose(out["flux"][:, 1], [4.0, 6.0])
+    assert frame["flux"][0, 1] == 5.0 and out["err"] is frame["err"]
