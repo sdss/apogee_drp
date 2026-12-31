@@ -107,6 +107,71 @@ def _spherical_distance(ra: np.ndarray, dec: np.ndarray, ra0: float, dec0: float
 
 
 
+def _fiber_positions(fiberdata: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Positions of the fibers on the sky, for ranking the sky fibers.
+
+    ``raobs``/``decobs`` are where the fiber was placed.  ``ra``/``dec`` come
+    from the target catalog, so sky fibers and unmatched targets only have a
+    placeholder (999999.9) there.  They are used for fibers without a valid
+    observed position (1-m plans, old apPlateData files).
+
+    Parameters
+    ----------
+    fiberdata : structured array, Table or dict of arrays
+        Fiber table with ``ra`` and ``dec`` and, if available, ``raobs`` and
+        ``decobs`` [deg].
+
+    Returns
+    -------
+    ra, dec : ndarray of float, shape (nfiber,)
+        Positions [deg]; NaN for fibers without any valid position.
+    """
+    dtype = getattr(fiberdata, "dtype", None)
+    names = list(fiberdata) if dtype is None else dtype.names
+    ra = np.full(len(fiberdata["ra"]), np.nan)
+    dec = np.full(len(fiberdata["ra"]), np.nan)
+    for racol, deccol in (("ra", "dec"), ("raobs", "decobs")):
+        if racol not in names or deccol not in names:
+            continue
+        alpha = np.asarray(fiberdata[racol], dtype=float)
+        delta = np.asarray(fiberdata[deccol], dtype=float)
+        # (0, 0) is an unfilled row
+        valid = (
+            (alpha >= 0) & (alpha <= 360) & (np.abs(delta) <= 90)
+            & ((alpha != 0) | (delta != 0))
+        )
+        ra[valid], dec[valid] = alpha[valid], delta[valid]
+    return ra, dec
+
+
+def _nearest_skies(
+    candidates: np.ndarray, target: int, ra: np.ndarray, dec: np.ndarray, count: int = 5
+) -> np.ndarray:
+    """The ``count`` sky fibers closest on the sky to one fiber.
+
+    Parameters
+    ----------
+    candidates : ndarray of int
+        Fiber-table indices of the usable sky fibers.
+    target : int
+        Fiber-table index of the fiber; it is never chosen itself.
+    ra, dec : ndarray of float
+        Positions of all fibers [deg], NaN where unknown
+        (:func:`_fiber_positions`).
+    count : int, optional
+        Number of sky fibers to return.  Default 5.
+
+    Returns
+    -------
+    chosen : ndarray of int
+        Fiber-table indices, closest first.  Fibers without a position come
+        last, in table order.
+    """
+    others = candidates[candidates != target]
+    distances = _spherical_distance(ra[others], dec[others], ra[target], dec[target])
+    return others[np.argsort(distances, kind="stable")[:count]]
+
+
 def _interpolate_sky(
     wavelength: np.ndarray,
     sky_wavelength: np.ndarray,
@@ -502,8 +567,7 @@ def sky_subtract(
     spectrograph = np.asarray(fiberdata["spectrographid"], dtype=int)
     holetype = np.char.upper(np.asarray(fiberdata["holetype"]).astype(str))
     objtype = np.char.upper(np.asarray(fiberdata["objtype"]).astype(str))
-    ra = np.asarray(fiberdata["ra"], dtype=float)
-    dec = np.asarray(fiberdata["dec"], dtype=float)
+    ra, dec = _fiber_positions(fiberdata)
     magnitude = np.asarray(fiberdata["mag"], dtype=float)
     # Sky fibers: SKY targets of the APOGEE spectrograph.
     if sky_selector is None:
@@ -628,15 +692,7 @@ def sky_subtract(
         if candidates.size < 2:
             continue
         # Use the 5 closest on the sky (a sky fiber never uses itself).
-        distances = _spherical_distance(
-            ra[candidates], dec[candidates], ra[plug_index], dec[plug_index]
-        )
-        order = np.argsort(distances)
-        if objtype[plug_index] == "SKY":
-            order = np.asarray(
-                [index for index in order if candidates[index] != plug_index]
-            )
-        chosen = candidates[order[:5]]
+        chosen = _nearest_skies(candidates, plug_index, ra, dec)
         chosen_rows = 300 - fiberid[chosen]
 
         for chip, source_chip in zip(chips, source_chips):
