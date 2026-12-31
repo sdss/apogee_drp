@@ -137,6 +137,66 @@ def read(filename):
     return plug
 
 
+def set_fiber_defaults(fiber):
+    """
+    Set the values of a fiber table that mean "no information".
+
+    Parameters
+    ----------
+    fiber : numpy structured array
+       Fiber table filled with zeros.  Changed in place.  Columns that are
+       not in the table are skipped.
+    """
+    defaults = {'holetype':'OBJECT', 'spectrographid':2, 'catalogid':-1, 'version_id':-1,
+                'ra_sdss_id':-9999.0, 'dec_sdss_id':-9999.0, 'healpix':-1}
+    for c in ['ra','dec','raobs','decobs','eta','zeta']:
+        defaults[c] = 999999.9
+    for c in ['gaia_ra','gaia_dec','gaia_plx',
+              'gaia_plx_error','gaia_pmra','gaia_pmra_error','gaia_pmdec',
+              'gaia_pmdec_error','gaia_gmag','gaia_gerr','gaia_bpmag',
+              'gaia_bperr','gaia_rpmag','gaia_rperr']:
+        defaults[c] = -9999.99
+    for c in ['mag','jmag','hmag','kmag']:  # default to faint magnitudes
+        defaults[c] = 99.99
+    for c in defaults:
+        if c in fiber.dtype.names:
+            fiber[c] = defaults[c]
+
+
+def blank_bad_fibers(fiber, badfiberid):
+    """
+    Remove the target of bad fibers from a fiber table.
+
+    The rows become the same as those getdata() makes for a bad fiber when it
+    builds the table from the plugmap: default values, with fiberid and
+    spectrographid set to -1.
+
+    Parameters
+    ----------
+    fiber : astropy Table
+       Fiber table with 300 rows in detector order (row = 300 - fiberID) and
+       lowercase column names.  Changed in place.
+    badfiberid : int, list or None
+       fiberID(s) of the bad fibers, 1-300.  0 or None means no bad fibers.
+
+    Example
+    -------
+
+    blank_bad_fibers(fiber,[21,25])
+
+    """
+    if badfiberid is None or len(fiber) != 300:
+        return
+    blank = np.zeros(1,dtype=fiber.dtype)
+    set_fiber_defaults(blank)
+    blank['fiberid'] = -1
+    blank['spectrographid'] = -1
+    for fiberid in np.atleast_1d(badfiberid):
+        if 1 <= int(fiberid) <= 300:
+            for c in fiber.colnames:
+                fiber[c][300-int(fiberid)] = blank[c][0]
+
+
 def getdata(plate,mjd,apred,telescope,plugid=None,asdaf=None,mapa=False,obj1m=None,
             fixfiberid=False,noobject=False,skip=False,twilight=False,
             badfiberid=None,mapper_data=None,starfiber=None,clobber=False,
@@ -239,6 +299,9 @@ def getdata(plate,mjd,apred,telescope,plugid=None,asdaf=None,mapa=False,obj1m=No
         pdata = read(platedatafile)
         fiber = Table(pdata['fiberdata'])  # make sure columns are lowercase
         for c in fiber.colnames: fiber[c].name = c.lower()
+        # mkplan writes this file before the bad fibers are known, so apply
+        # the list here as well
+        blank_bad_fibers(fiber, badfiberid)
         pdata['fiberdata'] = fiber
         return pdata
     
@@ -334,26 +397,7 @@ def getdata(plate,mjd,apred,telescope,plugid=None,asdaf=None,mapa=False,obj1m=No
 
     # INITIALIZING the FIBER table
     fiber = np.zeros(300,dtype=dtype)
-    # default values
-    fiber['holetype'] = 'OBJECT'
-    fiber['spectrographid'] = 2
-    fiber['catalogid'] = -1
-    fiber['version_id'] = -1
-    fiber['ra_sdss_id'] = -9999.0
-    fiber['dec_sdss_id'] = -9999.0
-    fiber['healpix'] = -1
-    for c in ['ra','dec','raobs','decobs','eta','zeta']:
-        fiber[c] = 999999.9
-    gaia_cols = ['gaia_ra','gaia_dec','gaia_plx',
-                 'gaia_plx_error','gaia_pmra','gaia_pmra_error','gaia_pmdec',
-                 'gaia_pmdec_error','gaia_gmag','gaia_gerr','gaia_bpmag',
-                 'gaia_bperr','gaia_rpmag','gaia_rperr']
-    for c in gaia_cols:
-        fiber[c] = -9999.99
-    fiber['mag'] = 99.99  # default to faint magnitudes
-    fiber['jmag'] = 99.99  # default to faint magnitudes
-    fiber['hmag'] = 99.99  # default to faint magnitudes
-    fiber['kmag'] = 99.99  # default to faint magnitudes
+    set_fiber_defaults(fiber)
     platedata = {'plate':plate, 'mjd':mjd, 'locationid':0, 'field':' ',
                  'programname':'', 'ha':[-99.,-99.,-99.], 'fiberdata':fiber,
                  'guidedata':guide}
