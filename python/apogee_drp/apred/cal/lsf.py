@@ -25,8 +25,8 @@ What :func:`build_lsf` does
 ---------------------------
 1. Reduces the sky (or lamp) exposures to 1D with the row's PSF, and
    shifts the multiwave solution onto the sky lines (``skywave``), as IDL
-   mklsf does.  With ``fpiid`` (only when DailyLSF is on), also reduces the
-   FPI exposure for a joint airglow+FPI fit.
+   mklsf does.  With ``fpiid`` (makecal: when DailyLSF is on, or with
+   ``lsffpi``), also reduces the FPI exposure for a joint airglow+FPI fit.
 2. Sums the exposures taken at the same dither position
    (:func:`combine_frames`).
 3. Fits the LSF:
@@ -47,6 +47,7 @@ Example
 from __future__ import annotations
 
 import math
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -1334,6 +1335,12 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
         (per-chip fits), and with the global fit a ``.pdf`` of
         diagnostic plots next to it.
 
+    Warns
+    -----
+    UserWarning
+        Global fit: if more than half of the fibers could not be fitted and
+        are estimated from neighbors.
+
     Examples
     --------
     >>> from apogee_drp.apred.cal.lsf import build_lsf
@@ -1522,6 +1529,15 @@ def build_lsf(lsfid, waveid, *, apred="daily", telescope="apo25m",
                         fpi_files=fpi_inputs, fpi_catalog=fpi_catalog,
                         fpi_options=joint_options, fpi_fallback=fpi_fallback,
                         fpi_shared=fpi_shared, nproc=native_nproc)
+                    # Too few lines (airglow only at LCO) leaves most fibers estimated
+                    # from a few neighbors; the file is written, so say so.
+                    filled = len(calibration.filled_fibers)
+                    nfibers = 300 if fibers is None else len(fibers)
+                    if filled > nfibers / 2:
+                        warnings.warn(
+                            f"LSF {lsfid}: only {nfibers - filled} of {nfibers} fibers were fitted; "
+                            f"the other {filled} are estimated from neighbors."
+                            + ("  Add an FPI exposure (makecal --lsffpi)." if fpi_inputs is None else ""))
                     calibration.provenance.update(
                         exposures=frames, waveid=str(waveid), apred=apred,
                         telescope=telescope, fpi_exposures=fpi_frames)

@@ -19,6 +19,22 @@ from apogee_drp.utils.native_lsf import _doppler_safe
 NPIX = 4096
 
 
+# Free-wing joint fit of asLSF-49060033, fiber 255, chip a (native pixels).
+LCO255 = dict(
+    binsize=1.0, Xoffset=-3254.3454198716463, Horder=6, Porder=np.array([3, 0, 0, 3, 3, 3, 3]),
+    GHcoefs=np.array([[0.98839517, -1.5483217e-05, 2.0204728e-08, -3.0373994e-12],
+                      [0, 0, 0, 0],
+                      [0, 0, 0, 0],
+                      [0.10798941, 6.8697505e-05, -9.5229127e-09, -1.327812e-11],
+                      [0.17967819, 2.2166663e-05, -2.5688537e-08, 7.5907902e-12],
+                      [0.035427056, 2.641747e-05, -3.1698867e-09, -6.4262399e-12],
+                      [0.08305557, -1.8521951e-05, -1.038546e-08, 7.208547e-12]]),
+    Wproftype=1, nWpar=2, WPorder=np.array([3, 3]),
+    Wcoefs=np.array([[0.08568122, 0.00010438022, 9.5926634e-09, -1.6059598e-11],
+                     [1.6650835, -0.00083114721, 1.4630135e-06, 5.2953819e-10]]),
+)
+
+
 def fiber274(xoffset=-6444.8):
     return dict(
         binsize=2.0,
@@ -68,6 +84,22 @@ def test_negative_wing_width_off_the_chip_is_refitted():
     np.testing.assert_array_equal(q["GHcoefs"], p["GHcoefs"])
     np.testing.assert_array_equal(unpack_parameters(pack_parameters(q))["Wcoefs"][1][: q["WPorder"][1] + 1],
                                   q["Wcoefs"][1][: q["WPorder"][1] + 1])
+
+
+def test_refit_changes_the_chip_as_little_as_possible():
+    """LCO free wing: fiber 255, chip a, of asLSF-49060033 (1.39% profile change before)."""
+    p = LCO255
+    x_out = np.arange(-0.3 * 2048, 1.3 * 2048)
+    assert widths(p, x_out)[1].min() < 0
+    q, change = keep_widths_positive(p, 2048)
+    core, wing = widths(q, x_out)
+    on = np.arange(2048, dtype=float)
+    floor = 0.25 * widths(p, on)[1].min()
+    assert core.min() > 0 and wing.min() > floor
+    assert wing.max() < 3 * widths(p, on)[1].max()
+    np.testing.assert_allclose(widths(q, on)[1], widths(p, on)[1], rtol=0.02)
+    _, error = _doppler_safe(pack_parameters(p), 0.0, 2048, np.arange(-16, 17))
+    assert 0 < error < 0.005
 
 
 def test_non_positive_width_on_the_chip_is_an_error():

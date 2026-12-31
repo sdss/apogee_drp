@@ -6,6 +6,7 @@ spectral fitting package and loading its model libraries is unnecessary for I/O.
 """
 
 import numpy as np
+from scipy.optimize import nnls
 from scipy.special import ndtr
 
 # Wing profile types of the packed format (IDL profwingsbin, Doppler
@@ -178,6 +179,78 @@ def pack_parameters(p):
     return result
 
 
+def _bounded_width(u, width, on, floor, ceiling, degree, iterations=12):
+    """Polynomial closest to a width on the chip, bounded outside it.
+
+    Fits the relative difference from ``width`` on the chip, with the
+    polynomial held between ``floor`` and ``ceiling`` outside it.  Each pass is
+    a least-squares fit, solved as a least-distance problem with non-negative
+    least squares (Lawson & Hanson 1974, chapter 23), which any SciPy version
+    has.  The passes put more weight where the difference is largest (Lawson's
+    algorithm), which brings its maximum close to the smallest possible.
+
+    Parameters
+    ----------
+    u : ndarray, shape (n,)
+        Sample positions, scaled so that the chip is -1..1.
+    width : ndarray, shape (n,)
+        Width to follow, in pixels; only the on-chip samples are used.
+    on : ndarray of bool, shape (n,)
+        True for the on-chip samples.
+    floor, ceiling : float
+        Smallest and largest width allowed outside the chip, in pixels.
+    degree : int
+        Degree of the polynomial.
+    iterations : int, optional
+        Number of reweighted passes.  Default 12.
+
+    Returns
+    -------
+    coefficients : ndarray, shape (degree + 1,), or None
+        Power-series coefficients in ``u``, or None if no polynomial of
+        this degree satisfies the bounds.
+    """
+    # Chebyshev basis over the whole range, for conditioning
+    reach = np.max(np.abs(u))
+    basis = np.polynomial.chebyshev.chebvander(u / reach, degree)
+    model = basis[on] / width[on, None]
+    outside = basis[~on]
+    bounds = np.vstack([outside, -outside])
+    limits = np.concatenate([np.full(len(outside), floor), np.full(len(outside), -ceiling)])
+    goal = np.zeros(degree + 2)
+    goal[-1] = 1.0
+    weight = np.ones(on.sum())
+    best = None
+    for _ in range(iterations):
+        # Minimize |A c - b| with G c >= h.  With z = R c - Q'b this is the
+        # shortest z with (G R^-1) z >= h - G R^-1 Q'b.
+        root = np.sqrt(weight)
+        q, r = np.linalg.qr(model * root[:, None])
+        target = q.T @ root
+        g = np.linalg.solve(r.T, bounds.T).T
+        dual = np.vstack([g.T, limits - g @ target])
+        try:
+            solution, distance = nnls(dual, goal)
+        except RuntimeError:  # no convergence
+            break
+        if distance < 1e-10:  # the bounds are incompatible
+            break
+        residual = dual @ solution - goal
+        coefficients = np.linalg.solve(r, target - residual[:-1] / residual[-1])
+        difference = np.abs(model @ coefficients - 1.0)
+        if best is None or difference.max() < best[0]:
+            best = (difference.max(), coefficients)
+        # A small minimum weight keeps every pixel in the fit.
+        weight = weight * difference
+        if not weight.max() > 0:
+            break
+        weight = np.maximum(weight / weight.max(), 1e-8)
+    if best is None:
+        return None
+    scaled = np.polynomial.chebyshev.cheb2poly(best[1])
+    return scaled / reach ** np.arange(len(scaled))
+
+
 def keep_widths_positive(p, npix, margin=0.3, floor_fraction=0.25, samples=257):
     """Keep the packed core and wing widths positive just outside the chip.
 
@@ -191,10 +264,9 @@ def keep_widths_positive(p, npix, margin=0.3, floor_fraction=0.25, samples=257):
     checked on the chip extended by ``margin`` of its length at each end. A
     polynomial that is already positive there, at least ``floor_fraction`` of
     its smallest on-chip value, is left exactly as it is. Otherwise it is
-    refitted, at the order (up to 7) and outside weight that change it least on
-    the chip, to follow its own values on
-    the chip and outside it, floored at twice the minimum, with the outside
-    weight raised until the width stays above that floor.
+    refitted, at an order up to 7, to follow its own values on the
+    chip as closely as possible while staying above that floor (and below twice
+    its largest on-chip value) outside it.
 
     Parameters
     ----------
@@ -228,8 +300,10 @@ def keep_widths_positive(p, npix, margin=0.3, floor_fraction=0.25, samples=257):
     n = float(npix)
     inside = np.linspace(0.0, n - 1, samples)
     step = inside[1] - inside[0]
-    left = np.arange(-margin * n, 0.0, step)
-    right = np.arange(n - 1 + step, (1 + margin) * n, step)
+    # The margins include their outer ends, where a width is most extreme.
+    outer = max(int(np.ceil(margin * n / step)), 2)
+    left = np.linspace(-margin * n, -step, outer)
+    right = np.linspace(n - 1 + step, (1 + margin) * n, outer)
     x = np.concatenate([left, inside, right])
     on = np.zeros(len(x), bool)
     on[len(left) : len(left) + samples] = True
@@ -247,21 +321,21 @@ def keep_widths_positive(p, npix, margin=0.3, floor_fraction=0.25, samples=257):
         floor = floor_fraction * width[on].min()
         if width.min() > floor:
             continue
-        # Outside the chip follow the polynomial itself, floored at twice the
-        # allowed minimum, so the refit bends it only where it would dip.
-        target = np.where(on, width, np.maximum(width, 2 * floor))
+        # Bounds slightly inside the limits, so that they also hold between the
+        # samples.  Orders above 7 would lose accuracy if the coefficients were
+        # ever stored in single precision.
         order = max(int(np.flatnonzero(coefficients)[-1]) if np.any(coefficients) else 0, 1)
         fitted = None
         for degree in range(order, 8):
-            for weight in (1e-4, 1e-3, 1e-2, 1e-1, 1.0):
-                w = np.where(on, 1.0, weight)
-                fit_u = np.polynomial.polynomial.polyfit(u, target, degree, w=w)
-                trial = np.polynomial.polynomial.polyval(u, fit_u)
-                if trial.min() <= floor:
-                    continue
-                error = float(np.max(np.abs(trial[on] - width[on]) / width[on]))
-                if fitted is None or error < fitted[0]:
-                    fitted = (error, degree, fit_u, trial)
+            fit_u = _bounded_width(u, width, on, 1.1 * floor, 2 * width[on].max(), degree)
+            if fit_u is None:
+                continue
+            trial = np.polynomial.polynomial.polyval(u, fit_u)
+            if trial.min() <= floor:
+                continue
+            error = float(np.max(np.abs(trial[on] - width[on]) / width[on]))
+            if fitted is None or error < fitted[0]:
+                fitted = (error, degree, fit_u, trial)
         if fitted is None:
             raise ValueError(f"Cannot keep packed LSF {key}[{row}] width positive off the chip")
         error, degree, fit_u, trial = fitted

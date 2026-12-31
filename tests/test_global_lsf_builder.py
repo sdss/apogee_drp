@@ -15,7 +15,7 @@ from apogee_drp.utils.native_lsf import NativeLSFCalibration
 
 class GlobalBuilderTests(unittest.TestCase):
     def _check_builder(self, fpiid=None, shared=False, fiber_major=False, wing=None,
-                       mjd="59000"):
+                       mjd="59000", filled=()):
         # Execute the real builder source, substituting only the site loader,
         # raw-exposure preparation and product lock. Numerical modules are real.
         path = Path(__file__).parents[1] / "python/apogee_drp/apred/cal/lsf.py"
@@ -88,6 +88,7 @@ class GlobalBuilderTests(unittest.TestCase):
 
             class Calibration:
                 provenance = {}
+                filled_fibers = list(filled)
 
                 def write(self, inputs, chip_outputs, **kwargs):
                     seen["outputs"] = chip_outputs
@@ -206,6 +207,13 @@ class GlobalBuilderTests(unittest.TestCase):
         self._check_builder()
         self.assertNotIn("fixed_wing", self.seen["fit_options"]["fpi_options"])
         self.assertNotIn("header_cards", self.seen["write_options"])
+
+    def test_mostly_filled_build_warns(self):
+        with self.assertWarnsRegex(UserWarning, "only 0 of 1 fibers were fitted.*makecal --lsffpi"):
+            self._check_builder(filled=[22])
+        with self.assertWarnsRegex(UserWarning, "only 0 of 1 fibers were fitted") as caught:
+            self._check_builder(fpiid=[3], filled=[22])  # an FPI exposure was used
+        self.assertNotIn("lsffpi", str(caught.warning))
 
     def test_table_wing_holds_the_era_values(self):
         self._check_builder(wing="table", mjd="61000")
