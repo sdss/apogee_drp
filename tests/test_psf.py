@@ -744,3 +744,285 @@ def test_wing_taper_switch_turns_off_everywhere(monkeypatch):
     assert ap2d.extraction_key(50, "40-50", 5) == old5
     assert inspect.signature(psf.extractwing).parameters["wingtaper"].default is None
     assert inspect.signature(ap2d.ap2dproc).parameters["wingtaper"].default is None
+
+
+def make_sparse_column(wing, ycen, bg=5.0, flux=1000.0):
+    """A sparse row profile: Gaussian cores (sigma 1 px) and a wing beyond 3.5 px."""
+    rows = np.arange(2048.)
+    sflux = bg + 1e-3*rows
+    for y in ycen:
+        d = np.abs(rows-y)
+        sflux = sflux + flux*np.where(d < 3.5, np.exp(-0.5*d**2)/np.sqrt(2*np.pi), wing(d))
+    return sflux
+
+
+class TestSparseDeblend:
+    """makeprofilegrid's cuts with the neighbours' wings taken out."""
+
+    wing = staticmethod(lambda d: 3e-4*np.exp(-d/8.))
+    # lit fibers 26-41 px apart, as in the sparse pack
+    ycen = np.cumsum(np.r_[40., np.tile([26., 34., 41.], 19)]) + 0.3
+
+    def test_shared_wing_is_recovered(self):
+        sflux = make_sparse_column(self.wing, self.ycen)
+        wing, amp, bg = psf.sparse_wing_fit(sflux, self.ycen)
+        knots = psf.SPARSE_WING_KNOTS
+        near = knots <= 20
+        np.testing.assert_allclose(wing[near], self.wing(knots[near]), rtol=0.03)
+        np.testing.assert_allclose(amp, 1000.0, rtol=2e-3)
+        np.testing.assert_allclose(bg[[0, 1024, 2047]], 5.0+1e-3*np.array([0, 1024, 2047]), atol=0.05)
+
+    def test_cleaned_cut_is_the_fibers_own_profile(self):
+        sflux = make_sparse_column(self.wing, self.ycen)
+        wing, amp, bg = psf.sparse_wing_fit(sflux, self.ycen)
+        k = 20
+        rows = np.arange(int(round(self.ycen[k]))-15, int(round(self.ycen[k]))+16)
+        d = np.abs(rows-self.ycen[k])
+        own = 1000*np.where(d < 3.5, np.exp(-0.5*d**2)/np.sqrt(2*np.pi), self.wing(d))
+        clean = sflux[rows] - bg[rows] - psf.sparse_neighbour_light(rows, self.ycen, amp, wing, k)
+        np.testing.assert_allclose(clean, own, rtol=0.02)
+        # without the deblend the wing at 10-15 px holds the neighbours' light
+        raw = sflux[rows] - (5.0+1e-3*rows)
+        far = d > 10
+        assert np.all(raw[far]/own[far] > 1.1)
+
+    def test_neighbour_light_handles_no_rows(self):
+        out = psf.sparse_neighbour_light(np.array([]), self.ycen, np.ones(len(self.ycen)),
+                                         np.ones(len(psf.SPARSE_WING_KNOTS)), 0)
+        assert out.size == 0
+
+    def test_deblend_switch(self):
+        import inspect
+        assert psf.SPARSE_DEBLEND is True
+        assert inspect.signature(psf.makeprofilegrid).parameters["deblend"].default is None
+
+
+def test_sparse_wing_fit_with_evenly_spaced_fibers():
+    # LCO's sparse pack lights a fiber every 39.6 px: only W(d) + W(39.6-d) is
+    # seen, and the non-negative, non-rising (beyond 12 px) wing settles it
+    wing = lambda d: 4e-4*np.exp(-d/7.)
+    ycen = 40.3 + 39.6*np.arange(50)
+    sflux = make_sparse_column(wing, ycen)
+    w, amp, bg = psf.sparse_wing_fit(sflux, ycen)
+    knots = psf.SPARSE_WING_KNOTS
+    assert np.all(w >= 0)
+    near = knots <= 10
+    np.testing.assert_allclose(w[near], wing(knots[near]), rtol=0.1, atol=2e-5)
+
+
+def flat_halo(wing=lambda d: 4e-4*np.exp(-d/20.0), columns=(100.0, 1900.0)):
+    """A halo table with the same wing in every column bin."""
+    knots = psf.SPARSE_WING_KNOTS
+    return psf.halo_table(columns, np.tile(wing(knots), (len(columns), 1)))
+
+
+class TestHalo:
+    """The smooth halo: table, image, model-PSF file and its subtraction."""
+
+    def test_halo_table_checks_shape(self):
+        tab = flat_halo()
+        assert tab.colnames == ["column", "knots", "wing"]
+        assert tab["wing"].shape == (2, psf.SPARSE_WING_KNOTS.size)
+        with pytest.raises(ValueError, match="ncolumns, nknots"):
+            psf.halo_table([100.0], np.ones((2, 3)))
+
+    def test_wing_interpolated_between_column_bins(self):
+        knots = psf.SPARSE_WING_KNOTS
+        tab = psf.halo_table([500.0, 1500.0], np.vstack([np.full(knots.size, 1e-4), np.full(knots.size, 3e-4)]))
+        k, w = psf.halo_wing_at_columns(tab)
+        np.testing.assert_allclose(w[[0, 500, 1000, 1500, 2047], 3], [1e-4, 1e-4, 2e-4, 3e-4, 3e-4])
+
+    def test_halo_image_profile_and_blur(self):
+        # one fiber with a flat spectrum: the image across the slit is the wing beyond the core
+        tab = flat_halo()
+        trace = np.full((1, 2048), 1000.0)
+        epsf = make_wing_psf().buildepsf(trace, [0])
+        flux = np.full((2048, 300), np.nan)
+        flux[:, 0] = 1000.0
+        img = psf.halo_image(flux, epsf, tab, sigma=0, corehalf=None)
+        d = np.abs(np.arange(2048) - 1000.0)
+        expected = 1000.0*np.interp(d, psf.SPARSE_WING_KNOTS, 4e-4*np.exp(-psf.SPARSE_WING_KNOTS/20.0), right=0) \
+            * (1 - psf.wing_taper(d))
+        np.testing.assert_allclose(img[:, 1000], expected, rtol=1e-6, atol=1e-12)
+        assert img[1000, 1000] < 1e-3*img[1010, 1000]          # nothing in the core
+        assert np.all(img[1000 + 141:, 1000] == 0)              # nothing past the last knot
+        # a spike in the spectrum is spread along the columns by sigma
+        flux[:, 0] = 0.0
+        flux[1000, 0] = 1000.0
+        img = psf.halo_image(flux, epsf, tab, sigma=10.0)
+        row = img[1010, :]
+        assert np.argmax(row) == 1000
+        width = np.sqrt(np.sum(row*(np.arange(2048) - 1000.0)**2)/np.sum(row))
+        assert width == pytest.approx(10.0, rel=0.02)
+
+    def test_model_psf_file_keeps_the_halo(self, tmp_path):
+        p = make_wing_psf()
+        fn = str(tmp_path / "apPSFModel-b-1.fits")
+        p.write(fn)
+        assert psf.PSF.read(fn).halo is None                      # files without a halo
+        p.halo = flat_halo()
+        p.halo_sigma, p.halo_amp = 8.0, 1.1
+        p.write(fn)
+        q = psf.PSF.read(fn)
+        np.testing.assert_allclose(q.halo["wing"], p.halo["wing"])
+        assert (q.halo_sigma, q.halo_amp) == (8.0, 1.1)
+        t = q.taper_wings()
+        assert t.halo is q.halo and t.halo_sigma == 8.0
+
+    def test_halo_subtraction_removes_continuum_leak(self):
+        """A bright fiber's smooth halo (blurred spectrum) leaks into its faint
+        neighbours with the core-only extraction; subtracting the halo built from
+        the extracted fluxes, then extracting again (extractwing step 5),
+        takes it out and leaves no line pattern.
+        """
+        nfib, ncol = 30, 2048
+        trace = 900.0 + 6.6*np.arange(nfib)[:, None] + np.zeros((1, ncol))
+        fibers = np.arange(nfib)
+        core = make_wing_psf().taper_wings()
+        epsf = core.buildepsf(trace, fibers)
+        tab = flat_halo()
+        spec = np.full((ncol, 300), 50.0)
+        bright = 15
+        spec[:, bright] = 1e5*(1 + 0.3*np.sin(np.arange(ncol)/3.0))   # "lines" ~ 3 columns
+        image = np.zeros((2048, ncol))
+        for e in epsf:
+            image[e["lo"]:e["hi"] + 1] += e["img"]*spec[:, e["fiber"]][None, :]
+        image += psf.halo_image(spec, epsf, tab, sigma=10.0)
+        frame = {"flux": image, "err": np.ones_like(image),
+                 "mask": np.zeros(image.shape, dtype=np.int64), "header": fits.Header()}
+
+        def extract2(fr):
+            o1, _, _ = psf.extract(fr, epsf)
+            o, _, _ = psf.extract(fr, epsf, guess=o1["flux"])
+            return o["flux"]
+
+        f0 = extract2(frame)
+        himg = psf.halo_image(f0, epsf, tab, sigma=10.0)
+        f1 = extract2(dict(frame, flux=image - himg))
+        cols = slice(200, 1850)
+        for d in (-2, -1, 1, 2):
+            excess0 = f0[cols, bright + d] - 50.0
+            excess1 = f1[cols, bright + d] - 50.0
+            assert np.median(excess0) > 10.0                    # the leak, continuum
+            assert abs(np.median(excess1)) < 0.03*np.median(excess0)
+            assert np.std(excess1) < 0.5                          # no line pattern either
+
+    def test_halo_switch_and_key(self, monkeypatch):
+        import inspect
+        from apogee_drp.apred import ap2d
+        assert psf.HALO_SUBTRACT is False
+        assert inspect.signature(psf.extractwing).parameters["halo"].default is None
+        assert inspect.signature(ap2d.ap2dproc).parameters["halo"].default is None
+        off = ap2d.extraction_key(50, "40-50", 5)
+        assert ap2d.extraction_key(50, "40-50", 5, halo=False) == off
+        on = ap2d.extraction_key(50, "40-50", 5, halo=True)
+        assert on != off
+        monkeypatch.setattr(psf, "HALO_SUBTRACT", True)
+        assert ap2d.extraction_key(50, "40-50", 5) == on
+        assert ap2d.extraction_key(50, "40-50", 5, wingtaper=0) == ap2d.extraction_key(50, "40-50", 5, 0, False)
+
+
+class TestHaloSides:
+    """Lopsided halos: separate wings below and above the trace."""
+
+    def test_sparse_fit_finds_lopsided_wing(self):
+        rows = np.arange(2048.)
+        ycen = np.cumsum(np.r_[40., np.tile([26., 34., 41.], 19)])
+        wdn = lambda d: 6e-4*np.exp(-d/8.)
+        wup = lambda d: 3e-4*np.exp(-d/8.)
+        sflux = np.full(2048, 5.)
+        for y in ycen:
+            d = np.abs(rows-y)
+            sflux += 1000*np.where(d < 3.5, np.exp(-0.5*d**2)/2.5066, np.where(rows < y, wdn(d), wup(d)))
+        w, amp, bg = psf.sparse_wing_fit(sflux, ycen, sides=True)
+        assert w.shape == (2, psf.SPARSE_WING_KNOTS.size)
+        k = list(psf.SPARSE_WING_KNOTS).index(10)
+        assert w[0, k] == pytest.approx(wdn(10.), rel=0.05)
+        assert w[1, k] == pytest.approx(wup(10.), rel=0.05)
+        clean = psf.sparse_neighbour_light(rows[500:520], ycen, amp, w, 0)
+        assert np.all(np.isfinite(clean))
+
+    def test_halo_table_sides_checked(self):
+        knots = psf.SPARSE_WING_KNOTS
+        w = np.ones((2, knots.size))
+        tab = psf.halo_table([1.0, 2.0], w, below=2*w, above=0.5*w)
+        assert "wing_below" in tab.colnames and "wing_above" in tab.colnames
+        _, b = psf.halo_wing_at_columns(tab, side="below")
+        _, s = psf.halo_wing_at_columns(flat_halo(), side="below")   # no sides: symmetric
+        assert b[0, 0] == 2.0 and s.shape == (2048, knots.size)
+        with pytest.raises(ValueError, match="both"):
+            psf.halo_table([1.0, 2.0], w, below=w)
+        with pytest.raises(ValueError, match="wing_above"):
+            psf.halo_table([1.0, 2.0], w, below=w, above=np.ones((3, knots.size)))
+
+    def test_halo_image_uses_each_side(self):
+        knots = psf.SPARSE_WING_KNOTS
+        base = 4e-4*np.exp(-knots/20.0)
+        tab = psf.halo_table([100.0, 1900.0], np.tile(base, (2, 1)),
+                             below=np.tile(2*base, (2, 1)), above=np.tile(0.5*base, (2, 1)))
+        epsf = make_wing_psf().buildepsf(np.full((1, 2048), 1000.0), [0])
+        flux = np.full((2048, 1), 1000.0)
+        img = psf.halo_image(flux, epsf, tab, sigma=0)
+        assert img[990, 1000] == pytest.approx(4*img[1010, 1000], rel=1e-6)
+
+    def test_halo_scaled_by_core_fraction(self):
+        # the wing is per unit +-3-row core sum: the image scales with that fraction
+        tab = flat_halo()
+        epsf = make_wing_psf().taper_wings().buildepsf(np.full((1, 2048), 1000.0), [0])
+        e = epsf[0]
+        rows = e["lo"] + np.arange(e["img"].shape[0])
+        frac = e["img"][np.abs(rows - 1000) <= 3, 1000].sum() / e["img"][:, 1000].sum()
+        assert 0.5 < frac < 1.0
+        flux = np.full((2048, 1), 1000.0)
+        full = psf.halo_image(flux, epsf, tab, sigma=0, corehalf=None)
+        core = psf.halo_image(flux, epsf, tab, sigma=0)
+        assert core[1012, 1000] == pytest.approx(frac*full[1012, 1000], rel=1e-6)
+
+
+class TestEvenSparse:
+    """Evenly spaced sparse fibers (LCO): far wing from a template."""
+
+    def make(self, faint=None):
+        rows = np.arange(2048.)
+        ycen = 40.0 + 39.6*np.arange(50)
+        knots = psf.SPARSE_WING_KNOTS
+        far = 2e-4*psf.SPARSE_FAR_TEMPLATE
+        wdn = np.where(knots <= 10, 6e-4*np.exp(-(knots-3.5)/4.), 0) + far
+        wup = np.where(knots <= 10, 12e-4*np.exp(-(knots-3.5)/4.), 0) + 1.5*far
+        amps = np.full(50, 1000.0)
+        if faint is not None:
+            amps[faint] = 70.0
+        sflux = np.full(2048, 5.)
+        for y, a in zip(ycen, amps):
+            d = np.abs(rows-y)
+            w = np.where(rows < y, np.interp(d, knots, wdn, right=0), np.interp(d, knots, wup, right=0))
+            sflux += a*np.where(d < 3.5, np.exp(-0.5*d**2)/2.5066, w)
+        return sflux, ycen, wdn, wup
+
+    def test_template_fit_recovers_near_and_far(self):
+        sflux, ycen, wdn, wup = self.make()
+        w, amp, bg = psf.sparse_wing_fit(sflux, ycen, sides=True, template=psf.SPARSE_FAR_TEMPLATE)
+        k = list(psf.SPARSE_WING_KNOTS)
+        for d in (5.5, 8.5, 20, 40):
+            assert w[0, k.index(d)] == pytest.approx(wdn[k.index(d)], rel=0.05)
+            assert w[1, k.index(d)] == pytest.approx(wup[k.index(d)], rel=0.05)
+        ws, _, _ = psf.sparse_wing_fit(sflux, ycen, template=psf.SPARSE_FAR_TEMPLATE)
+        assert ws.shape == (psf.SPARSE_WING_KNOTS.size,)
+        assert ws[k.index(20)] == pytest.approx(0.5*(wdn[k.index(20)]+wup[k.index(20)]), rel=0.1)
+
+    def test_faint_lit_fiber_is_found(self):
+        sflux, ycen, _, _ = self.make(faint=20)
+        found = psf.sparse_lit_fibers(sflux)
+        assert len(found) == 50
+        np.testing.assert_allclose(found, ycen, atol=0.05)
+
+
+def test_halo_subtraction_keeps_bad_pixels_bad():
+    """Masked pixels (flux 0, or NaN) are not changed by the halo subtraction, so
+    extract() still treats them as bad."""
+    fl = np.array([[0.0, 5.0], [np.nan, 7.0]])
+    frame = {"flux": fl, "err": np.ones_like(fl), "mask": np.zeros(fl.shape, int), "header": fits.Header()}
+    out = psf.halo_subtracted_frame(frame, np.ones_like(fl))
+    assert out["flux"][0, 0] == 0 and np.isnan(out["flux"][1, 0])
+    np.testing.assert_allclose(out["flux"][:, 1], [4.0, 6.0])
+    assert frame["flux"][0, 1] == 5.0 and out["err"] is frame["err"]
