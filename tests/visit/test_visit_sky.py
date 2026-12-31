@@ -301,3 +301,72 @@ def test_few_sky_fibers_fall_back_to_nearest(exposure):
         assert a.header["SKYMETH"] == "nearest"
         assert "used nearest" in a.header["SKYNOTE"]
         np.testing.assert_array_equal(a.sky, b.sky)
+
+
+# ----------------------------------------------------------------------
+# Which sky fibers the production method uses
+# ----------------------------------------------------------------------
+def positions(nfiber=60, seed=1):
+    """Fiber table as in the FPS era: sky fibers have a placeholder ra/dec."""
+    rng = np.random.default_rng(seed)
+    table = np.zeros(nfiber, dtype=[("ra", float), ("dec", float), ("raobs", float), ("decobs", float)])
+    table["raobs"], table["decobs"] = rng.uniform(100, 102, nfiber), rng.uniform(20, 22, nfiber)
+    table["ra"], table["dec"] = table["raobs"], table["decobs"]
+    skies = np.arange(0, nfiber, 3)
+    table["ra"][skies] = table["dec"][skies] = 999999.9
+    return table, skies
+
+
+def true_nearest(table, skies, target, count=5):
+    """Brute-force nearest sky fibers from unit vectors, without the target."""
+    a, d = np.deg2rad(table["raobs"]), np.deg2rad(table["decobs"])
+    xyz = np.array([np.cos(d) * np.cos(a), np.cos(d) * np.sin(a), np.sin(d)]).T
+    others = [i for i in skies if i != target]
+    return sorted(others, key=lambda i: np.sum((xyz[i] - xyz[target]) ** 2))[:count]
+
+
+def test_nearest_skies_with_placeholder_positions():
+    table, skies = positions()
+    ra, dec = skymod._fiber_positions(table)
+    for target in range(len(table)):              # stars and sky fibers
+        chosen = skymod._nearest_skies(skies, target, ra, dec)
+        assert list(chosen) == true_nearest(table, skies, target)
+        assert target not in chosen
+
+
+@pytest.mark.parametrize("bad", ["missing", "zero", "placeholder", "nan"])
+def test_positions_fall_back_to_ra_dec(bad):
+    """Old apPlateData files and 1-m plans have no observed positions."""
+    table, skies = positions()
+    table["ra"], table["dec"] = table["raobs"], table["decobs"]
+    want = [true_nearest(table, skies, i) for i in range(len(table))]
+    if bad == "missing":
+        table = table[["ra", "dec"]]
+    else:
+        table["raobs"] = table["decobs"] = {"zero": 0.0, "placeholder": 999999.9, "nan": np.nan}[bad]
+    ra, dec = skymod._fiber_positions(table)
+    np.testing.assert_array_equal(ra, table["ra"])
+    assert [list(skymod._nearest_skies(skies, i, ra, dec)) for i in range(len(table))] == want
+
+
+def test_sky_fiber_without_any_position_is_last():
+    table, skies = positions()
+    table["raobs"][skies[2]] = table["decobs"][skies[2]] = 999999.9
+    ra, dec = skymod._fiber_positions(table)
+    assert np.isnan(ra[skies[2]])
+    chosen = skymod._nearest_skies(skies, 1, ra, dec, count=len(skies))
+    assert chosen[-1] == skies[2] and len(chosen) == len(skies)
+
+
+def test_sky_subtract_uses_observed_positions(exposure):
+    """Placeholder ra/dec of the sky fibers must not change the result."""
+    frame, plugmap, _ = exposure
+    fiberdata = dict(plugmap["fiberdata"])
+    fiberdata["raobs"], fiberdata["decobs"] = fiberdata["ra"], fiberdata["dec"]
+    want = skymod.sky_subtract(frame, plugmap)
+    is_sky = fiberdata["objtype"] == "SKY"
+    fiberdata["ra"] = np.where(is_sky, 999999.9, fiberdata["ra"])
+    fiberdata["dec"] = np.where(is_sky, 999999.9, fiberdata["dec"])
+    got = skymod.sky_subtract(frame, dict(plugmap, fiberdata=fiberdata))
+    for a, b in zip(want, got):
+        np.testing.assert_array_equal(a.flux, b.flux)
