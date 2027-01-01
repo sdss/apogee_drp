@@ -10,9 +10,9 @@ What is here, and the IDL it was ported from:
 
 1. :func:`read_psf_calibration` -- reads an apPSF file into the four pieces
    the extraction types use: the TRACE table, the summed PSF image, the
-   TRACESET and the WIDTHSET.  Everything in ap2d reads apPSF through it,
-   so the planned merge of apPSF/apEPSF/apETrace only has to change this
-   reader.
+   TRACESET and the WIDTHSET.  Everything in ap2d reads apPSF through it.
+   It reads both layouts: the old apPSF and the merged apPSF
+   (:mod:`~apogee_drp.apred.psffile`).
 2. :func:`imdrizzle` -- flux-conserving fractional shift of an image
    (IDL ``imdrizzle``), used to move the PSF image with the traces.
 3. :func:`traceset2xy` -- evaluates an idlspec2d trace set (idlutils
@@ -92,8 +92,8 @@ def read_psf_calibration(filename):
     """
     Read an apPSF trace calibration file.
 
-    This is the one place ap2d reads apPSF, so a change of the file layout
-    (the planned apPSF/apEPSF/apETrace merge) only needs a change here.
+    This is the one place ap2d reads apPSF.  It reads the old layout and
+    the merged one (PSFLAYOU = 'MERGED1', :mod:`~apogee_drp.apred.psffile`).
 
     Parameters
     ----------
