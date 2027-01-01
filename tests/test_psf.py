@@ -1026,3 +1026,54 @@ def test_halo_subtraction_keeps_bad_pixels_bad():
     assert out["flux"][0, 0] == 0 and np.isnan(out["flux"][1, 0])
     np.testing.assert_allclose(out["flux"][:, 1], [4.0, 6.0])
     assert frame["flux"][0, 1] == 5.0 and out["err"] is frame["err"]
+
+
+class TestHaloBins:
+    """Finer halo column bins at low columns, where chip a's halo changes fast."""
+
+    @staticmethod
+    def amp(c):
+        """Wing amplitude against column: 3x at column 0, settling by ~600."""
+        return 3e-4*(1 + 2*np.exp(-np.asarray(c, float)/150.))
+
+    def sparse_image(self):
+        """A sparse image: Gaussian cores and a wing exp(-d/8) scaled by amp(column)."""
+        rows = np.arange(2048.)
+        ycen = np.cumsum(np.r_[40., np.tile([26., 34., 41.], 19)]) + 0.3
+        core = np.zeros(2048)
+        shape = np.zeros(2048)
+        for y in ycen:
+            d = np.abs(rows-y)
+            core += 1000*np.where(d < 3.5, np.exp(-0.5*d**2)/np.sqrt(2*np.pi), 0)
+            shape += 1000*np.where(d < 3.5, 0, np.exp(-d/8.))
+        return 5.0 + core[:, None] + shape[:, None]*self.amp(np.arange(2048))[None, :]
+
+    def test_bins_layout(self):
+        fine = psf.halo_bins(200)
+        assert fine[0] == (10, psf.HALO_FINE_NCBIN)
+        starts = [b[0] for b in fine]
+        assert np.all(np.diff(starts) > 0)
+        # the bins tile the columns without gaps or overlaps
+        assert all(a[0] + a[1] == b[0] for a, b in zip(fine[:-1], fine[1:]))
+        assert psf.halo_bins(200, fine_ncbin=0) == [(int(c), 200) for c in range(10, 2000, 200)]
+
+    def test_fine_table_follows_a_column_dependent_wing(self):
+        sim = self.sparse_image()
+        k = list(psf.SPARSE_WING_KNOTS).index(10)
+        fine = psf.sparse_halo_table(sim, 200)
+        coarse = psf.sparse_halo_table(sim, 200, bins=psf.halo_bins(200, fine_ncbin=0))
+        assert len(fine) == len(psf.halo_bins(200)) and len(coarse) == 10
+        assert fine["column"][0] == pytest.approx(35.0)
+        # the median over a bin's columns is the profile at its center (the
+        # wing is monotonic in column), so each bin recovers amp(center)
+        for tab in (fine, coarse):
+            truth = self.amp(tab["column"])*np.exp(-10/8.)
+            np.testing.assert_allclose(tab["wing"][:, k], truth, rtol=0.05)
+            np.testing.assert_allclose(tab["wing_below"][:, k], truth, rtol=0.05)
+        # at column 35 the coarse table (first center 110, held below it)
+        # misses the rise that the fine one follows
+        _, wf = psf.halo_wing_at_columns(fine)
+        _, wc = psf.halo_wing_at_columns(coarse)
+        truth35 = self.amp(35)*np.exp(-10/8.)
+        assert wf[35, k] == pytest.approx(truth35, rel=0.05)
+        assert wc[35, k] < 0.85*truth35

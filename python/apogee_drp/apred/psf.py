@@ -1101,6 +1101,14 @@ SPARSE_WING_KNOTS = np.array([3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 10, 12, 14, 17, 20,
 SPARSE_FAR_TEMPLATE = np.array([0, 0, 0, 0, 0, 0, 0, 1.0, 0.84, 0.75, 0.75,
                                 0.48, 0.46, 0.32, 0.20, 0.18, 0.12, 0.11])
 SPARSE_EVEN_TOL = 0.05    # gaps' std / median below this: evenly spaced sparse fibers
+# Column bins of the halo table.  Below HALO_FINE_COLUMN the halo is fit in bins of
+#  HALO_FINE_NCBIN columns, above it in the model PSF's own bins (ncbin).  At APO the
+#  chip-a halo changes about threefold between columns ~75 and ~500 (the leak into the
+#  neighbouring fiber, without the halo, is 67e-4 below column 150 and 21e-4 at columns
+#  300-700), which 200-column bins can't follow.  HALO_FINE_NCBIN = None or 0: the
+#  model PSF bins everywhere.
+HALO_FINE_COLUMN = 610
+HALO_FINE_NCBIN = 50
 
 
 def _wing_basis(d, knots):
@@ -1569,6 +1577,120 @@ def halo_subtracted_frame(frame, himg):
     return hframe
 
 
+def halo_bins(ncbin=200, fine_column=None, fine_ncbin=None, first=10, last=2000):
+    """Column bins (start, width) the halo table is fit in.
+
+    Bins of ``fine_ncbin`` columns from ``first`` up to ``fine_column``, then
+    bins of ``ncbin`` columns (the model PSF's own) from there up to ``last``.
+
+    Parameters
+    ----------
+    ncbin : int, optional
+        Width (columns) of the coarse bins.  Default 200.
+    fine_column : int, optional
+        Column the fine bins stop at.  Default ``HALO_FINE_COLUMN``.
+    fine_ncbin : int, optional
+        Width (columns) of the fine bins.  Default ``HALO_FINE_NCBIN``.  0
+        (or that constant set to None) gives coarse bins everywhere, the
+        model PSF's ``np.arange(first, last, ncbin)``.
+    first, last : int, optional
+        First bin start and the column the last bin starts before.
+
+    Returns
+    -------
+    bins : list of (int, int)
+        Start column and width of each bin.
+
+    Examples
+    --------
+    >>> halo_bins(200, 610, 50)[:3]
+    [(10, 50), (60, 50), (110, 50)]
+    >>> len(halo_bins(200, 610, 50)), halo_bins(200, 610, 50)[12]
+    (19, (610, 200))
+    >>> [b[0] for b in halo_bins(200, 610, 0)] == list(range(10, 2000, 200))
+    True
+    """
+    if fine_column is None:
+        fine_column = HALO_FINE_COLUMN
+    if fine_ncbin is None:
+        fine_ncbin = HALO_FINE_NCBIN
+    if not fine_ncbin:   # 0, or the constant set to None
+        return [(int(c), int(ncbin)) for c in np.arange(first, last, ncbin)]
+    fine = [(int(c), int(fine_ncbin)) for c in np.arange(first, fine_column, fine_ncbin)]
+    coarse = [(int(c), int(ncbin)) for c in np.arange(fine_column, last, ncbin)]
+    return fine + coarse
+
+
+def sparse_far_template(ycen):
+    """The far-wing template for ``sparse_wing_fit``, if the lit fibers are evenly spaced.
+
+    Parameters
+    ----------
+    ycen : ndarray
+        Centers (rows) of the lit fibers of one sparse column profile.
+
+    Returns
+    -------
+    template : ndarray or None
+        ``SPARSE_FAR_TEMPLATE`` when the gaps' standard deviation is below
+        ``SPARSE_EVEN_TOL`` times their median (LCO), otherwise None.
+
+    Examples
+    --------
+    >>> sparse_far_template(40.0 + 39.6*np.arange(50)) is SPARSE_FAR_TEMPLATE
+    True
+    >>> sparse_far_template(np.cumsum([40., 26., 34., 41., 26., 34.])) is None
+    True
+    """
+    gaps = np.diff(np.asarray(ycen, float))
+    if len(gaps) > 2 and np.std(gaps) < SPARSE_EVEN_TOL*np.median(gaps):
+        return SPARSE_FAR_TEMPLATE
+    return None
+
+
+def sparse_halo_table(sim, ncbin=200, bins=None, verbose=False):
+    """The halo table (``halo_table``) of a scattered-light-subtracted sparse image.
+
+    For each column bin: the median row profile (``sparse_column_profile``),
+    all its lit fibers (``sparse_lit_fibers``), and the shared wing fit
+    symmetric and below/above the trace (``sparse_wing_fit``), with the
+    far-wing template when the lit fibers are evenly spaced.
+
+    Parameters
+    ----------
+    sim : ndarray, shape (2048, 2048)
+        Sparse image of one chip, scattered light subtracted (as in
+        ``makeprofilegrid``).
+    ncbin : int, optional
+        The model PSF's column binning.  Default 200.
+    bins : list of (int, int), optional
+        Column bins (start, width).  Default ``halo_bins(ncbin)``.
+    verbose : bool, optional
+        Print the wing of each bin.
+
+    Returns
+    -------
+    halo : astropy Table
+        One row per bin, ``column`` the bin center.
+    """
+    if bins is None:
+        bins = halo_bins(ncbin)
+    nk = len(SPARSE_WING_KNOTS)
+    wings = np.zeros((len(bins), nk))
+    below, above = np.zeros_like(wings), np.zeros_like(wings)
+    for i, (c, w) in enumerate(bins):
+        sflux = sparse_column_profile(sim, c, w)
+        ycen = sparse_lit_fibers(sflux)
+        template = sparse_far_template(ycen)
+        wings[i], _, _ = sparse_wing_fit(sflux, ycen, template=template)
+        (below[i], above[i]), _, _ = sparse_wing_fit(sflux, ycen, sides=True, template=template)
+        if verbose:
+            print('halo columns {:d}-{:d}: wing below/above at 6.5 px = {:.1e} {:.1e}'.format(
+                c, c+w, np.interp(6.5, SPARSE_WING_KNOTS, below[i]), np.interp(6.5, SPARSE_WING_KNOTS, above[i])))
+    centers = np.array([c+0.5*w for c, w in bins])
+    return halo_table(centers, wings, below=below, above=above)
+
+
 def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=None,
                     return_halo=False):
     """
@@ -1591,9 +1713,10 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
       Take the wings of the other lit fibers and a background out of each
       sparse cut first (``sparse_wing_fit``).  Default ``SPARSE_DEBLEND``.
     return_halo : boolean, optional
-      Also return the smooth-halo table (``halo_table``): the deblended sparse
-      wing of every column bin, symmetric and below/above the trace
-      separately.  Default False.
+      Also return the smooth-halo table (``sparse_halo_table``): the deblended
+      sparse wing, symmetric and below/above the trace separately, in the
+      column bins of ``halo_bins`` (finer than ``ncbin`` at low columns).
+      Default False.
 
     Returns
     -------
@@ -1678,9 +1801,6 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
     fsparse = np.zeros((len(columns),len(fibers),31),float)    
     binsize = 0.1
     xx = np.arange(300)*binsize-14.95
-    halowings = np.zeros((len(columns),len(SPARSE_WING_KNOTS)),float)
-    halobelow = np.zeros_like(halowings)
-    haloabove = np.zeros_like(halowings)
     
     # Column loop
     for i,c in enumerate(columns):
@@ -1706,17 +1826,12 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
             ycenall = sparse_lit_fibers(sflux)
             # evenly spaced lit fibers (LCO): the far wing is a template times an amplitude
             gaps = np.diff(ycenall)
-            template = None
-            if len(gaps) > 2 and np.std(gaps) < SPARSE_EVEN_TOL*np.median(gaps):
-                template = SPARSE_FAR_TEMPLATE
+            template = sparse_far_template(ycenall)
+            if template is not None:
                 if verbose and i == 0:
                     print('evenly spaced sparse fibers (gap {:.1f} px): far wing from SPARSE_FAR_TEMPLATE'.format(
                         np.median(gaps)))
             wing, wamp, wbg = sparse_wing_fit(sflux, ycenall, template=template)
-            halowings[i,:] = wing
-            if return_halo:
-                wside, _, _ = sparse_wing_fit(sflux, ycenall, sides=True, template=template)
-                halobelow[i,:], haloabove[i,:] = wside
             if verbose:
                 print('column {:d}: sparse wing at 6.5/10/14 px = {:.1e} {:.1e} {:.1e}'.format(
                     c, *np.interp([6.5,10,14], SPARSE_WING_KNOTS, wing)))
@@ -1883,7 +1998,8 @@ def makeprofilegrid(psffile,sparsefile,nfbin=5,ncbin=200,verbose=False,deblend=N
             #import pdb; pdb.set_trace()
             
     if return_halo:
-        halo = halo_table(columns+0.5*ncbin, halowings, below=halobelow, above=haloabove)
+        # its own column bins, finer at low columns (halo_bins)
+        halo = sparse_halo_table(sim, ncbin, verbose=verbose)
         return data,mnx,mny,profiles,xx,fsparse,halo
     return data,mnx,mny,profiles,xx,fsparse
 
