@@ -59,7 +59,7 @@ multiwave      for each arc pair in its row: reduction and the valid model
                itself, so no wave solutions are needed)
 lsf            reduction, the valid multiwave and the psf in its row
 persist        reduction
-persistmodel   none (made outside the pipeline)
+persistmodel   none (only checked: the trap model is fitted outside makecal)
 dailywave      the valid BPM, fiber and model PSF (for the night's arcs)
 fpi            reduction, the night's dailywave, and its PSF
 flux           reduction, the valid littrow, persist and wave, and its PSF

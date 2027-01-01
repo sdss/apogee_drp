@@ -19,10 +19,15 @@ Master calibrations (rebuilt rarely, listed in the master calibration file)
     :mod:`.bpm`            apBPM, bad-pixel mask
     :mod:`.littrow`        apLittrow ghost mask
     :mod:`.persistence`    apPersist mask
+    :mod:`.persisttrap`    the trap model read from apPersistModel (the fit
+                           itself is not in the pipeline yet)
     :mod:`.lsf`            apLSF, line-spread function
 
 Daily calibrations (made from one night's exposures)
-    :mod:`.psfcal`         fiber traces, sparse, apPSF/apEPSF, model PSF
+    :mod:`.psfcal`         fiber traces, sparse, apPSF (+ apEPSF, apETrace,
+                           or one merged apPSF), model PSF
+    :mod:`.history`        apHist and apTrapState: the nightly persistence
+                           history (``makehist``, the ``hist`` step)
     :mod:`.fluxcal`        apFlux, apResponse
     :mod:`.wavecal`        arc, daily and multi-night apWave
     :mod:`.fpi`            apWaveFPI (the FPI wavelength solution)

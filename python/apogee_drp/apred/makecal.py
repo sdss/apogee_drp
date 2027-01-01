@@ -416,16 +416,24 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
           (apFlat), ``"bpm"`` (apBPM), ``"fiber"`` (fiber traces),
           ``"sparse"`` (apSparse),
           ``"modelpsf"`` (apPSFModel), ``"littrow"`` (apLittrow),
-          ``"persist"`` (apPersist), ``"persistmodel"`` (only checked:
-          the apPersistModel files are made outside the pipeline),
+          ``"persist"`` (apPersist mask), ``"persistmodel"``
+          (apPersistModel, the trap model of the persistence correction:
+          only checked, see :func:`persistmodel`),
           ``"response"`` (apResponse), ``"multiwave"`` (apWave from
           several nights of arcs) and ``"lsf"`` (apLSF).
         - Daily calibrations, made from a single night's exposures:
-          ``"psf"`` (apEPSF/apPSF), ``"flux"``
-          (apFlux), ``"wave"`` (arc wavelength solution), ``"dailywave"``
-          (apWave for an MJD), ``"fpi"`` (apWaveFPI), ``"dailylsf"``
-          (apLSF for an MJD: the reference LSF with the night's width) and
-          ``"telluric"`` (apTelluric).
+          ``"psf"`` (traces and PSF of a dome flat: apPSF, apEPSF and
+          apETrace, or one merged apPSF per chip when
+          ``APOGEE_PSF_MERGED`` is set; see :mod:`~apogee_drp.apred.psffile`),
+          ``"flux"`` (apFlux), ``"wave"`` (arc wavelength solution),
+          ``"dailywave"`` (apWave for an MJD), ``"fpi"`` (apWaveFPI),
+          ``"dailylsf"`` (apLSF for an MJD: the reference LSF with the
+          night's width) and ``"telluric"`` (apTelluric).
+        - Not made by makecal: the nightly persistence history,
+          apHist-<chip>-<mjd> and one apTrapState per exposure.  The
+          ``hist`` step of the daily run (before ``3d``) makes them with
+          ``bin/makehist`` (:func:`~.cal.history.build_history`), for the
+          chips that have a trap model.
     name : int or str
         Which product of that type to build.  For most types this is the
         calibration ID, which is the exposure number of the first frame
@@ -522,7 +530,7 @@ def makecal(caltype, name, apred=None, telescope=None, **options):
         If ``calfile`` is not given and ``APOGEE_DRP_DIR`` is not set.
     RuntimeError
         For ``"persistmodel"`` when its files do not exist (makecal cannot
-        build them, as in IDL).
+        fit a trap model yet; see :func:`persistmodel`).
 
     See Also
     --------
@@ -844,7 +852,11 @@ def littrow(name: str, context: CalibrationContext) -> None:
 
 @calibration_builder("psf")
 def psf(name: str, context: CalibrationContext) -> None:
-    """Build the empirical PSF (apPSF/apEPSF) of exposure ``name``."""
+    """Build the traces and PSF of dome flat ``name``.
+
+    Writes apPSF, apEPSF and apETrace per chip, or one merged apPSF per chip
+    when ``APOGEE_PSF_MERGED`` is set (see :mod:`~apogee_drp.apred.psffile`).
+    """
     from .cal.psfcal import build_psf
     calibrations = context.calibrations(context.mjd(name))
     build_psf(
@@ -953,13 +965,23 @@ def persist(name: str, context: CalibrationContext) -> None:
 
 @calibration_builder("persistmodel")
 def persistmodel(name: str, context: CalibrationContext) -> None:
-    """Check persistence model ``name`` (apPersistModel-[bc]-<name>).
+    """Check persistence model ``name`` (apPersistModel-<chip>-<name>).
 
-    The persistence model files are fitted outside the pipeline: IDL
-    makecal.pro calls MKPERSISTMODEL, but no such routine exists in the IDL
-    code either, and ap3d.pro notes that "the apPersistModel calibration
-    files are created separately".  So, as for IDL, makecal can only report
-    whether the files are there.
+    An apPersistModel is now a trap model (PMODEL = 'TRAP',
+    :mod:`~.cal.persisttrap`): release times, trap populations and the trap
+    amounts of every covered pixel, for the chips with persistence.  The
+    pipeline uses it (the ``hist`` step runs it through each night to make
+    the apTrapState files, and ap3d subtracts the predicted persistence read
+    by read), but makecal cannot make it yet: the per-pixel fit is still
+    done by the scripts in ``prototypes/persistence/`` (``persist_pixfit.py``,
+    then ``persist_tomodel.py``, which writes the file through the
+    datamodel).  See ``docs/design/persistence.md`` and
+    ``docs/design/persistence-review.md``.  IDL had no builder either
+    (makecal.pro calls a MKPERSISTMODEL that does not exist).
+
+    So makecal only reports whether the files are there.  Old IDL-format
+    files (no PMODEL card) are still accepted here; ap3d and the ``hist``
+    step ignore them.
     """
     context.row("persistmodel", name)
     # Named by MJD, chips b and c only (ap3d.pro:
@@ -968,12 +990,13 @@ def persistmodel(name: str, context: CalibrationContext) -> None:
              for chip in ("b", "c")]
     if all(os.path.exists(f) for f in files):
         if context.verbose:
-            print(f" persistmodel {name}: files present (made outside the "
-                  "pipeline)")
+            print(f" persistmodel {name}: files present (fitted outside "
+                  "makecal)")
         return
     raise RuntimeError(
         f"apPersistModel {name} does not exist and cannot be built by makecal: "
-        "the persistence model files are made outside the pipeline")
+        "the trap model is fitted outside makecal (prototypes/persistence/"
+        "persist_pixfit.py and persist_tomodel.py)")
 
 
 @calibration_builder("flux")
