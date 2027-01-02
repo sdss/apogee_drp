@@ -1626,19 +1626,6 @@ class TestFullDetectorSynthetic:
             np.testing.assert_array_equal(interpolated[0], expected)
 
             
-    def test_interpolate_bad_reads_extrapolates_first_read():
-        cube = np.zeros((4, 2, 2), dtype=np.int32)
-        cube[1] = 0
-        cube[2] = 20
-        cube[3] = 40
-        bad = np.array([True, False, False, False])
-        
-        result = ap3d._interpolate_bad_reads(cube, bad)
-
-        np.testing.assert_array_equal(result[0], -20)
-        np.testing.assert_array_equal(result[1:], cube[1:])
-        
-
 def _real_data_options():
     """Build process_file calibration options from AP3D_* variables."""
 

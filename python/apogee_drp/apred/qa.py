@@ -74,6 +74,32 @@ sort_table_link = 'https://www.kryogenix.org/code/browser/sorttable/sorttable.js
 #--------------------------------------------------------------------------------------------------
 
 ###################################################################################################
+def loadVisitSum(load, plate, mjd):
+    """ Read the apVisitSum table.  Returns (data, filename); data is None when the
+    file is missing or has no rows (a configuration with no APOGEE targets has an
+    apVisitSum with an empty table). """
+    try:
+        hdul = load.apVisitSum(int(plate), mjd)
+    except Exception:
+        hdul = None
+    if hdul is None:
+        return None, None
+    data = hdul[1].data if len(hdul) > 1 else None
+    if data is None or len(data) == 0:
+        return None, hdul.filename()
+    return data, hdul.filename()
+
+
+def tputPlateFiles(platefiles, prefix='ap'):
+    """ The plate files whose visit has throughput plots, for the first/last plots of the
+    night QA page.  Configurations without APOGEE targets have none; falls back to the
+    first plate file so the page is still written (with empty links). """
+    tputfiles = [p for p in platefiles if len(glob.glob(os.path.dirname(p)+'/plots/'+prefix+'Tput-*.png')) > 0]
+    if len(tputfiles) == 0: tputfiles = [platefiles[0]]
+    return tputfiles
+
+
+###################################################################################################
 '''DOSTARS: Wrapper for running makeStarHTML and apStar plots on unique fields only '''
 def dostars(mjdstart=None, observatory='apo', apred='daily', dohtml=True, doplots=True, clobber=True):
 
@@ -318,7 +344,13 @@ def apqa(plate='15000', mjd='59146', telescope='apo25m', apred='daily', makeplat
 
     start_time = time.time()
 
+    plate, mjd = str(plate), str(mjd)
     print("Starting APQA for plate " + plate + ", MJD " + mjd + "\n")
+
+    # Sky-only plans (apPlan-<plate>-<mjd>sky.yaml) have no science QA
+    if not mjd.isdigit():
+        print("Skipping plan " + plate + "-" + mjd + ": not a science visit plan\n")
+        return
 
     instrument = 'apogee-n'
     if telescope == 'lco25m': instrument = 'apogee-s'
@@ -427,11 +459,17 @@ def apqa(plate='15000', mjd='59146', telescope='apo25m', apred='daily', makeplat
             q = makeVisHTML(load=load, plate=plate, mjd=mjd, survey=survey, apred=apred, telescope=telescope,
                             fluxid=fluxid)
 
+        # Configurations with no APOGEE targets (BOSS-only) have no apVisit spectra:
+        # nothing links to visit or star plots, so skip them (the star stages crash)
+        novisits = loadVisitSum(load, plate, mjd)[0] is None
+        if novisits:
+            print("----> apqa: no apVisitSum rows for plate "+plate+", MJD "+mjd+": skipping visit and star plots")
+
         # Make the visit plots
-        if makevisplots == True:
+        if makevisplots == True and not novisits:
             q = apVisitPlots(load=load, plate=plate, mjd=mjd, telescope=telescope)
 
-        if os.path.exists(platesum):
+        if os.path.exists(platesum) and not novisits:
             # Make the star level html pages
             if makestarhtml == True:
                 q = makeStarHTML(load=load, plate=plate, mjd=mjd, survey=survey, apred=apred, telescope=telescope)
@@ -882,7 +920,7 @@ def makePlateSum(load=None, telescope=None, ims=None, imsReduced=None, plate=Non
 
         platetab['IM'][i] =        ims[i]
         platetab['NREADS'][i] =    nreads
-        if 'DESIGN_HA' in dhdr: platetab['SECZ'][i] =      secz
+        platetab['SECZ'][i] =      secz
         if dhdr.get('HA') is not None: platetab['HA'][i] = dhdr['HA']
         if 'DESIGN_HA' in dhdr: platetab['DESIGN_HA'][i] = design_ha
         platetab['SEEING'][i] =    seeing
@@ -1333,12 +1371,13 @@ def makeObsPlots(load=None, ims=None, imsReduced=None, plate=None, mjd=None, ins
     #----------------------------------------------------------------------------------------------
     # PLOTS 1-2: HMAG versus S/N for the exposure-combined apVisit, second version colored by fiber block
     #----------------------------------------------------------------------------------------------
-    Vsum = load.apVisitSum(int(plate), mjd)
-    Vsumfile = Vsum.filename()
-    Vsum = Vsum[1].data
-    block = np.floor((Vsum['FIBERID'] - 1) / 30) #[::-1]
+    Vsum, Vsumfile = loadVisitSum(load, plate, mjd)
+    if Vsum is None:
+        print("----> makeObsPlots: no apVisitSum rows for plate " + plate + ", MJD " + mjd + ". Skipping the S/N plots.")
+    else:
+        block = np.floor((Vsum['FIBERID'] - 1) / 30) #[::-1]
 
-    for i in range(2):
+    for i in range(2 if Vsum is not None else 0):
         plotfile = os.path.basename(Vsumfile).replace('Sum','SNR').replace('.fits','.png')
         if i == 1: plotfile = plotfile.replace('SNR','SNRblocks')
         if (os.path.exists(plotsdir+plotfile) == False) | (clobber == True):
@@ -1540,7 +1579,9 @@ def makeObsPlots(load=None, ims=None, imsReduced=None, plate=None, mjd=None, ins
         ax2.tick_params(axis='both',which='both',width=axwidth)
         ax2.set_xlabel(r'Zeta (deg.)')
 
-        if fps:
+        if Vsum is None:
+            notsky = np.array([], dtype=int)
+        elif fps:
             notsky, = np.where((Vsum['HMAG'] > 5) & (Vsum['HMAG'] < 17) & (np.isnan(Vsum['HMAG']) == False) & 
                                (np.isnan(Vsum['SNR']) == False) & (Vsum['SNR'] > 0) & (Vsum['ASSIGNED']) & 
                                (Vsum['ON_TARGET']) & (Vsum['VALID']) & (Vsum['OBJTYPE'] != 'none'))
@@ -2231,6 +2272,15 @@ def makeVisHTML(load=None, plate=None, mjd=None, survey=None, apred=None, telesc
     wherestr = "plate='" + plate + "' and mjd='" + mjd + "' and telescope='" + telescope + "' and apred_vers='" + load.apred + "'"
     vcat = db.query('visit', where=wherestr, fmt='table')
     db.close()
+    if vcat is None or len(vcat) == 0:
+        print("----> makeVisHTML: no visits in the database for plate " + plate + ", MJD " + mjd)
+        vishtml = open(htmldir + htmlfile + '.html', 'w')
+        vishtml.write('<HTML><BODY><H1>' + htmlfile + '</H1>\n')
+        vishtml.write('<H3><FONT COLOR=red>No apVisit spectra for this visit.</FONT></H3>\n')
+        vishtml.write('<p><a href="../html/' + prefix + 'QA-' + plate + '-' + mjd + '.html">back to the visit QA page</a></p>\n')
+        vishtml.write('</BODY></HTML>\n')
+        vishtml.close()
+        return
     if fps:
         stars, = np.where((vcat['assigned'] == 1) & (vcat['objtype'] != 'SKY'))
     else:
@@ -2295,9 +2345,10 @@ def makeVisHTML(load=None, plate=None, mjd=None, survey=None, apred=None, telesc
     vishtml.write('<TH>RV<BR>[Fe/H] <TH>Phot.<BR>Teff <TH>J-K_0 <TH>apVisit Plot\n')
 
     # Make text file giving ratio of observed S/N over linear fit S/N
-    Vsum = load.apVisitSum(int(plate), mjd)
-    Vsum = Vsum[1].data
-    if fps:
+    Vsum, _ = loadVisitSum(load, plate, mjd)
+    if Vsum is None:
+        notsky = np.array([], dtype=int)
+    elif fps:
         notsky, = np.where((Vsum['HMAG'] > 5) & (Vsum['HMAG'] < 17) & (np.isnan(Vsum['HMAG']) == False) & 
                            (np.isnan(Vsum['SNR']) == False) & (Vsum['SNR'] > 0) & (Vsum['ASSIGNED']) & 
                            (Vsum['ON_TARGET']) & (Vsum['VALID']) & (Vsum['OBJTYPE'] != 'none'))
@@ -3500,10 +3551,11 @@ def makeNightQA(load=None, mjd=None, telescope=None, apred=None):
     # Show throughput qa plots from first and final visit of the night
     html.write('<H2>Throughput plots from first science exposure: </H2>\n')
     html.write('<TABLE BORDER=2><TR bgcolor='+thcolor+'><TH>Spatial <TH>Fiber Hist <TH>\n')
-    plate = os.path.basename(os.path.dirname(os.path.dirname(platefiles[0])))
-    field = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(platefiles[0]))))
-    pfile1 = glob.glob(os.path.dirname(platefiles[0])+'/plots/'+load.prefix+'Flux-*.png')
-    pfile2 = glob.glob(os.path.dirname(platefiles[0])+'/plots/'+load.prefix+'Tput-*.png')
+    tputfiles = tputPlateFiles(platefiles, load.prefix)
+    plate = os.path.basename(os.path.dirname(os.path.dirname(tputfiles[0])))
+    field = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(tputfiles[0]))))
+    pfile1 = glob.glob(os.path.dirname(tputfiles[0])+'/plots/'+load.prefix+'Flux-*.png') + ['']
+    pfile2 = glob.glob(os.path.dirname(tputfiles[0])+'/plots/'+load.prefix+'Tput-*.png') + ['']
     relpath1 = '../../../../visit/'+telescope+'/'+field+'/'+plate+'/'+mjd+'/plots/'+os.path.basename(pfile1[0])
     relpath2 = '../../../../visit/'+telescope+'/'+field+'/'+plate+'/'+mjd+'/plots/'+os.path.basename(pfile2[0])
     html.write('<TR><TD><A HREF='+relpath1+' target="_blank"><IMG SRC='+relpath1+' HEIGHT=225></A>\n')
@@ -3513,10 +3565,10 @@ def makeNightQA(load=None, mjd=None, telescope=None, apred=None):
     # Show throughput qa plots from first and final visit of the night
     html.write('<H2>Throughput plots from final science exposure: </H2>\n')
     html.write('<TABLE BORDER=2><TR bgcolor='+thcolor+'><TH>Spatial <TH>Fiber Hist <TH>\n')
-    plate = os.path.basename(os.path.dirname(os.path.dirname(platefiles[-1])))
-    field = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(platefiles[-1]))))
-    pfile1 = glob.glob(os.path.dirname(platefiles[-1])+'/plots/'+load.prefix+'Flux-*.png')
-    pfile2 = glob.glob(os.path.dirname(platefiles[-1])+'/plots/'+load.prefix+'Tput-*.png')
+    plate = os.path.basename(os.path.dirname(os.path.dirname(tputfiles[-1])))
+    field = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(tputfiles[-1]))))
+    pfile1 = glob.glob(os.path.dirname(tputfiles[-1])+'/plots/'+load.prefix+'Flux-*.png') + ['']
+    pfile2 = glob.glob(os.path.dirname(tputfiles[-1])+'/plots/'+load.prefix+'Tput-*.png') + ['']
     relpath1 = '../../../../visit/'+telescope+'/'+field+'/'+plate+'/'+mjd+'/plots/'+os.path.basename(pfile1[0])
     relpath2 = '../../../../visit/'+telescope+'/'+field+'/'+plate+'/'+mjd+'/plots/'+os.path.basename(pfile2[0])
     html.write('<TR><TD><A HREF='+relpath1+' target="_blank"><IMG SRC='+relpath1+' HEIGHT=225></A>\n')

@@ -251,7 +251,10 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         # Load star summary information into database
         dbingest(startab,allvisits)
         return
-    # Write rows for bad visits in rv_visit table
+    # Get the rv_visit rows for the bad visits.  They are written at the end,
+    # because dbingest() needs the primary key of this STARVER's row in the
+    # star table, and that row doesn't exist yet.
+    badvisits = None
     if len(gd)<len(allvisits):
         bd = np.delete(np.arange(len(allvisits)),gd)
         badvisits = allvisits[bd]
@@ -260,9 +263,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         for i in range(len(badvisits)):
             badvisits['visitflags'][i] = starmask.getname(badvisits['visitflag'][i])
         badvisits['goodvisit'] = False
-        logger.info('Updating RV_VISIT table for '+str(len(bd))+' bad visits')
-        dbingest(None,badvisits)
-        
+
     logger.info('%d visit(s) passed QA cuts' % len(gd))
     
     # Initialize STARVISITS which will hold all visit-level information
@@ -294,8 +295,12 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     
     # Run Doppler with dorv() on the good visits
     try:
-        dopsumstr,dopvisitstr,gaussout = dorv(starvisits,starver,clobber=clobber,verbose=verbose,tweak=tweak,
-                                              plot=plot,windows=windows,apstar_vers=apstar_vers,logger=logger)
+        dorvout = dorv(starvisits,starver,clobber=clobber,verbose=verbose,tweak=tweak,
+                       plot=plot,windows=windows,apstar_vers=apstar_vers,logger=logger)
+        # dorv() logs ValueError and RuntimeError exceptions and returns None
+        if dorvout is None:
+            raise RuntimeError('No Doppler results for '+star+', see the exception above')
+        dopsumstr,dopvisitstr,gaussout = dorvout
         logger.info('Doppler completed successfully for {:s}'.format(star))
     except:
         logger.info('Doppler failed for {:s}'.format(star))
@@ -468,12 +473,25 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         
     # Load information into the database
     dbingest(startab,starvisits)
-        
+    # The star row exists now, so the bad visits can be added
+    if badvisits is not None:
+        logger.info('Updating RV_VISIT table for '+str(len(badvisits))+' bad visits')
+        dbingest(None,badvisits)
+
     # Run QA code to make final plot and HTML page
     qa.apStarPlots(objid=star,apred=apred,telescope=telescope)
     qa.makeStarHTML(objid=star,apred=apred,telescope=telescope) 
     
     return
+
+
+def set_observatory(spec,telescope):
+    """ Set the Doppler spectrum's observatory ('apo' or 'lco') from the telescope name
+        and drop any cached barycentric correction."""
+    spec.observatory = 'lco' if str(telescope).strip().lower().startswith('lco') else 'apo'
+    if hasattr(spec,'bc'):
+        del spec.bc
+    return spec
 
 
 def dorv(allvisit,starver,obj=None,telescope=None,apred=None,clobber=False,verbose=False,tweak=False,
@@ -534,6 +552,11 @@ def dorv(allvisit,starver,obj=None,telescope=None,apred=None,clobber=False,verbo
             visitfile = load.allfile('Visit',plate=int(allvisit['plate'][i]),mjd=allvisit['mjd'][i],
                                      fiber=allvisit['fiberid'][i],field=allvisit['field'][i])
         spec = doppler.read(visitfile,badval=badval)
+        # doppler.read() picks the site from the file name ('apVisit' -> APO),
+        # but SDSS-V names LCO visits apVisit-*-lco25m-*: set it from the telescope
+        # so barycorr() uses the right location.
+        telescope = allvisit['telescope'][i] if 'telescope' in allvisit.colnames else load.telescope
+        set_observatory(spec,telescope)
 
         # Check that we have good pixels to work with
         if np.sum(~spec.mask)==0:

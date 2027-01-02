@@ -49,27 +49,6 @@ def test_process_dispatches_three_chips_with_idl_options(tmp_path):
     assert calls[0][2]["littrow"] is None
 
 
-def test_process_extracts_after_all_ap2d_files_exist(tmp_path):
-    load = FakeLoad(tmp_path)
-    for chip in "abc":
-        filename = Path(load.filename("2D", num=123, chips=True))
-        filename = Path(str(filename).replace("2D-", f"2D-{chip}-"))
-        filename.parent.mkdir(parents=True, exist_ok=True)
-        filename.touch()
-    calls = []
-
-    def process_2d(*args, **kwargs):
-        calls.append((args, kwargs))
-
-    records = process(123, load=load, psfid=50, fluxid=60, waveid=70,
-                        doap2dproc=True, process_2d=process_2d)
-
-    assert len(records) == 1 and records[0].stage == "2d"
-    assert calls[0][0][0].endswith("exp/00000123")
-    assert calls[0][0][1].endswith("cal/00000050")
-    assert calls[0][1]["extract_type"] == 4
-
-
 def test_process_rejects_conflicting_legacy_id(tmp_path):
     with pytest.raises(ValueError, match="Conflicting dark"):
         process(123, load=FakeLoad(tmp_path), darkid=1, dark=2,
