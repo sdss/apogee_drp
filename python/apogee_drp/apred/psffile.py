@@ -390,9 +390,21 @@ def merge_psf_files(psffile, epsffile, outfile, *, compress=True, dtype=np.float
 # ---------------------------------------------------------------------------
 
 def merged_enabled():
-    """True if PSF builds write the merged file (``APOGEE_PSF_MERGED`` set
-    to 1, true, yes or on).  Default False: apPSF + apEPSF + apETrace."""
-    return os.environ.get(SWITCH, "").strip().lower() in ("1", "true", "yes", "on")
+    """Whether PSF builds write the merged file.
+
+    The environment variable ``APOGEE_PSF_MERGED`` if it is set (1, true, yes
+    or on turns it on, anything else off), else the instance setting
+    ``psf_merged`` (default False: apPSF + apEPSF + apETrace).
+
+    Returns
+    -------
+    bool
+    """
+    from .. import setting
+    value = os.environ.get(SWITCH)
+    if value is not None:
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(setting("psf_merged", False))
 
 
 def _merged_psf(load, num, chip):

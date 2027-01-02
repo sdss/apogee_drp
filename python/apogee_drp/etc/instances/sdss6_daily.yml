@@ -1,0 +1,26 @@
+# Pipeline instance: SDSS-6 daily (apogee_drp 2.0 line, branch main).
+#
+# The module apogee_drp/sdss6_daily sets
+#   APOGEE_DRP_CONFIG=$APOGEE_DRP_DIR/python/apogee_drp/etc/instances/sdss6_daily.yml
+# so every run of this instance reads this file, merged over the package
+# defaults (etc/apogee_drp.yml, which are SDSS-5 daily's).  Only the values
+# that differ from those defaults belong here.
+#
+# SDSS-6 is kept separate from SDSS-5: its own database, reduction tree
+# (sdss6work, from tree/sdss6) and scratch (APOGEE_LOCALDIR, set by the module).
+
+# Database: the SDSS-6 apogee_drp schema, catalogdb and targetdb
+database: sdss6db
+
+# Methods.  Each stays at the SDSS-5 default until it is chosen for SDSS-6;
+# see etc/apogee_drp.yml for what each setting does.
+# skysub: nearest
+# dailylsf: false
+# fpiwave: {apo: lines, lco: lines}
+# psf_merged: false
+# wing_taper_radius: 4.5
+# halo_subtract: false
+# refcorr_method: idl
+# refcorr_coupling: null
+# linearity_mode: idl
+# littrow_window: true

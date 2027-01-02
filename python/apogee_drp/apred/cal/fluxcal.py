@@ -55,6 +55,7 @@ from astropy.io import fits
 from scipy.ndimage import uniform_filter1d
 
 from ... import datamodel as dm
+from ... import setting as _setting
 from ...datamodel.calibration import FluxCal
 from ...utils import apload
 from ...utils.bitmask import PixelBitMask
@@ -365,8 +366,9 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
         LITTROW_GHOST bit.
     littrow_window : tuple of int or False, optional, keyword-only
         First and last chip-b column (inclusive) of the Littrow repair.
-        Default ``LITTROW_FLUX_WINDOW[telescope]``.  ``False`` turns the
-        chip-b repair off.
+        Default ``LITTROW_FLUX_WINDOW[telescope]``, or off when the instance
+        setting ``littrow_window`` is false.  ``False`` turns the chip-b
+        repair off.
     median_width : int, optional, keyword-only
         Median filter width in pixels.  Default 51.
     fill_width : int, optional, keyword-only
@@ -393,6 +395,9 @@ def make_flux_calibrations(fluxes, masks, reference, *, mjd,
     bits = PixelBitMask().badval() if bad_pixel_bits is None else int(bad_pixel_bits)
     ghost = (PixelBitMask().getval("LITTROW_GHOST") if littrow_bit is None
              else int(littrow_bit))
+    # None: the fixed window, unless the instance setting littrow_window is off
+    if littrow_window is None and not _setting('littrow_window', True):
+        littrow_window = False
     if littrow_window is None:
         if telescope not in LITTROW_FLUX_WINDOW:
             raise ValueError(f"no Littrow window for telescope {telescope!r}")

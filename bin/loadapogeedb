@@ -1,9 +1,16 @@
 #!/bin/bash
+# Load a FITS table into the apogee_drp schema of this pipeline instance's
+# database (the "database" setting: sdss5db by default, sdss6db for SDSS-6;
+# see python/apogee_drp/__init__.py).
+#
 # usage: loadapogeedb table fitsfile
 # run this file like: % loadapogeedb visit apVisitSum-8100-57680.fits
 
 if [[ $# -lt 2 ]]; then
   echo "Usage: loadapogeedb table fitsfile"
 else
-  fits2db -v --sql=postgres --table=apogee_drp.${1}  ${2} | psql -d sdss5db -U sdss -h operations.sdss.org
+  # 1. The instance's database name (APOGEE_DRP_CONFIG / APOGEE_DRP_DATABASE)
+  db=$(python -c "import apogee_drp; print(apogee_drp.database_name())") || exit 1
+  # 2. Convert the table to SQL and load it
+  fits2db -v --sql=postgres --table=apogee_drp.${1}  ${2} | psql -d "$db" -U sdss -h operations.sdss.org
 fi

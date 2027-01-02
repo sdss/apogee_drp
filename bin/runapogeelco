@@ -1,6 +1,12 @@
 #!/bin/csh
+# Run the daily LCO reduction (cron).  The optional argument is the
+# module of the pipeline instance to run: mwm/daily (SDSS-5, the default)
+# or e.g. apogee_drp/sdss6_daily.
+#   usage: runapogeelco [module]
+set drpmodule = mwm/daily
+if ( $#argv > 0 ) set drpmodule = $1
 module purge
-module load mwm/daily
+module load $drpmodule
 set running=`ps -C runapogeelco --no-headers | wc -l`
 if ( $running > 1 ) then
   echo "One process of runapogeelco already running.  Will try again when it is finished."

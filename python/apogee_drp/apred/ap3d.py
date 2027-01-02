@@ -41,7 +41,7 @@ import platform
 import socket
 import subprocess
 from time import perf_counter
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import numpy as np
 from astropy.io import fits
@@ -1993,6 +1993,15 @@ def process_file(
 
     started = perf_counter()
     input_file = Path(filename)
+    # The settings for the header cards, taken before "table" becomes an array
+    # (a coupling passed as an array or table entry is recorded as "given")
+    coupling = options.get("refcorr_coupling")
+    settings3d = Settings3D.from_options(dict(
+        options, refcorr_coupling=(coupling if coupling is None or isinstance(coupling, str)
+                                   else "given")))
+    if options.get("refcorr_coupling", "") is None:
+        # None is the default: no explicit coupling (the detector file's is used)
+        options.pop("refcorr_coupling")
     if isinstance(options.get("refcorr_coupling"), str):
         if options["refcorr_coupling"] != "table":
             raise ValueError("refcorr_coupling must be 'table', an array or a table entry")
@@ -2068,7 +2077,9 @@ def process_file(
                                      "apPersistModel file")
         result.header.add_history("AP3D: persistence removed read by read (trap model)")
     # The settings used (no comment: the card is near 80 characters)
-    result.header["AP3DSET"] = Settings3D.from_options(options).as_card()
+    result.header["AP3DSET"] = settings3d.as_card()
+    result.header["AP3DREF"] = (settings3d.reference_card(),
+                                "ap3d reference correction method[/coupling]")
     if header_cards is not None:
         for keyword, value in header_cards(result).items():
             result.header[keyword] = value
@@ -2333,7 +2344,8 @@ class Settings3D:
     builders start from those and state what they change with
     :meth:`replace`. The calibration files (detector, dark, flat, ...) and
     ``max_read`` are not settings: they are passed with the exposures.
-    ``as_card()`` is written to the ap2D header as ``AP3DSET``.
+    ``as_card()`` is written to the ap2D header as ``AP3DSET`` and
+    ``reference_card()`` (the reference correction) as ``AP3DREF``.
     """
 
     detect_cosmic_rays: bool = True
@@ -2346,6 +2358,8 @@ class Settings3D:
     fix_three_read_saturation: bool = False
     iterative_cosmic_rays: bool = False
     q3fix: bool = False
+    refcorr_method: str = "idl"
+    refcorr_coupling: Optional[str] = None
 
     # Short names for the header card, in field order
     _CARD = {"detect_cosmic_rays": "crd", "fix_cosmic_rays": "crf",
@@ -2353,6 +2367,8 @@ class Settings3D:
              "linearity_mode": "lin", "fix_saturation": "sat",
              "fix_three_read_saturation": "sat3",
              "iterative_cosmic_rays": "criter", "q3fix": "q3fix"}
+    # Written to their own card (AP3DREF), so AP3DSET keeps its old text
+    _REF_CARD = ("refcorr_method", "refcorr_coupling")
 
     def replace(self, **changes: Any) -> "Settings3D":
         """A copy with ``changes`` applied (unknown names raise TypeError)."""
@@ -2373,7 +2389,17 @@ class Settings3D:
         def text(value):
             return str(int(value)) if isinstance(value, bool) else str(value)
         return " ".join(f"{self._CARD[f.name]}={text(getattr(self, f.name))}"
-                        for f in fields(self))
+                        for f in fields(self) if f.name in self._CARD)
+
+    def reference_card(self) -> str:
+        """Text for the ``AP3DREF`` header card: the reference correction.
+
+        ``method[/coupling]``, e.g. ``"idl"``, ``"fitted"`` (coupling fitted
+        from the frame) or ``"fitted/table"``.
+        """
+        if self.refcorr_coupling in (None, ""):
+            return str(self.refcorr_method)
+        return f"{self.refcorr_method}/{self.refcorr_coupling}"
 
 
 def default_settings(exptype: str, *, single_plate: bool = False,
@@ -2386,9 +2412,22 @@ def default_settings(exptype: str, *, single_plate: bool = False,
     object or flux. The nightly ``3d`` step uses only 'object' and 'psf'
     (:func:`nightly_flavor`: dome flats are 'psf', everything else 'object');
     the other flavors are those of full plan files (IDL ``ap3d.pro``).
+
+    The linearity mode and the reference correction are the pipeline
+    instance's settings (:func:`apogee_drp.setting`): ``linearity_mode``
+    (default ``"idl"``), ``refcorr_method`` (default ``"idl"``, or
+    ``"fitted"``) and ``refcorr_coupling`` (default none: the fitted method
+    fits the coupling from each frame; ``"table"`` uses
+    ``data/cal/refcorr_coupling.yml``).
     """
+    from .. import setting
     settings = Settings3D(**_flavor_options(exptype, single_plate=single_plate))
-    return settings.replace(use_reference=bool(use_reference), linearity_mode="idl")
+    coupling = setting("refcorr_coupling", None)
+    coupling = None if coupling in (None, "", "none", "None") else str(coupling)
+    return settings.replace(use_reference=bool(use_reference),
+                            linearity_mode=str(setting("linearity_mode", "idl")),
+                            refcorr_method=str(setting("refcorr_method", "idl")),
+                            refcorr_coupling=coupling)
 
 
 def nightly_flavor(exptype: str) -> str:
