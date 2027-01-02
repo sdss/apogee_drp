@@ -592,8 +592,14 @@ def getdata(plate,mjd,apred,telescope,plugid=None,asdaf=None,mapa=False,obj1m=No
                     for c in temp.colnames:
                         if c in cdata.colnames:
                             temp[c][ind1] = cdata[c][ind2]
-                    temp['catalogid'][ind1] = cdata['catalogid31'][ind2]
-                    temp['version_id'][ind1] = 31
+                    if 'catalogid31' in cdata.colnames:
+                        # SDSS-5 (sdss_id_stacked): the v31 catalogid of each sdss_id
+                        temp['catalogid'][ind1] = cdata['catalogid31'][ind2]
+                        temp['version_id'][ind1] = 31
+                    else:
+                        # SDSS-6 (sdss_id_flat): the matched catalogid and its version
+                        temp['catalogid'][ind1] = cdata['catalogid'][ind2]
+                        temp['version_id'][ind1] = cdata['version_id'][ind2]
 
                 # Delete catalogid and version_id in ph, if they exist already
                 if 'catalogid' in ph.colnames: del ph['catalogid']

@@ -1,4 +1,21 @@
-# Get catalogdb data for sources
+"""
+Get catalogdb and targetdb information for sources.
+
+The queries work on both the SDSS-5 (sdss5db) and SDSS-6 (sdss6db) database
+layouts, which differ in two ways:
+
+1. targetdb: in SDSS-5, ``targetdb.target`` has a ``pk`` and
+   ``carton_to_target`` points at it with ``target_pk``.  In SDSS-6,
+   ``target`` has no ``pk`` and ``carton_to_target`` carries the
+   ``catalogid`` itself.
+2. catalogdb: SDSS-5 has ``catalogdb.sdss_id_stacked`` (one row per sdss_id,
+   with its v21/v25/v31 catalogids and a q3c index on its position).
+   SDSS-6 has only ``catalogdb.sdss_id_flat`` (one row per catalogid), and
+   its position index is on ``catalogdb.catalog``.
+
+:func:`dblayout` finds out which layout the connected database has, once per
+database, and the queries below pick their SQL from it.
+"""
 import numpy as np
 from dlnpyutils import utils as dln
 from astropy.coordinates import SkyCoord
@@ -7,10 +24,84 @@ from astropy.table import Table,vstack,hstack
 from astropy.time import Time
 from sdss_semaphore.targeting import TargetingFlags
 import traceback
+import apogee_drp
 from . import apogeedb
 from ..utils import apload
 
-        
+# Layouts already looked up, keyed by database name
+_LAYOUTS = {}
+
+
+def dblayout(db=None):
+    """
+    Find out which targetdb/catalogdb layout the pipeline's database has.
+
+    The answer is looked up once per database name and cached.
+
+    Parameters
+    ----------
+    db : DBSession, optional
+        An open session to use.  If None, a session is opened (and closed)
+        just for this lookup.
+
+    Returns
+    -------
+    layout : dict
+        ``target_pk`` : bool
+            True if ``targetdb.target`` has a ``pk`` column and
+            ``carton_to_target`` joins to it with ``target_pk`` (SDSS-5);
+            False if ``carton_to_target`` joins on ``catalogid`` (SDSS-6).
+        ``sdss_id_stacked`` : bool
+            True if ``catalogdb.sdss_id_stacked`` exists (SDSS-5).
+
+    Examples
+    --------
+    >>> dblayout()                                 # doctest: +SKIP
+    {'target_pk': False, 'sdss_id_stacked': False}  # sdss6db
+    """
+    name = apogee_drp.database_name()
+    if name in _LAYOUTS:
+        return _LAYOUTS[name]
+    session = db if db is not None else apogeedb.DBSession()
+    sql = ("select "
+           "exists(select 1 from information_schema.columns where table_schema='targetdb' "
+           "and table_name='target' and column_name='pk') as target_pk, "
+           "exists(select 1 from information_schema.tables where table_schema='catalogdb' "
+           "and table_name='sdss_id_stacked') as sdss_id_stacked")
+    res = session.query(sql=sql, fmt='list')
+    if db is None:
+        session.close()
+    # fmt='list' gives the column names first, then the one row
+    row = res[-1]
+    layout = {'target_pk': bool(row[0]), 'sdss_id_stacked': bool(row[1])}
+    _LAYOUTS[name] = layout
+    return layout
+
+
+def target_join(target='t', c2t='ct', db=None):
+    """
+    The join condition between targetdb.target and targetdb.carton_to_target.
+
+    Parameters
+    ----------
+    target : str, optional
+        Alias of ``targetdb.target`` in the query.  Default 't'.
+    c2t : str, optional
+        Alias of ``targetdb.carton_to_target`` in the query.  Default 'ct'.
+    db : DBSession, optional
+        An open session for :func:`dblayout`.
+
+    Returns
+    -------
+    condition : str
+        ``"t.pk = ct.target_pk"`` for the SDSS-5 layout, or
+        ``"t.catalogid = ct.catalogid"`` for the SDSS-6 layout.
+    """
+    if dblayout(db)['target_pk']:
+        return target+'.pk = '+c2t+'.target_pk'
+    return target+'.catalogid = '+c2t+'.catalogid'
+
+
 def getxmatchids(sdssid):
     """
     Get all of the crossmatched IDs from catalogdb.sdss_id_to_catalog.
@@ -105,17 +196,40 @@ def getcatalog(catalogid):
     return data
 
 def getsdssid(catalogid):
-    # Get SDSS_IDs
+    """
+    Get the sdss_id (and its coordinates) of catalogids.
+
+    Parameters
+    ----------
+    catalogid : int or list of int
+        catalogids, of any catalog version.
+
+    Returns
+    -------
+    data : astropy Table or list
+        One row per input catalogid, in the input order (zeros where a
+        catalogid has no sdss_id), with ``sdss_id``, ``ra_sdss_id``,
+        ``dec_sdss_id``, ``catalogid`` and ``version_id``.  With the SDSS-5
+        layout it also has the ``sdss_id_stacked`` columns (``catalogid21``,
+        ``catalogid25``, ``catalogid31``, ``last_updated``).  An empty list
+        if none of them has an sdss_id.
+    """
     db = apogeedb.DBSession()
-    
+
     # Only returns unique catalogid values
     # i.e. if there are duplicates in catalogid, then the number of elements
     # in the returned results will not match the number in catalogid
     #tp = SDSS_ID_flat.select(SDSS_ID_flat.catalogid, SDSS_ID_flat.sdss_id)\
     #                 .where(SDSS_ID_flat.catalogid.in_(catalogid)).dicts()
 
-    sql = 'select s.*,f.catalogid,f.version_id from catalogdb.sdss_id_flat as f'
-    sql += ' join catalogdb.sdss_id_stacked as s on f.sdss_id=s.sdss_id where f.catalogid'
+    if dblayout(db)['sdss_id_stacked']:
+        # SDSS-5: sdss_id_stacked adds the v21/v25/v31 catalogids
+        sql = 'select s.*,f.catalogid,f.version_id from catalogdb.sdss_id_flat as f'
+        sql += ' join catalogdb.sdss_id_stacked as s on f.sdss_id=s.sdss_id where f.catalogid'
+    else:
+        # SDSS-6: sdss_id_flat alone has the sdss_id and its coordinates
+        sql = 'select f.sdss_id,f.ra_sdss_id,f.dec_sdss_id,f.catalogid,f.version_id'
+        sql += ' from catalogdb.sdss_id_flat as f where f.catalogid'
     catalogid = np.atleast_1d(catalogid).tolist()
     # Multiple IDs
     if dln.size(catalogid)>1:
@@ -158,21 +272,46 @@ def gethealpix(ra,dec):
         
 def gettargeting(sdssid):
     """
-    Get targeting information.
+    Get targeting information (targets, cartons, targeting flags) of sdss_ids.
+
+    Parameters
+    ----------
+    sdssid : int or list of int
+        sdss_ids.
+
+    Returns
+    -------
+    data : astropy Table
+        One row per input sdss_id, in the input order, with
+        ``sdss5_target_pks``, ``sdss5_target_carton_pks``,
+        ``sdss5_target_cartons``, ``sdss5_target_catalogids`` (comma-separated)
+        and ``sdss5_target_flagshex``.  The column names keep their SDSS-5
+        names, as in the apogee_drp tables and summary files.
+
+    Notes
+    -----
+    With the SDSS-6 layout, ``targetdb.target`` has no ``pk``, so
+    ``sdss5_target_pks`` holds the ``carton_to_target`` pks instead.  The
+    targeting flags come from sdss_semaphore, whose carton bits are SDSS-5's;
+    they are left empty for SDSS-6 databases until semaphore has SDSS-6
+    cartons, rather than set from the wrong cartons.
     """
 
     db = apogeedb.DBSession()
+    layout = dblayout(db)
     if dln.size(sdssid)==1:
         tomatch = "="+str(np.atleast_1d(sdssid)[0])
     else:
         tomatch = " in ("+','.join(np.char.array(sdssid).astype(str))+")"
+    # SDSS-5 targets have a pk; SDSS-6 targets don't, so use carton_to_target's
+    targetpk = 't.pk' if layout['target_pk'] else 'ct.pk'
     sql = "select s.sdss_id,"+\
-          "STRING_AGG(DISTINCT t.pk::text,',') as sdss5_target_pks,"+\
+          "STRING_AGG(DISTINCT "+targetpk+"::text,',') as sdss5_target_pks,"+\
           "STRING_AGG(ct.carton_pk::text,',') as sdss5_target_carton_pks,"+\
           "STRING_AGG(DISTINCT c.carton::text,',') as sdss5_target_cartons,"+\
           "STRING_AGG(DISTINCT t.catalogid::text,',') as sdss5_target_catalogids "+\
           "from targetdb.target as t "+\
-          "join targetdb.carton_to_target as ct on t.pk = ct.target_pk "+\
+          "join targetdb.carton_to_target as ct on "+target_join('t','ct',db)+" "+\
           "join targetdb.carton as c on c.pk = ct.carton_pk "+\
           "join catalogdb.sdss_id_flat as s on s.catalogid = t.catalogid "+\
           "where s.sdss_id"+tomatch+" "+\
@@ -191,6 +330,9 @@ def gettargeting(sdssid):
         
     # Use semaphore to create the targeting bitmasks
     data['sdss5_target_flagshex'] = np.zeros(len(data),(str,150))
+    # semaphore's carton bits are SDSS-5's: SDSS-6 carton pks would set wrong bits
+    if not layout['target_pk']:
+        return data
     flags = TargetingFlags()
     all_carton_pks = [ attrs["carton_pk"] for bit, attrs in flags.mapping.items() ]
     for i in range(len(data)):
@@ -218,7 +360,18 @@ def gettargeting(sdssid):
     
 def getdesign(designid):
     """
-    Get information on a design
+    Get the APOGEE targets assigned in a design.
+
+    Parameters
+    ----------
+    designid : int
+        The design_id.
+
+    Returns
+    -------
+    data : astropy Table
+        One row per APOGEE assignment: ``catalogid``, ``version_id``, ``ra``,
+        ``dec``, ``carton`` and ``program``.
     """
 
     db = apogeedb.DBSession()
@@ -226,9 +379,9 @@ def getdesign(designid):
           "from targetdb.carton_to_target as ct "+\
           "join targetdb.assignment as a on a.carton_to_target_pk=ct.pk "+\
           "join targetdb.instrument as i on i.pk=a.instrument_pk "+\
-          "join magnitude as m on m.carton_to_target_pk=a.carton_to_target_pk "+\
-          "join target as t on t.pk=ct.target_pk "+\
-          "join carton as c on c.pk=ct.carton_pk "+\
+          "join targetdb.magnitude as m on m.carton_to_target_pk=a.carton_to_target_pk "+\
+          "join targetdb.target as t on "+target_join('t','ct',db)+" "+\
+          "join targetdb.carton as c on c.pk=ct.carton_pk "+\
           "join catalogdb.catalog as cat on cat.catalogid=t.catalogid "+\
           "where a.design_id="+str(designid)+" and i.label='APOGEE';"
     data = db.query(sql=sql,fmt="table")
@@ -238,7 +391,23 @@ def getdesign(designid):
 
 def coords2catid(ra,dec,dcr=1.0):
     """
-    Get catalogids from ra/dec coordinates
+    Get the sdss_ids (and catalogids) of sources near ra/dec positions.
+
+    Parameters
+    ----------
+    ra, dec : float or array of float
+        Positions, in degrees.
+    dcr : float, optional
+        Match radius in arcsec.  Default 1.0.
+
+    Returns
+    -------
+    data : astropy Table
+        The matched sdss_ids, with ``sdss_id``, ``ra_sdss_id`` and
+        ``dec_sdss_id``.  With the SDSS-5 layout these are the
+        ``sdss_id_stacked`` rows (with ``catalogid21/25/31``); with the SDSS-6
+        layout, one row per sdss_id with the matched ``catalogid`` and its
+        ``version_id``.
     """
 
     db = apogeedb.DBSession()
@@ -252,9 +421,21 @@ def coords2catid(ra,dec,dcr=1.0):
         coords.append( '('+str(ra[k])+','+str(dec[k])+')' )
     vals = ','.join(coords)
     ctable = '(VALUES '+vals+' ) as v'
-    # Subquery makes a temporary table from q3c coordinate query with catalogdb.sdss_id_stacked
-    sql = 'select s.* from '+ctable+',catalogdb.sdss_id_stacked as s'
-    sql += ' where q3c_join(v.column1,v.column2,s.ra_sdss_id,s.dec_sdss_id,'+radlim+') LIMIT 1000000'    
+    if dblayout(db)['sdss_id_stacked']:
+        # SDSS-5: q3c query on catalogdb.sdss_id_stacked
+        sql = 'select s.* from '+ctable+',catalogdb.sdss_id_stacked as s'
+        sql += ' where q3c_join(v.column1,v.column2,s.ra_sdss_id,s.dec_sdss_id,'+radlim+') LIMIT 1000000'
+    else:
+        # SDSS-6: sdss_id_flat has no position index, so match on catalogdb.catalog
+        # (which has one) and take each catalogid's sdss_id, one row per sdss_id.
+        # The match is MATERIALIZED so it runs first (milliseconds); joined
+        # directly, the planner picks a plan that takes minutes.
+        sql = 'with m as materialized (select c.catalogid from '+ctable+',catalogdb.catalog as c'
+        sql += ' where q3c_join(v.column1,v.column2,c.ra,c.dec,'+radlim+'))'
+        sql += ' select distinct on (f.sdss_id) f.sdss_id,f.ra_sdss_id,f.dec_sdss_id,'
+        sql += 'f.catalogid,f.version_id from m'
+        sql += ' join catalogdb.sdss_id_flat as f on f.catalogid=m.catalogid'
+        sql += ' order by f.sdss_id,f.version_id desc LIMIT 1000000'
     # Turning this off improves q3c queries
     sql = 'set enable_seqscan=off; '+sql
         

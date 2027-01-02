@@ -17,8 +17,6 @@ from collections import OrderedDict
 #from astropy.time import Time
 from datetime import datetime
 import logging
-import slurm
-from slurm import queue as pbsqueue
 import time
 
 logging.getLogger('matplotlib.font_manager').disabled = True
