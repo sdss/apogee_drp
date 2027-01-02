@@ -28,7 +28,7 @@ from matplotlib.ticker import MultipleLocator, FormatStrFormatter, MaxNLocator
 import matplotlib.ticker as ticker
 import matplotlib.colors as mplcolors
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
-from mpl_toolkits.axes_grid1.colorbar import colorbar
+from ..utils.mplcompat import colorbar
 from scipy.signal import medfilt, convolve, argrelextrema, find_peaks
 from scipy.signal.windows import boxcar
 

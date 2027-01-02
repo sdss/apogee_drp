@@ -862,12 +862,24 @@ class PSF(object):
 
 
 def mkfiber2hdu(hdulist):
-    # Get fiber numbers for each hdu of an apEPSF file
+    """Map fiber number to HDU index in an apEPSF file.
+
+    Parameters
+    ----------
+    hdulist : astropy.io.fits.HDUList
+        An open apEPSF file: one one-row table HDU per fiber after the primary.
+
+    Returns
+    -------
+    dict
+        Fiber number (int) -> HDU index.
+    """
     fiber2hdu = {}
-    fibernum = np.zeros(len(hdulist)-1,int)
     for i in range(len(hdulist)-1):
-        fibernum[i] = hdulist[i+1].data['FIBER']
-        fiber2hdu[hdulist[i+1].data[0]['FIBER']] = i+1
+        # Each HDU's FIBER column has one row.  Take that element explicitly:
+        # numpy >= 2.4 no longer converts a 1-element array to a scalar.
+        fiber = int(np.ravel(hdulist[i+1].data['FIBER'])[0])
+        fiber2hdu[fiber] = i+1
     return fiber2hdu
     
 
