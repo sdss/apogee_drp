@@ -1820,11 +1820,13 @@ def create_sumfiles_carton(apred,telescope,carton,logger=None):
     # Using STAR_LATEST seems much faster
     #allstar = db.query('star_latest',cols='*',where="apred_vers='"+apred+"' and telescope='"+telescope+"'")
 
+    # The target/carton_to_target join differs between SDSS-5 and SDSS-6 targetdb
+    from ..database import catalogdb
     sql = """select * from apogee_drp.star as s
              join targetdb.target as t
              on s.catalogid=t.catalogid
              join targetdb.carton_to_target as ct
-             on t.pk=ct.target_pk
+             on """+catalogdb.target_join('t','ct',db)+"""
              join targetdb.carton
              on ct.carton_pk=carton.pk
              where """
