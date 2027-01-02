@@ -15,6 +15,7 @@ from scipy.optimize import curve_fit
 from astropy.table import Table
 import statsmodels.api as sm
 from ..utils import peakfit, numerics, apload, utils, plan
+from .. import setting as _setting
 from numba import njit
 import copy
 import matplotlib
@@ -43,7 +44,9 @@ chips = ['a','b','c']
 #  This is the switch: extractwing, ap2d.ap2dproc and ap2d.extraction_key
 #  read WING_TAPER_RADIUS when they run, so setting it to 0 restores the
 #  untapered extraction and the old extraction keys everywhere.
-WING_TAPER_RADIUS = 4.5   # pixels from the trace centre
+#  Its value is the instance setting wing_taper_radius (default 4.5;
+#  etc/apogee_drp.yml, APOGEE_DRP_CONFIG or APOGEE_DRP_WING_TAPER_RADIUS).
+WING_TAPER_RADIUS = float(_setting('wing_taper_radius', 4.5))   # pixels from the trace centre
 WING_TAPER_WIDTH = 0.5    # pixels, logistic scale length
 
 
@@ -1338,7 +1341,8 @@ def sparse_neighbour_light(rows, ycen, amp, wing, skip, knots=SPARSE_WING_KNOTS)
 #  (wing_below, wing_above), since the chip-a PSF is lopsided at low columns (and
 #  the LCO PSF of chips a and b within ~10 px).  At LCO (evenly spaced sparse fibers)
 #  the wing beyond 10 px is SPARSE_FAR_TEMPLATE times a fitted amplitude.
-HALO_SUBTRACT = False     # switch, read when extractwing runs
+#  The switch is the instance setting halo_subtract (default False).
+HALO_SUBTRACT = bool(_setting('halo_subtract', False))     # switch, read when extractwing runs
 HALO_SIGMA = 10.0         # Gaussian blur along wavelength (columns) for new model PSFs
 HALO_AMP = 1.0            # scale of the sparse wing for new model PSFs
 

@@ -36,3 +36,42 @@ skysub: nearest
 fpiwave:
     apo: lines
     lco: lines
+
+# ---------------------------------------------------------------------------
+# Instance settings.  Each pipeline instance (SDSS-5 daily, SDSS-6 daily, a
+# reprocessing) gives its own values in the file named by APOGEE_DRP_CONFIG,
+# which its module sets; for one run, APOGEE_DRP_<NAME> overrides one value
+# (e.g. APOGEE_DRP_DATABASE=sdss6db).  The defaults here are SDSS-5 daily's.
+# ---------------------------------------------------------------------------
+
+# Database holding this instance's apogee_drp schema and the catalogdb and
+# targetdb schemas its targeting queries read (database/apogeedb.py).
+database: sdss5db
+
+# One merged apPSF per chip instead of apPSF + apEPSF + apETrace
+# (apred/psffile.py).  The older environment variable APOGEE_PSF_MERGED=1
+# also turns it on.
+psf_merged: false
+
+# Model-PSF extraction (apred/psf.py):
+#   wing_taper_radius  taper of the far wing, in pixels from the trace center
+#                      (fiber cross-talk, PR #39); 0 gives the untapered model
+#   halo_subtract      subtract the measured smooth halo before extracting;
+#                      needs model PSFs built with a HALO table (PR #61, #65)
+wing_taper_radius: 4.5
+halo_subtract: false
+
+# ap3d nightly settings (apred/ap3d.py):
+#   refcorr_method    reference-output correction: idl (as IDL aprefcorr) or
+#                     fitted (reference output scaled by a per-amplifier coupling)
+#   refcorr_coupling  for fitted: null fits the coupling from each frame,
+#                     table uses data/cal/refcorr_coupling.yml
+#   linearity_mode    idl (first read only, as IDL), all (every read) or none
+# The ap2D header card AP3DSET records the values used.
+refcorr_method: idl
+refcorr_coupling: null
+linearity_mode: idl
+
+# Flux calibration: repair the Littrow ghost over the fixed chip-b window in
+# every fiber (apred/cal/fluxcal.py, PR #52).
+littrow_window: true

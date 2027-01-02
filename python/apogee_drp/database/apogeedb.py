@@ -194,22 +194,42 @@ def register_date_typecasters(connection):
 
 
 class DBSession(object):
+    """A connection to the APOGEE DRP database.
 
-    def __init__(self,host='pipelines'):
+    Parameters
+    ----------
+    host : str, optional
+        'pipelines' (default, pipelines.sdss.org), 'operations'
+        (operations.sdss.org, user sdss) or 'as5' (the as5db database on
+        operations).
+    database : str, optional
+        Database name on that host.  Default: the pipeline instance's
+        ``database`` setting (:func:`apogee_drp.database_name`; 'sdss5db'
+        unless the instance configuration or ``APOGEE_DRP_DATABASE`` says
+        otherwise, e.g. 'sdss6db' for SDSS-6), or 'as5db' for host 'as5'.
+
+    Raises
+    ------
+    ValueError
+        If ``host`` is not one of the above.
+    """
+
+    def __init__(self,host='pipelines',database=None):
         """ Initialize the database session object. The connection is opened."""
+        from .. import database_name
         self.host = host
         if host=='operations':
             self.dbhost = 'operations.sdss.org'
             self.dbuser = 'sdss'
-            self.database = 'sdss5db'
+            self.database = database or database_name()
         elif host=='pipelines':
             self.dbhost = 'pipelines.sdss.org'
             self.dbuser = ''
-            self.database = 'sdss5db'
+            self.database = database or database_name()
         elif host=='as5':
             self.dbhost = 'operations.sdss.org'
             self.dbuser = 'sdss'
-            self.database = 'as5db'
+            self.database = database or 'as5db'
         else:
             raise ValueError(str(host)+' not supported')
         self.open()
