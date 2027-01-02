@@ -1,4 +1,4 @@
-# Run the unit tests on every pull request and on pushes to daily and main.
+# Run the unit tests on every pull request and on pushes to main.
 #
 # "production" mirrors the Utah mwm/daily stack (Python 3.8, numpy 1.19,
 # astropy 5.0) and is the check to rely on. "latest" uses current releases
@@ -13,7 +13,7 @@ name: tests
 on:
   pull_request:
   push:
-    branches: [daily, main]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
